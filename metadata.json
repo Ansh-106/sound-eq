@@ -1,0 +1,6 @@
+{
+  "name": "Studio EQ",
+  "description": "Android 16 & One UI 8.5 optimized 10-band hardware DSP equalizer, centroid-indexed LUT/DSP bank engine, Song IQ Auto-EQ, per-device profile memory, and 360-degree interactive Speaker Map.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

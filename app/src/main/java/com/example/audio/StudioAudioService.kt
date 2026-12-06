@@ -1,0 +1,469 @@
+package com.example.audio
+
+import android.app.ForegroundServiceStartNotAllowedException
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
+import android.media.audiofx.AudioEffect
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.dsp.Master360MotionEngine
+import com.example.model.AudioTarget
+import com.example.model.MasterOrbitMode
+import com.example.model.SpeakerCoordinate
+import com.example.model.SpeakerNode
+
+/**
+ * Universal Multi-Brand Core Audio Foreground Service (API 26 -> 37+).
+ *
+ * Bridges [HardwareDspController] cleanly to system audio via:
+ * - [AudioManager.registerAudioDeviceCallback] (Bluetooth / Wired / USB / Phone Speaker)
+ * - [AudioManager.registerAudioPlaybackCallback] (reactive playback start/stop)
+ * - [AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION] /
+ *   [AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION] (per-app audio session binding
+ *   for Xiaomi/Oppo/Vivo ROMs + automatic global session 0 fallback)
+ *
+ * Battery & Version Guarantees:
+ * - ZERO partial wake locks.
+ * - Strictly version-gated `startForeground`: API 34+ (`mediaPlayback` + `onTimeout`),
+ *   API 29-33 (`mediaPlayback`), API 26-28 (standard foreground service).
+ * - Immediately suspends ALL Visualizer/FFT polling on screen-off (`!PowerManager.isInteractive`)
+ *   or silence (`!AudioManager.isMusicActive`), keeping hardware DSP active at ~0% CPU.
+ */
+class StudioAudioService : Service() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var audioManager: AudioManager? = null
+    private var powerManager: PowerManager? = null
+    private var telemetryMonitor: AudioTelemetryMonitor? = null
+    private var isScreenInteractive: Boolean = true
+    private var isScreenReceiverRegistered: Boolean = false
+    private var isSessionReceiverRegistered: Boolean = false
+    private var orbitPhaseRad: Float = 0f
+    private var lastOrbitTickMs: Long = 0L
+    private var isOrbitLoopRunning: Boolean = false
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> onScreenStateChanged(false)
+                Intent.ACTION_SCREEN_ON -> onScreenStateChanged(true)
+                AudioManager.ACTION_AUDIO_BECOMING_NOISY,
+                AudioManager.ACTION_HEADSET_PLUG -> refreshDetectedAudioOutput()
+            }
+        }
+    }
+
+    /**
+     * Bridges third-party player AudioEffect sessions (Spotify, YouTube Music, Samsung Music, etc.)
+     * so phones that block global session 0 (e.g., Xiaomi/MIUI/HyperOS, Vivo/FuntouchOS, Oppo/ColorOS)
+     * seamlessly receive hardware DSP on the active media app's sessionId.
+     */
+    private val audioEffectSessionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, AudioEffect.ERROR)
+            if (sessionId <= 0) return
+
+            when (action) {
+                AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
+                    StudioAudioRuntime.bindAudioSession(sessionId)
+                    updateNotification(isSleeping = !isScreenInteractive)
+                }
+                AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
+                    if (StudioAudioRuntime.activeAudioSessionId.value == sessionId) {
+                        // Fall back cleanly to global mix session 0
+                        StudioAudioRuntime.bindAudioSession(0)
+                        updateNotification(isSleeping = !isScreenInteractive)
+                    }
+                }
+            }
+        }
+    }
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            refreshDetectedAudioOutput()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            refreshDetectedAudioOutput()
+        }
+    }
+
+    private val audioPlaybackCallback = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            val hasActivePlayback = !configs.isNullOrEmpty() || (audioManager?.isMusicActive == true)
+            val heldActive = StudioAudioRuntime.evaluateQuietPassageHold(hasActivePlayback)
+            evaluateTelemetryState(heldActive)
+        }
+    }
+
+    // Runs ONLY while screen is ON; cancelled completely on ACTION_SCREEN_OFF
+    private val activityPollRunnable = object : Runnable {
+        override fun run() {
+            if (!isScreenInteractive) return
+            val musicActive = audioManager?.isMusicActive == true
+            val heldActive = StudioAudioRuntime.evaluateQuietPassageHold(musicActive)
+            evaluateTelemetryState(heldActive)
+            mainHandler.postDelayed(this, ACTIVE_POLL_INTERVAL_MS)
+        }
+    }
+
+    // Battery-safe 360° Master surround motion loop (~12.5 Hz ONLY while screen is ON, audio is playing & song needs motion)
+    private val masterOrbitRunnable = object : Runnable {
+        override fun run() {
+            if (!isScreenInteractive) {
+                isOrbitLoopRunning = false
+                lastOrbitTickMs = 0L
+                return
+            }
+            val musicPlaying = audioManager?.isMusicActive == true
+            val motion = StudioAudioRuntime.resolveActiveMotionParameters(musicPlaying = musicPlaying)
+            if (!motion.shouldMove) {
+                isOrbitLoopRunning = false
+                lastOrbitTickMs = 0L
+                return
+            }
+            val now = android.os.SystemClock.uptimeMillis()
+            if (now < StudioAudioRuntime.aiTeleportHoldUntilMs) {
+                // Hold crisply at the AI teleport landing vantage point so the jump is clearly heard
+                lastOrbitTickMs = now
+                mainHandler.postDelayed(this, ORBIT_TICK_INTERVAL_MS)
+                return
+            }
+            val dt = if (lastOrbitTickMs == 0L) ORBIT_TICK_INTERVAL_MS else (now - lastOrbitTickMs).coerceIn(16L, 250L)
+            lastOrbitTickMs = now
+            orbitPhaseRad = Master360MotionEngine.advancePhase(
+                currentPhaseRad = orbitPhaseRad,
+                deltaMs = dt,
+                speed = motion.speed
+            )
+            val anchor = StudioAudioRuntime.activeProfileSnapshot.speakerPositions[SpeakerNode.MASTER.key]
+            val anchorX = anchor?.x ?: 0.50f
+            val anchorY = anchor?.y ?: 0.50f
+            val focus = StudioAudioRuntime.acousticFocusPoint.value
+            val nextX = Master360MotionEngine.computePositionX(
+                phaseRad = orbitPhaseRad,
+                mode = motion.pattern,
+                orbitRadius = motion.radius,
+                anchorX = anchorX,
+                audioFocusX = focus.x,
+                aiResolvedPattern = motion.pattern
+            )
+            val nextY = Master360MotionEngine.computePositionY(
+                phaseRad = orbitPhaseRad,
+                mode = motion.pattern,
+                orbitRadius = motion.radius,
+                anchorY = anchorY,
+                audioFocusY = focus.y,
+                aiResolvedPattern = motion.pattern
+            )
+            StudioAudioRuntime.updateLiveMasterPosition(nextX, nextY, applyHardwareDsp = true)
+            mainHandler.postDelayed(this, ORBIT_TICK_INTERVAL_MS)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        telemetryMonitor = AudioTelemetryMonitor(applicationContext)
+        isScreenInteractive = powerManager?.isInteractive ?: true
+        StudioAudioRuntime.updateScreenInteractive(isScreenInteractive)
+
+        createNotificationChannel()
+        registerSystemCallbacks()
+        refreshDetectedAudioOutput()
+        StudioAudioRuntime.refreshDolbyAtmosState(applicationContext)
+
+        StudioAudioRuntime.applyHardwareProfile(
+            profile = StudioAudioRuntime.activeProfileSnapshot,
+            effectiveTarget = StudioAudioRuntime.activeEffectiveTarget,
+            bypass = StudioAudioRuntime.activeBypass,
+            clippingGuard = StudioAudioRuntime.activeClippingGuard
+        )
+        StudioAudioRuntime.updateServiceRunning(true)
+        StudioEqTileService.requestTileUpdate(applicationContext)
+        scheduleOrSuspendPolling()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelfCleanly()
+            return START_NOT_STICKY
+        }
+
+        val notification = buildNotification(isSleeping = !isScreenInteractive)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            )
+        } else {
+            // Android 8.0-9 (API 26-28) standard Foreground Service
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        StudioAudioRuntime.updateServiceRunning(true)
+        StudioEqTileService.requestTileUpdate(applicationContext)
+        refreshDetectedAudioOutput()
+        scheduleOrSuspendPolling()
+        return START_STICKY
+    }
+
+    /**
+     * Android 15/16/17+ (API 35+) mandatory FGS timeout handler.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelfCleanly()
+    }
+
+    override fun onDestroy() {
+        performCleanTeardown()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun performCleanTeardown() {
+        mainHandler.removeCallbacks(activityPollRunnable)
+        mainHandler.removeCallbacks(masterOrbitRunnable)
+        isOrbitLoopRunning = false
+        lastOrbitTickMs = 0L
+        telemetryMonitor?.stopAndRelease()
+        telemetryMonitor = null
+        unregisterSystemCallbacks()
+        StudioAudioRuntime.updateServiceRunning(false)
+        StudioAudioRuntime.clearLiveMeters()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        StudioEqTileService.requestTileUpdate(applicationContext)
+    }
+
+    private fun stopSelfCleanly() {
+        performCleanTeardown()
+        stopSelf()
+    }
+
+    private fun onScreenStateChanged(interactive: Boolean) {
+        isScreenInteractive = interactive
+        StudioAudioRuntime.updateScreenInteractive(interactive)
+        if (!interactive) {
+            mainHandler.removeCallbacks(masterOrbitRunnable)
+            isOrbitLoopRunning = false
+            lastOrbitTickMs = 0L
+        }
+        scheduleOrSuspendPolling()
+        updateNotification(isSleeping = !interactive)
+    }
+
+    private fun evaluateTelemetryState(musicActive: Boolean) {
+        val needTelemetry = isScreenInteractive && musicActive &&
+            (StudioAudioRuntime.isUiForeground.value || StudioAudioRuntime.aiAutoEqActive)
+
+        if (needTelemetry) {
+            telemetryMonitor?.startIfPermitted()
+        } else {
+            telemetryMonitor?.stopAndRelease()
+        }
+
+        val shouldRunOrbit = isScreenInteractive &&
+            StudioAudioRuntime.resolveActiveMotionParameters(musicPlaying = musicActive).shouldMove
+        if (shouldRunOrbit && !isOrbitLoopRunning) {
+            isOrbitLoopRunning = true
+            lastOrbitTickMs = 0L
+            mainHandler.removeCallbacks(masterOrbitRunnable)
+            mainHandler.post(masterOrbitRunnable)
+        } else if (!shouldRunOrbit && isOrbitLoopRunning) {
+            isOrbitLoopRunning = false
+            lastOrbitTickMs = 0L
+            mainHandler.removeCallbacks(masterOrbitRunnable)
+        }
+    }
+
+    private fun scheduleOrSuspendPolling() {
+        mainHandler.removeCallbacks(activityPollRunnable)
+        if (!isScreenInteractive) {
+            mainHandler.removeCallbacks(masterOrbitRunnable)
+            isOrbitLoopRunning = false
+            lastOrbitTickMs = 0L
+            telemetryMonitor?.stopAndRelease()
+            return
+        }
+        mainHandler.post(activityPollRunnable)
+    }
+
+    private fun registerSystemCallbacks() {
+        if (!isScreenReceiverRegistered) {
+            val screenFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+                addAction(AudioManager.ACTION_HEADSET_PLUG)
+            }
+            ContextCompat.registerReceiver(
+                this,
+                screenReceiver,
+                screenFilter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            isScreenReceiverRegistered = true
+        }
+
+        if (!isSessionReceiverRegistered) {
+            val sessionFilter = IntentFilter().apply {
+                addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
+                addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
+            }
+            // Third-party media players broadcast open/close audio effect sessions across processes
+            ContextCompat.registerReceiver(
+                this,
+                audioEffectSessionReceiver,
+                sessionFilter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            isSessionReceiverRegistered = true
+        }
+
+        audioManager?.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+        audioManager?.registerAudioPlaybackCallback(audioPlaybackCallback, mainHandler)
+    }
+
+    private fun unregisterSystemCallbacks() {
+        if (isScreenReceiverRegistered) {
+            runCatching { unregisterReceiver(screenReceiver) }
+            isScreenReceiverRegistered = false
+        }
+        if (isSessionReceiverRegistered) {
+            runCatching { unregisterReceiver(audioEffectSessionReceiver) }
+            isSessionReceiverRegistered = false
+        }
+        runCatching { audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback) }
+        runCatching { audioManager?.unregisterAudioPlaybackCallback(audioPlaybackCallback) }
+    }
+
+    private fun refreshDetectedAudioOutput() {
+        val am = audioManager ?: return
+        val outputs = StudioAudioRuntime.queryActiveMediaOutputDevices(am)
+        val detected = StudioAudioRuntime.detectPrimaryOutputDetails(outputs, applicationContext)
+        StudioAudioRuntime.updateDetectedOutput(detected)
+    }
+
+    private fun createNotificationChannel() {
+        val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.service_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.service_channel_desc)
+            setShowBadge(false)
+        }
+        mgr.createNotificationChannel(channel)
+    }
+
+    private fun updateNotification(isSleeping: Boolean) {
+        val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        mgr.notify(NOTIFICATION_ID, buildNotification(isSleeping))
+    }
+
+    private fun buildNotification(isSleeping: Boolean): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopIntent = Intent(this, StudioAudioService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPi = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val profileName = StudioAudioRuntime.activeProfileSnapshot.profileName
+        val sessionTag = StudioAudioRuntime.activeAudioSessionId.value.let { sid ->
+            if (sid == 0) "Global Mix" else "Session #$sid"
+        }
+        val contentText = if (isSleeping) {
+            getString(R.string.service_notif_sleep)
+        } else {
+            getString(R.string.service_notif_active, "$profileName ($sessionTag)")
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(getString(R.string.service_notif_title))
+            .setContentText(contentText)
+            .setOngoing(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setContentIntent(contentPi)
+            .addAction(0, "Stop", stopPi)
+            .build()
+    }
+
+    companion object {
+        private const val TAG = "StudioAudioService"
+        private const val CHANNEL_ID = "studio_eq_dsp_channel"
+        private const val NOTIFICATION_ID = 4102
+        private const val ACTIVE_POLL_INTERVAL_MS = 1000L
+        private const val ORBIT_TICK_INTERVAL_MS = 80L
+        const val ACTION_STOP = "com.example.audio.ACTION_STOP_DSP_SERVICE"
+
+        fun start(context: Context): Boolean {
+            val intent = Intent(context, StudioAudioService::class.java)
+            return try {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (e: Throwable) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                    Log.w(TAG, "Foreground service start blocked on API 31+: ${e.message}")
+                } else {
+                    Log.w(TAG, "Failed to start StudioAudioService: ${e.message}")
+                }
+                false
+            }
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, StudioAudioService::class.java)
+            runCatching { context.stopService(intent) }
+        }
+
+        fun detectPrimaryOutput(
+            outputs: Array<AudioDeviceInfo>,
+            context: Context? = null
+        ): Pair<AudioTarget, String> {
+            val detected = StudioAudioRuntime.detectPrimaryOutputDetails(outputs, context)
+            return detected.target to detected.deviceName
+        }
+    }
+}

@@ -1,0 +1,15 @@
+# Studio EQ Release R8 / ProGuard Rules
+
+# Keep Studio EQ models, runtime controllers, and DSP manifold classes
+-keep class com.example.model.** { *; }
+-keep class com.example.audio.** { *; }
+-keep class com.example.dsp.** { *; }
+
+# Keep Android DynamicsProcessing / AudioEffect APIs
+-keep class android.media.audiofx.** { *; }
+-dontwarn android.media.audiofx.DynamicsProcessing**
+
+# Keep Kotlin Coroutines & AtomicFU internals cleanly
+-keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
+-keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
+-dontwarn kotlinx.coroutines.**

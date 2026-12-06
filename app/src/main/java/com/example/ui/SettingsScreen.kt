@@ -1,0 +1,1111 @@
+package com.example.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.model.KnownMediaAppCatalog
+import com.example.model.MidShiftSensitivity
+import com.example.model.StudioEqUiState
+import com.example.ui.theme.LocalStudioColors
+import java.util.Locale
+import kotlin.math.roundToInt
+
+@Composable
+fun SettingsScreen(
+    state: StudioEqUiState,
+    onToggleAiAccess: () -> Unit,
+    onToggleCloudAi: () -> Unit,
+    onSaveCloudApiKey: (String) -> Unit,
+    onClearCloudApiKey: () -> Unit,
+    onSetLrBalance: (Float) -> Unit,
+    onToggleAiLrBalance: (Boolean) -> Unit,
+    onUnlockLrBalance: () -> Unit,
+    onSetMidShiftSensitivity: (MidShiftSensitivity) -> Unit,
+    onToggleClippingGuard: () -> Unit,
+    onToggleDarkTheme: () -> Unit,
+    onRequestRecordAudioPermission: () -> Unit,
+    onRequestPostNotificationsPermission: () -> Unit,
+    onRequestBluetoothConnectPermission: () -> Unit = {},
+    onOpenNotificationListenerSettings: () -> Unit,
+    onOpenBatteryUnrestrictedSettings: () -> Unit,
+    onRefreshDiagnostics: () -> Unit,
+    onToggleDolbySynergy: () -> Unit = {},
+    onTogglePerAppAutoProfiles: () -> Unit = {},
+    onUpsertPerAppRule: (packageName: String, appLabel: String, presetIdOrMode: String, displayLabel: String) -> Unit = { _, _, _, _ -> },
+    onRemovePerAppRule: (packageName: String) -> Unit = {},
+    isLandscape: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val studioColors = LocalStudioColors.current
+    val profile = state.profile
+    var apiKeyDraft by remember(state.cloudApiKeyOverride) { mutableStateOf(state.cloudApiKeyOverride) }
+    var showApiKey by remember { mutableStateOf(false) }
+    var apiKeyExpanded by remember { mutableStateOf(false) }
+    var showBindAppDialog by remember { mutableStateOf(false) }
+    var bindPkgInput by remember { mutableStateOf("") }
+    var bindLabelInput by remember { mutableStateOf("") }
+    var bindTargetKey by remember { mutableStateOf("ai_auto_eq") }
+    var bindTargetLabel by remember { mutableStateOf("AI Auto-EQ") }
+
+    if (showBindAppDialog) {
+        val visiblePresets = remember(state.userPresets, state.presetOrderIds, state.hiddenBuiltInPresetIds) {
+            state.orderedVisiblePresets()
+        }
+        val modeOptions = remember(visiblePresets) {
+            buildList {
+                add("ai_auto_eq" to "AI Auto-EQ")
+                add("master:3" to "Vocal Clarity")
+                add("master:5" to "Cinema Surround")
+                add("master:1" to "Club Punch")
+                visiblePresets.take(8).forEach { preset ->
+                    add(preset.id to preset.title)
+                }
+            }.distinctBy { it.first }
+        }
+        val suggestedApps = remember(state.observedMediaPackages) {
+            val catalogByPkg = KnownMediaAppCatalog.popularApps.associateBy { it.packageName }
+            val extraObserved = state.observedMediaPackages
+                .filter { !catalogByPkg.containsKey(it) }
+                .map { pkg ->
+                    val short = pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+                    KnownMediaAppCatalog.KnownApp(pkg, short, "Recent")
+                }
+            extraObserved + KnownMediaAppCatalog.popularApps
+        }
+
+        AlertDialog(
+            onDismissRequest = { showBindAppDialog = false },
+            title = { Text("Bind App Audio Profile") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Pick a recent or popular media/game app, or enter its package name:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        items(suggestedApps, key = { it.packageName }) { app ->
+                            val selected = bindPkgInput == app.packageName
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    bindPkgInput = app.packageName
+                                    bindLabelInput = app.appLabel
+                                },
+                                label = {
+                                    Text(
+                                        text = "${app.appLabel} (${app.categoryHint})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1
+                                    )
+                                },
+                                modifier = Modifier.height(48.dp)
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = bindPkgInput,
+                        onValueChange = { bindPkgInput = it },
+                        label = { Text("App Package (e.g. com.spotify.music)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("per_app_package_input")
+                    )
+                    OutlinedTextField(
+                        value = bindLabelInput,
+                        onValueChange = { bindLabelInput = it },
+                        label = { Text("Display Name (optional)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("per_app_label_input")
+                    )
+                    Text(
+                        text = "Preset / Mode to auto-apply:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        items(modeOptions, key = { it.first }) { (key, label) ->
+                            val selected = bindTargetKey == key
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    bindTargetKey = key
+                                    bindTargetLabel = label
+                                },
+                                label = {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1
+                                    )
+                                },
+                                modifier = Modifier.height(48.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val pkg = bindPkgInput.trim()
+                        if (pkg.isNotEmpty()) {
+                            val label = bindLabelInput.trim().ifBlank {
+                                KnownMediaAppCatalog.popularApps
+                                    .firstOrNull { it.packageName.equals(pkg, ignoreCase = true) }
+                                    ?.appLabel
+                                    ?: pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+                            }
+                            onUpsertPerAppRule(pkg, label, bindTargetKey, bindTargetLabel)
+                            bindPkgInput = ""
+                            bindLabelInput = ""
+                            showBindAppDialog = false
+                        }
+                    },
+                    modifier = Modifier.testTag("confirm_bind_per_app_button")
+                ) {
+                    Text("Save Rule")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showBindAppDialog = false },
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    val matteSliderColors = SliderDefaults.colors(
+        thumbColor = MaterialTheme.colorScheme.primary,
+        activeTrackColor = MaterialTheme.colorScheme.primary,
+        inactiveTrackColor = studioColors.meterTrack
+    )
+
+    fun LazyListScope.aiAccessCardItem() {
+        // 0. Master AI Access & Hybrid Cloud AI (Gemini) Control Card
+        item(key = "ai_access_and_cloud_settings") {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 680.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "AI ACCESS & 1B/100M LOCAL ENGINE",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (state.aiAccessEnabled) studioColors.liveEmerald else studioColors.bypassAmber
+                                        )
+                                )
+                                Text(
+                                    text = if (state.aiAccessEnabled) "AI ON" else "AI OFF",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (state.aiAccessEnabled) {
+                                        MaterialTheme.colorScheme.onSurface
+                                    } else {
+                                        studioColors.bypassAmber
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    // Master AI Access Switch (100% Local Offline 1B/100M/5M Engine)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = "Master AI Access",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text("AI Access (100% Local Offline)", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = if (state.aiAccessEnabled) {
+                                        "Master switch for 10B/15B/PEQ, Presets, DSP, Sound Separation & FLOW 360°"
+                                    } else {
+                                        "All automatic AI adjustments paused"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = state.aiAccessEnabled,
+                            onCheckedChange = { onToggleAiAccess() },
+                            modifier = Modifier.testTag("ai_access_switch")
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun LazyListScope.proAudioSettingsItem() {
+        // 1. Pro Audio & Engine Controls
+        item(key = "pro_audio_settings") {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 680.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Text(
+                        text = "PRO AUDIO & ENGINE SETTINGS",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+
+                    // L/R Channel Balance
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        val balPct = (profile.lrBalance * 100f).roundToInt()
+                        val balText = when {
+                            balPct < 0 -> "L ${-balPct}%"
+                            balPct > 0 -> "R $balPct%"
+                            else -> "0% Center"
+                        }
+                        val lrAiOn = state.aiAccessEnabled && state.aiLrBalanceEnabled
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp)
+                            ) {
+                                Text("L / R Channel Balance", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = "$balText • AI micro-centering (-6%..+6%)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable(
+                                        enabled = state.aiAccessEnabled,
+                                        role = Role.Switch
+                                    ) { onToggleAiLrBalance(!state.aiLrBalanceEnabled) }
+                                    .semantics { contentDescription = "Toggle AI Access for L/R Channel Balance" }
+                                    .testTag("ai_toggle_lr_balance")
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (lrAiOn) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(
+                                        0.5.dp,
+                                        if (lrAiOn) MaterialTheme.colorScheme.primary else studioColors.cardBorder
+                                    )
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(5.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (lrAiOn && !state.userOverrodeLrBalance) studioColors.liveEmerald
+                                                    else if (lrAiOn) studioColors.bypassAmber
+                                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                                )
+                                        )
+                                        Text(
+                                            text = if (lrAiOn) "AI ON" else "OFF",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (lrAiOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (state.userOverrodeLrBalance) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Surface(
+                                        color = studioColors.bypassAmberContainer,
+                                        shape = RoundedCornerShape(999.dp),
+                                        border = BorderStroke(0.5.dp, studioColors.bypassAmber.copy(alpha = 0.7f)),
+                                        modifier = Modifier.testTag("manual_lock_pill_lr_balance")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Lock,
+                                                contentDescription = "L/R Balance manual override locked",
+                                                tint = studioColors.bypassAmber,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Text(
+                                                text = "Manual Lock",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = studioColors.bypassAmber
+                                            )
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = onUnlockLrBalance,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("unlock_ai_button_lr_balance"),
+                                        contentPadding = PaddingValues(horizontal = 10.dp),
+                                        border = BorderStroke(0.5.dp, studioColors.cardBorder)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.LockOpen,
+                                            contentDescription = "Unlock L/R Balance for AI",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = "Unlock",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                            } else {
+                                Spacer(Modifier.width(1.dp))
+                            }
+
+                            TextButton(
+                                onClick = { onSetLrBalance(0.0f) },
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("balance_center_button")
+                            ) {
+                                Text("Center")
+                            }
+                        }
+
+                        Slider(
+                            value = profile.lrBalance.coerceIn(-1.0f, 1.0f),
+                            onValueChange = onSetLrBalance,
+                            valueRange = -1.0f..1.0f,
+                            colors = matteSliderColors,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("lr_balance_slider")
+                        )
+                    }
+
+                    // Mid-Shift Sensitivity
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Mid-Song Shift Sensitivity", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = if (state.midShiftSensitivity == MidShiftSensitivity.AUTO_BEAT && !state.userOverrodeMidShift) {
+                                "Auto-Beat (${state.estimatedBpm.roundToInt()} BPM • ${state.lastShiftRampMs} ms ramp) — Beat-synced loudness-matched transitions"
+                            } else {
+                                "Manual Lock (${state.midShiftSensitivity.label}) — Select Auto-Beat to unlock beat-synced AI"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            MidShiftSensitivity.entries.forEach { sens ->
+                                val selected = state.midShiftSensitivity == sens
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onSetMidShiftSensitivity(sens) },
+                                    label = {
+                                        Text(
+                                            text = sens.label,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                        labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        selectedLabelColor = MaterialTheme.colorScheme.primary
+                                    ),
+                                    border = BorderStroke(
+                                        0.5.dp,
+                                        if (selected) MaterialTheme.colorScheme.primary else studioColors.cardBorder
+                                    ),
+                                    modifier = Modifier
+                                        .weight(if (sens == MidShiftSensitivity.AUTO_BEAT) 1.28f else 0.91f)
+                                        .height(48.dp)
+                                        .testTag("sensitivity_${sens.id.lowercase(Locale.US)}")
+                                )
+                            }
+                        }
+                    }
+
+                    // Dolby Atmos Synergy (Auto / OFF)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AutoAwesome,
+                                    contentDescription = "Dolby Atmos Synergy",
+                                    tint = if (state.isDolbySynergyActive) {
+                                        studioColors.liveEmerald
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        text = if (state.dolbyAtmosSynergyAuto) {
+                                            "Dolby Atmos Synergy: Auto"
+                                        } else {
+                                            "Dolby Atmos Synergy: OFF"
+                                        },
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        text = if (state.isDolbySynergyActive) {
+                                            "Cooperative ±3.5 dB EQ • Mono <140Hz • Anti-double-3D scaling (65%)"
+                                        } else if (state.dolbyAtmosSynergyAuto) {
+                                            "Auto-detects Dolby Atmos / Spatializer & prevents double-3D stacking"
+                                        } else {
+                                            "Synergy disabled — Full standalone ±12 dB EQ & 3D spatial range"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = state.dolbyAtmosSynergyAuto,
+                                onCheckedChange = { onToggleDolbySynergy() },
+                                modifier = Modifier.testTag("dolby_synergy_switch")
+                            )
+                        }
+                        if (state.isDolbySynergyActive) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.primary),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("pro_dolby_synergy_badge")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(studioColors.liveEmerald)
+                                    )
+                                    Text(
+                                        text = "Dolby Atmos Synergy • Active",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Clipping Guard
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Shield,
+                                contentDescription = "Clipping Guard",
+                                tint = studioColors.liveEmerald,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text("Clipping Guard", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = "Auto-attenuates hardware input headroom on heavy EQ boosts",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = state.clippingGuard,
+                            onCheckedChange = { onToggleClippingGuard() },
+                            modifier = Modifier.testTag("clipping_guard_switch")
+                        )
+                    }
+
+                    // Dark / Light Theme
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (state.darkTheme) Icons.Filled.DarkMode else Icons.Filled.LightMode,
+                                contentDescription = stringResource(R.string.cd_theme_toggle),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = if (state.darkTheme) "Dark Studio Console" else "Daylight Studio Light",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "Minimalist matte studio theme",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = state.darkTheme,
+                            onCheckedChange = { onToggleDarkTheme() },
+                            modifier = Modifier.testTag("theme_toggle_switch")
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun LazyListScope.diagnosticsCardItem() {
+        // 2. Audio Engine & HAL Diagnostic Component
+        item(key = "audio_engine_diagnostics") {
+            com.example.ui.components.AudioEngineDiagnosticCard(
+                state = state,
+                onRefreshDiagnostics = onRefreshDiagnostics,
+                modifier = Modifier.widthIn(max = 680.dp)
+            )
+        }
+    }
+
+    fun LazyListScope.permissionsCardItem() {
+        // 3. Universal Multi-Brand Permissions
+        item(key = "oneui_permissions") {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 680.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "ANDROID & OEM PERMISSIONS",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+
+                    PermissionActionRow(
+                        icon = Icons.Filled.NotificationsActive,
+                        title = "Notification Access (Song IQ)",
+                        subtitle = "Reads active Spotify / YouTube / Music track titles for Dual-AI",
+                        granted = state.hasNotificationListenerAccess,
+                        actionLabel = if (state.hasNotificationListenerAccess) "Active" else "Enable",
+                        onClick = onOpenNotificationListenerSettings,
+                        testTag = "perm_notification_listener_button"
+                    )
+
+                    PermissionActionRow(
+                        icon = Icons.Filled.Mic,
+                        title = "Live Audio Visualizer (FFT & FLOW)",
+                        subtitle = "Optional — powers 30 FPS FLOW meters & mid-song shift FFT",
+                        granted = state.hasRecordAudioPermission,
+                        actionLabel = if (state.hasRecordAudioPermission) "Granted" else "Allow",
+                        onClick = onRequestRecordAudioPermission,
+                        testTag = "perm_record_audio_button"
+                    )
+
+                    PermissionActionRow(
+                        icon = Icons.Filled.Memory,
+                        title = "Persistent DSP Notification",
+                        subtitle = "Required on Android 13+ for mediaPlayback Foreground Service",
+                        granted = state.hasPostNotificationsPermission,
+                        actionLabel = if (state.hasPostNotificationsPermission) "Granted" else "Grant",
+                        onClick = onRequestPostNotificationsPermission,
+                        testTag = "perm_post_notifications_button"
+                    )
+
+                    PermissionActionRow(
+                        icon = Icons.Filled.Bluetooth,
+                        title = "Nearby Devices (Bluetooth Audio)",
+                        subtitle = "Reads connected Bluetooth speaker, earbuds & car names on Android 12+",
+                        granted = state.hasBluetoothConnectPermission,
+                        actionLabel = if (state.hasBluetoothConnectPermission) "Granted" else "Tap to Allow",
+                        onClick = onRequestBluetoothConnectPermission,
+                        testTag = "perm_bluetooth_connect_button"
+                    )
+                }
+            }
+        }
+    }
+
+    fun LazyListScope.perAppProfilesCardItem() {
+        item(key = "per_app_auto_profiles") {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 680.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Apps,
+                                contentDescription = "Per-App Auto-Profiles",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = if (state.perAppAutoProfilesEnabled) {
+                                        "Per-App Auto-Profiles: ON"
+                                    } else {
+                                        "Per-App Auto-Profiles: OFF"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "Auto-applies bound presets when Spotify, YouTube, Netflix or games play",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = state.perAppAutoProfilesEnabled,
+                            onCheckedChange = { onTogglePerAppAutoProfiles() },
+                            modifier = Modifier.testTag("per_app_profiles_switch")
+                        )
+                    }
+
+                    state.activePerAppRuleLabel?.let { activeLabel ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.primary),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Active Rule • $activeLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
+                    if (state.perAppProfileRules.isEmpty()) {
+                        Text(
+                            text = "No per-app bindings yet — tap + Bind App to link an app to a preset or AI mode.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        state.perAppProfileRules.forEach { rule ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${rule.appLabel} → ${rule.displayLabel}",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = rule.packageName,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onRemovePerAppRule(rule.packageName) },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("remove_per_app_${rule.packageName}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Delete,
+                                            contentDescription = "Remove rule for ${rule.appLabel}",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = { showBindAppDialog = true },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.primary),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("add_per_app_rule_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = "Bind app audio profile",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Bind App", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+        }
+    }
+
+    fun LazyListScope.batteryOptimizationCardItem() {
+        // 4. Single Deduplicated OEM Battery Optimization Whitelist Component
+        item(key = "battery_optimization_whitelist") {
+            com.example.ui.components.BatteryOptimizationCard(
+                modifier = Modifier.widthIn(max = 680.dp),
+                onStatusRefreshed = { onRefreshDiagnostics() },
+                onOpenSettingsClick = onOpenBatteryUnrestrictedSettings
+            )
+        }
+    }
+
+    if (isLandscape) {
+        Row(
+            modifier = modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .testTag("settings_screen"),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(0.5f)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                aiAccessCardItem()
+                proAudioSettingsItem()
+            }
+            LazyColumn(
+                modifier = Modifier
+                    .weight(0.5f)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                perAppProfilesCardItem()
+                diagnosticsCardItem()
+                permissionsCardItem()
+                batteryOptimizationCardItem()
+            }
+        }
+    } else {
+        LazyColumn(
+            modifier = modifier
+                .fillMaxSize()
+                .testTag("settings_screen"),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            aiAccessCardItem()
+            proAudioSettingsItem()
+            perAppProfilesCardItem()
+            diagnosticsCardItem()
+            permissionsCardItem()
+            batteryOptimizationCardItem()
+        }
+    }
+}
+
+@Composable
+private fun PermissionActionRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    granted: Boolean,
+    actionLabel: String,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    val studioColors = LocalStudioColors.current
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(0.5.dp, studioColors.cardBorder)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = if (granted) Icons.Filled.CheckCircle else icon,
+                contentDescription = title,
+                tint = if (granted) studioColors.liveEmerald else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            OutlinedButton(
+                onClick = onClick,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag(testTag),
+                contentPadding = PaddingValues(horizontal = 10.dp)
+            ) {
+                Text(actionLabel, style = MaterialTheme.typography.labelMedium)
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    imageVector = Icons.Filled.OpenInNew,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+    }
+}
