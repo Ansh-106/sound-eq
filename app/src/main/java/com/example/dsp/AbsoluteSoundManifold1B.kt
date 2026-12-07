@@ -158,7 +158,8 @@ class AbsoluteSoundManifold1B(
         currentBands10: List<Float>? = null,
         currentPreampDb: Float = -1.0f,
         trackTitle: String = "",
-        trackArtist: String = ""
+        trackArtist: String = "",
+        musicVolumeRatio: Float = 0.60f
     ): AbsoluteSoundVector1B {
         ensureInitialized()
         val rdr = reader ?: return fallbackVector(
@@ -479,6 +480,36 @@ class AbsoluteSoundManifold1B(
             scratchBands10[i] = (((scratchBands10[i] - meanDb) * 10f).roundToInt() / 10f)
                 .coerceIn(-bandMaxMag, bandMaxMag)
         }
+
+        // Volume-Aware Fletcher-Munson Loudness Contour Layer (0 KB bank overhead):
+        // - Low volume (< 35%): gently boost sub-bass (31-80 Hz, up to +2.2 dB) & upper air (10-16 kHz, up to +1.4 dB)
+        // - Mid volume (35%-80%): neutral reference (0.0 dB offset)
+        // - High volume (> 85%): auto-tighten micro-driver protection (Phone Speaker / BT Earbuds),
+        //   pull back sub-bass excursion (< 75 Hz), and preserve headroom to prevent distortion.
+        val safeVolume = if (musicVolumeRatio.isFinite()) musicVolumeRatio.coerceIn(0f, 1f) else 0.60f
+        val isMicroDriver = deviceCategory == DeviceCategory100M.PHONE_SPEAKER ||
+            deviceCategory == DeviceCategory100M.TWS_EARBUDS
+        if (safeVolume < 0.35f) {
+            val lowFactor = ((0.35f - safeVolume) / 0.35f).coerceIn(0f, 1f)
+            scratchBands10[0] = (((scratchBands10[0] + 2.2f * lowFactor) * 10f).roundToInt() / 10f).coerceIn(-bandMaxMag, bandMaxMag)
+            scratchBands10[1] = (((scratchBands10[1] + 1.6f * lowFactor) * 10f).roundToInt() / 10f).coerceIn(-bandMaxMag, bandMaxMag)
+            scratchBands10[8] = (((scratchBands10[8] + 0.8f * lowFactor) * 10f).roundToInt() / 10f).coerceIn(-bandMaxMag, bandMaxMag)
+            scratchBands10[9] = (((scratchBands10[9] + 1.4f * lowFactor) * 10f).roundToInt() / 10f).coerceIn(-bandMaxMag, bandMaxMag)
+        } else if (safeVolume > 0.85f) {
+            val highFactor = ((safeVolume - 0.85f) / 0.15f).coerceIn(0f, 1f)
+            if (isMicroDriver) {
+                speakerProtect = true
+                scratchBands10[0] = (((scratchBands10[0] - 2.8f * highFactor) * 10f).roundToInt() / 10f).coerceIn(-bandMaxMag, bandMaxMag)
+                scratchBands10[1] = (((scratchBands10[1] - 1.4f * highFactor) * 10f).roundToInt() / 10f).coerceIn(-bandMaxMag, bandMaxMag)
+                subExciter = (subExciter * (1.0f - 0.40f * highFactor)).coerceIn(0.05f, 0.85f)
+            } else {
+                scratchBands10[0] = (((scratchBands10[0] - 1.2f * highFactor) * 10f).roundToInt() / 10f).coerceIn(-bandMaxMag, bandMaxMag)
+                scratchBands10[1] = (((scratchBands10[1] - 0.5f * highFactor) * 10f).roundToInt() / 10f).coerceIn(-bandMaxMag, bandMaxMag)
+            }
+            limiterCeiling = min(limiterCeiling, -0.5f - 0.5f * highFactor)
+            preamp = min(preamp, -1.0f - 0.5f * highFactor)
+        }
+
         val safePreamp = preamp.coerceIn(-2.0f, 0.0f)
         val curLoudness = if (currentBands10 != null && currentBands10.size >= 10) {
             computeMidPresenceLoudness(currentBands10, currentPreampDb.coerceIn(-2.0f, 0.0f))
@@ -487,19 +518,35 @@ class AbsoluteSoundManifold1B(
         }
         val tgtLoudness = computeMidPresenceLoudness(scratchBands10, safePreamp)
         val loudnessDelta = tgtLoudness - curLoudness
-        val finalPreamp = ((safePreamp - loudnessDelta * 0.6f).coerceIn(-2.0f, 0.0f) * 10f).roundToInt() / 10f
+        val rawFinalPreamp = ((safePreamp - loudnessDelta * 0.6f).coerceIn(-2.0f, 0.0f) * 10f).roundToInt() / 10f
+        val finalPreamp = if (safeVolume > 0.85f) {
+            val highFactor = ((safeVolume - 0.85f) / 0.15f).coerceIn(0f, 1f)
+            min(rawFinalPreamp, (((-1.0f - 0.5f * highFactor) * 10f).roundToInt() / 10f)).coerceIn(-2.0f, 0.0f)
+        } else {
+            rawFinalPreamp
+        }
         val loudnessComp = ((-loudnessDelta).coerceIn(-1.5f, 1.5f) * 10f).roundToInt() / 10f
 
         val bands10List = List(10) { idx -> scratchBands10[idx] }
         val bands15List = EqBandHelper.resample10To15(bands10List)
         val peqBands = if (pahariMatch != null && pahariMatch.peqBands.size >= 10) {
             pahariMatch.peqBands.mapIndexed { _, band ->
-                val clampedGain = band.gainDb.coerceIn(-bandMaxMag, bandMaxMag)
+                val fmOffset = HardwareDspController.computeFletcherMunsonOffsetDb(
+                    freqHz = band.centerHz.toFloat(),
+                    volumeRatio = safeVolume,
+                    isMicroDriver = isMicroDriver
+                )
+                val clampedGain = (band.gainDb + fmOffset).coerceIn(-bandMaxMag, bandMaxMag)
                 band.copy(gainDb = ((clampedGain * 10f).roundToInt() / 10f))
             }
         } else if (allGenreMatch != null && allGenreMatch.isExplicitGenreMatch && allGenreMatch.peqBands.size >= 10) {
             allGenreMatch.peqBands.mapIndexed { _, band ->
-                val clampedGain = band.gainDb.coerceIn(-bandMaxMag, bandMaxMag)
+                val fmOffset = HardwareDspController.computeFletcherMunsonOffsetDb(
+                    freqHz = band.centerHz.toFloat(),
+                    volumeRatio = safeVolume,
+                    isMicroDriver = isMicroDriver
+                )
+                val clampedGain = (band.gainDb + fmOffset).coerceIn(-bandMaxMag, bandMaxMag)
                 band.copy(gainDb = ((clampedGain * 10f).roundToInt() / 10f))
             }
         } else {

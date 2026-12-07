@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.ExpandLess
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SurroundSound
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
@@ -49,6 +51,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -60,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -79,6 +83,7 @@ import com.example.model.MasterDspMode
 import com.example.model.SpatialRenderMode
 import com.example.model.StudioEqUiState
 import com.example.model.StudioPreset
+import com.example.model.WorldGenrePresetLibrary
 import com.example.ui.components.DeviceSearch100MSection
 import com.example.ui.components.ReorderablePresetsGrid
 import com.example.ui.components.SectionAiHeaderControls
@@ -171,6 +176,8 @@ fun DspStudioScreen(
     var presetNameInput by remember { mutableStateOf("") }
     var presetPendingDelete by remember { mutableStateOf<StudioPreset?>(null) }
     var presetCategoryFilter by remember { mutableStateOf("All") }
+    var presetSearchQuery by remember { mutableStateOf("") }
+    var allViewLimit by remember { mutableIntStateOf(24) }
     var isPresetArrangeMode by remember { mutableStateOf(false) }
     var focusedArrangePresetId by remember { mutableStateOf<String?>(null) }
 
@@ -456,7 +463,7 @@ fun DspStudioScreen(
                             )
                         }
 
-                        // Slim 1-line Matte [AUTO-TUNE] Hybrid Cloud • Offline DSP Ready Status Pill (No thick green outline)
+                        // Slim 1-line Matte [AUTO-TUNE] 100% Offline Local DSP Ready Status Pill
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant,
                             shape = RoundedCornerShape(8.dp),
@@ -571,6 +578,9 @@ fun DspStudioScreen(
                                                     )
                                                 }
                                             }
+                                        }
+                                        repeat(3 - rowTiles.size) {
+                                            Spacer(modifier = Modifier.weight(1f))
                                         }
                                     }
                                 }
@@ -1232,7 +1242,7 @@ fun DspStudioScreen(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
-                                                    text = "Scores all Industry, 1M Stereo, Master & User presets",
+                                                    text = "Scores all 236 World, Industry, Master, 1M Stereo & User presets",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
@@ -1433,22 +1443,112 @@ fun DspStudioScreen(
                                     onApplyMatch = onApplyDevicePreset100M
                                 )
 
+                                val unifiedOrdered = remember(state.userPresets, state.presetOrderIds, state.hiddenBuiltInPresetIds) {
+                                    state.orderedVisiblePresets()
+                                }
+                                val categoryCounts = remember(unifiedOrdered) {
+                                    val map = HashMap<String, Int>(24)
+                                    map["All"] = unifiedOrdered.size
+                                    var userCount = 0
+                                    for (p in unifiedOrdered) {
+                                        if (p.isUserPreset) userCount++
+                                        map[p.category] = (map[p.category] ?: 0) + 1
+                                    }
+                                    map["User"] = userCount
+                                    map
+                                }
+
+                                // World Genre & Sound Preset Instant Search
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "WORLD GENRE & SOUND LIBRARY",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Text(
+                                            text = "${unifiedOrdered.size} Presets",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.testTag("preset_library_total_count")
+                                        )
+                                    }
+                                    OutlinedTextField(
+                                        value = presetSearchQuery,
+                                        onValueChange = { presetSearchQuery = it },
+                                        singleLine = true,
+                                        placeholder = {
+                                            Text(
+                                                text = "Search any genre (Pahari, K-Pop, Phonk, Jazz, IMAX...)",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Filled.Search,
+                                                contentDescription = "Search sound and genre presets",
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        trailingIcon = if (presetSearchQuery.isNotEmpty()) {
+                                            {
+                                                IconButton(
+                                                    onClick = { presetSearchQuery = "" },
+                                                    modifier = Modifier
+                                                        .size(48.dp)
+                                                        .testTag("preset_library_search_clear")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Close,
+                                                        contentDescription = "Clear preset search",
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
+                                        } else null,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("preset_library_search_input")
+                                    )
+                                }
+
                                 LazyRow(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("preset_category_filter_row")
                                 ) {
-                                    items(listOf("All", "User", "Industry", "1M Stereo", "Master"), key = { it }) { cat ->
+                                    items(WorldGenrePresetLibrary.allCategories, key = { it }) { cat ->
                                         val selected = presetCategoryFilter == cat
+                                        val count = categoryCounts[cat] ?: 0
+                                        val chipTag = "preset_filter_${cat.lowercase(Locale.US).replace(" & ", "_").replace(" ", "_")}"
                                         FilterChip(
                                             selected = selected,
-                                            onClick = { presetCategoryFilter = cat },
-                                            label = { Text(cat, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                            onClick = {
+                                                presetCategoryFilter = cat
+                                                if (cat == "All") allViewLimit = 24
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = if (cat == "All" || count > 0) "$cat ($count)" else cat,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            },
                                             colors = chipColors,
                                             border = chipBorder(selected),
                                             modifier = Modifier
                                                 .height(48.dp)
-                                                .testTag("preset_filter_${cat.lowercase().replace(" ", "_")}")
+                                                .testTag(chipTag)
                                         )
                                     }
                                     if (state.hiddenBuiltInPresetIds.isNotEmpty()) {
@@ -1473,15 +1573,22 @@ fun DspStudioScreen(
                                     }
                                 }
 
-                                val unifiedOrdered = remember(state.userPresets, state.presetOrderIds, state.hiddenBuiltInPresetIds) {
-                                    state.orderedVisiblePresets()
+                                val normalizedQuery = remember(presetSearchQuery) {
+                                    presetSearchQuery.trim().lowercase(Locale.US)
                                 }
-                                val filtered = remember(unifiedOrdered, presetCategoryFilter) {
-                                    if (presetCategoryFilter == "All") {
-                                        unifiedOrdered
-                                    } else {
-                                        unifiedOrdered.filter { it.category == presetCategoryFilter }
+                                val filtered = remember(unifiedOrdered, presetCategoryFilter, normalizedQuery) {
+                                    unifiedOrdered.filter { preset ->
+                                        val matchesCat = when (presetCategoryFilter) {
+                                            "All" -> true
+                                            "User" -> preset.isUserPreset
+                                            else -> preset.category == presetCategoryFilter
+                                        }
+                                        matchesCat && WorldGenrePresetLibrary.matchesQuery(preset, normalizedQuery)
                                     }
+                                }
+                                val shouldPaginate = presetCategoryFilter == "All" && normalizedQuery.isEmpty() && filtered.size > allViewLimit
+                                val displayedPresets = remember(filtered, shouldPaginate, allViewLimit) {
+                                    if (shouldPaginate) filtered.take(allViewLimit) else filtered
                                 }
 
                                 if (filtered.isEmpty()) {
@@ -1492,10 +1599,13 @@ fun DspStudioScreen(
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text(
-                                            text = if (presetCategoryFilter == "User") {
-                                                "No saved User Presets yet — tap Save to create one."
-                                            } else {
-                                                "No presets in this category. Tap Restore to bring back removed presets."
+                                            text = when {
+                                                normalizedQuery.isNotEmpty() ->
+                                                    "No presets match \"$presetSearchQuery\". Try another genre, instrument, or region."
+                                                presetCategoryFilter == "User" ->
+                                                    "No saved User Presets yet — tap Save to create one."
+                                                else ->
+                                                    "No presets in this category. Tap Restore to bring back removed presets."
                                             },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1504,7 +1614,7 @@ fun DspStudioScreen(
                                     }
                                 } else {
                                     ReorderablePresetsGrid(
-                                        presets = filtered,
+                                        presets = displayedPresets,
                                         activeMatchedPresetTitle = state.activeMatchedPresetTitle,
                                         smartAutoActive = state.smartAutoActive,
                                         currentProfileName = profile.profileName,
@@ -1519,6 +1629,45 @@ fun DspStudioScreen(
                                         onRequestDeletePreset = { preset -> presetPendingDelete = preset },
                                         onReorderPreset = onReorderPreset
                                     )
+
+                                    if (shouldPaginate) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = { allViewLimit = (allViewLimit + 36).coerceAtMost(filtered.size) },
+                                                shape = RoundedCornerShape(10.dp),
+                                                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.primary),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .testTag("preset_show_more_button")
+                                            ) {
+                                                Text(
+                                                    text = "Load More (${displayedPresets.size}/${filtered.size})",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            OutlinedButton(
+                                                onClick = { allViewLimit = filtered.size },
+                                                shape = RoundedCornerShape(10.dp),
+                                                border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                                                modifier = Modifier
+                                                    .height(48.dp)
+                                                    .testTag("preset_show_all_button")
+                                            ) {
+                                                Text(
+                                                    text = "All (${filtered.size})",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

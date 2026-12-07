@@ -29,6 +29,9 @@ import kotlin.math.sin
 class AudioTelemetryMonitor(private val context: Context) {
 
     private var visualizer: Visualizer? = null
+    private var attachedSessionId: Int = -1
+    private var consecutiveSilentFrames: Int = 0
+    private var silentFallbackSessionId: Int = -1
     @Volatile
     var isRunning: Boolean = false
         private set
@@ -38,6 +41,11 @@ class AudioTelemetryMonitor(private val context: Context) {
     private val fft15 = FloatArray(15)
     private val smoothedLevels = FloatArray(SpeakerNode.entries.size)
     private val speakerDbs = FloatArray(SpeakerNode.entries.size) { -70f }
+    // Double-buffered publish arrays eliminate 4 per-frame .copyOf() heap allocations (~120 allocs/sec)
+    private val publishFft7 = FloatArray(7)
+    private val publishRta15 = FloatArray(15)
+    private val publishLevels = FloatArray(SpeakerNode.entries.size)
+    private val publishDbs = FloatArray(SpeakerNode.entries.size) { -70f }
     private val defaultNodeCoords = SpeakerNode.defaultNormalizedPositions()
     private var focusX = 0.5f
     private var focusY = 0.5f
@@ -45,14 +53,28 @@ class AudioTelemetryMonitor(private val context: Context) {
 
     @Synchronized
     fun startIfPermitted(): Boolean {
-        if (isRunning) return true
+        val rawPreferred = StudioAudioRuntime.activeAudioSessionId.value.coerceAtLeast(0)
+        val preferredSessionId = if (rawPreferred > 0 && rawPreferred == silentFallbackSessionId) 0 else rawPreferred
+        if (isRunning) {
+            if (attachedSessionId == preferredSessionId) return true
+            stopAndRelease()
+        }
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
             return false
         }
         return try {
-            val vis = Visualizer(0)
+            var resolvedSessionId = preferredSessionId
+            val vis = if (preferredSessionId > 0) {
+                runCatching { Visualizer(preferredSessionId) }.getOrElse { err ->
+                    Log.w(TAG, "Visualizer attach on session $preferredSessionId failed, falling back to session 0: ${err.message}")
+                    resolvedSessionId = 0
+                    Visualizer(0)
+                }
+            } else {
+                Visualizer(0)
+            }
             val sizes = Visualizer.getCaptureSizeRange()
             val captureSize = 512.coerceIn(sizes[0], sizes[1])
             vis.captureSize = captureSize
@@ -83,6 +105,8 @@ class AudioTelemetryMonitor(private val context: Context) {
             )
             vis.enabled = true
             visualizer = vis
+            attachedSessionId = resolvedSessionId
+            consecutiveSilentFrames = 0
             isRunning = true
             true
         } catch (t: Throwable) {
@@ -92,11 +116,35 @@ class AudioTelemetryMonitor(private val context: Context) {
         }
     }
 
+    @Synchronized
+    fun rebindSessionIfNeeded(sessionId: Int) {
+        val targetSessionId = sessionId.coerceAtLeast(0)
+        if (targetSessionId != silentFallbackSessionId) {
+            silentFallbackSessionId = -1
+        }
+        if (!isRunning) return
+        val resolvedTarget = if (targetSessionId > 0 && targetSessionId == silentFallbackSessionId) 0 else targetSessionId
+        if (attachedSessionId == resolvedTarget) return
+        stopAndRelease()
+        startIfPermitted()
+    }
+
+    @Synchronized
+    private fun fallbackToSessionZero(failedSessionId: Int) {
+        if (!isRunning || attachedSessionId != failedSessionId || failedSessionId <= 0) return
+        Log.w(TAG, "Visualizer session $failedSessionId returned consecutive silent frames; falling back to global session 0")
+        silentFallbackSessionId = failedSessionId
+        consecutiveSilentFrames = 0
+        stopAndRelease()
+        startIfPermitted()
+    }
+
     private val captureLock = Any()
 
     @Synchronized
     fun stopAndRelease() {
         isRunning = false
+        attachedSessionId = -1
         runCatching {
             visualizer?.enabled = false
             visualizer?.setDataCaptureListener(null, 0, false, false)
@@ -114,18 +162,41 @@ class AudioTelemetryMonitor(private val context: Context) {
 
     private var lastDspModulationMs = 0L
 
-    private fun processFftBytes(fft: ByteArray, samplingRate: Int = 48_000) {
-        val fft7Snapshot: FloatArray
-        val levelsSnapshot: FloatArray
-        val dbsSnapshot: FloatArray
-        val rta15Snapshot: FloatArray
+    @androidx.annotation.VisibleForTesting
+    internal fun processFftFrameForTest(
+        fft: ByteArray,
+        samplingRate: Int = 48_000,
+        nowMs: Long = System.currentTimeMillis(),
+        nowUptimeMs: Long = nowMs
+    ) {
+        val prevRunning = isRunning
+        isRunning = true
+        try {
+            processFftBytes(
+                fft = fft,
+                samplingRate = samplingRate,
+                nowOverrideMs = nowMs,
+                nowUptimeOverrideMs = nowUptimeMs
+            )
+        } finally {
+            isRunning = prevRunning
+        }
+    }
+
+    private fun processFftBytes(
+        fft: ByteArray,
+        samplingRate: Int = 48_000,
+        nowOverrideMs: Long? = null,
+        nowUptimeOverrideMs: Long? = null
+    ) {
         val peakDbSnapshot: Float
         val focusXSnapshot: Float
         val focusYSnapshot: Float
+        var sessionToFallback = -1
 
         synchronized(captureLock) {
             if (!isRunning) return
-            val now = System.currentTimeMillis()
+            val now = nowOverrideMs ?: System.currentTimeMillis()
             // Never process faster than ~33 ms (30 FPS cap)
             if (now - lastFrameEmitMs < 33L) return
             lastFrameEmitMs = now
@@ -153,6 +224,21 @@ class AudioTelemetryMonitor(private val context: Context) {
                 overallEnergy += fft7[band]
             }
 
+            // If attached to a non-zero session that yields consecutive silent frames while music plays,
+            // fall back cleanly to global session 0 so live AI adaptation & decoder never stall.
+            if (attachedSessionId > 0 && StudioAudioRuntime.isAudioActive.value) {
+                if (overallEnergy < SILENT_FRAME_ENERGY_THRESHOLD) {
+                    consecutiveSilentFrames++
+                    if (consecutiveSilentFrames >= SILENT_FALLBACK_FRAME_THRESHOLD) {
+                        sessionToFallback = attachedSessionId
+                    }
+                } else {
+                    consecutiveSilentFrames = 0
+                }
+            } else if (overallEnergy >= SILENT_FRAME_ENERGY_THRESHOLD) {
+                consecutiveSilentFrames = 0
+            }
+
             // 15 ISO-spaced RTA bins (0 allocations, normalized 0f..1f for leaf EQ RTA overlay)
             val rtaMaxUpper = min(half - 1, 225)
             for (b in 0 until 15) {
@@ -178,8 +264,12 @@ class AudioTelemetryMonitor(private val context: Context) {
 
             val profile = StudioAudioRuntime.activeProfileSnapshot
             val bypass = StudioAudioRuntime.activeBypass
-            val audioLive = StudioAudioRuntime.isAudioActive.value && StudioAudioRuntime.isScreenInteractive.value && !bypass
-            val decodeActive = audioLive && StudioAudioRuntime.aiAutoEqActive && profile.soundSeparationEnabled
+            val hasLiveFftSignal = overallEnergy > 0.05f
+            val audioLive = (StudioAudioRuntime.isAudioActive.value || hasLiveFftSignal) &&
+                StudioAudioRuntime.isScreenInteractive.value &&
+                !bypass
+            val aiAccess = StudioEqPipeline.snapshot.value.aiAccessEnabled && StudioAudioRuntime.aiAccessEnabled
+            val decodeActive = audioLive && aiAccess && profile.soundSeparationEnabled
             if (decodeActive) {
                 val track = StudioAudioRuntime.currentTrack.value
                 StudioAudioRuntime.instrumentDecoder.decodeRawFftZeroAlloc(
@@ -187,16 +277,30 @@ class AudioTelemetryMonitor(private val context: Context) {
                     samplingRate = samplingRate,
                     nowMs = now,
                     trackTitle = track.title,
-                    trackArtist = track.artist
+                    trackArtist = track.artist,
+                    soundSeparationMode = profile.effectiveSoundSeparationMode,
+                    masterX = StudioAudioRuntime.liveMasterX,
+                    masterY = StudioAudioRuntime.liveMasterY,
+                    trackPackageName = track.packageName
                 )
+            } else if (!aiAccess || bypass || !profile.soundSeparationEnabled || !audioLive) {
                 StudioAudioRuntime.hardwareDsp.updateDecodedInstrumentWeightsZeroAlloc(
                     decoder = StudioAudioRuntime.instrumentDecoder,
-                    aiAccessEnabled = true,
-                    soundSeparationEnabled = true
+                    aiAccessEnabled = false,
+                    soundSeparationEnabled = false
                 )
-                if (now - lastDspModulationMs >= 80L) {
+            }
+
+            if (audioLive && aiAccess && (profile.soundSeparationEnabled || StudioAudioRuntime.master360OrbitEnabled)) {
+                val nowUptime = nowUptimeOverrideMs ?: android.os.SystemClock.uptimeMillis()
+                // Unified 12.5 Hz (80 ms) cadence: skip redundant dispatch when masterOrbitRunnable is actively ticking
+                if (!StudioAudioRuntime.isOrbitLoopActive &&
+                    nowUptime - StudioAudioRuntime.lastFlowTickDispatchMs >= 80L &&
+                    now - lastDspModulationMs >= 80L
+                ) {
                     lastDspModulationMs = now
-                    StudioAudioRuntime.hardwareDsp.applyMaster360Position(
+                    StudioAudioRuntime.lastFlowTickDispatchMs = nowUptime
+                    StudioEqPipeline.dispatchSynchronizedFlowTick(
                         masterX = StudioAudioRuntime.liveMasterX,
                         masterY = StudioAudioRuntime.liveMasterY,
                         profile = profile,
@@ -205,33 +309,32 @@ class AudioTelemetryMonitor(private val context: Context) {
                         clippingGuard = StudioAudioRuntime.activeClippingGuard
                     )
                 }
-            } else {
-                StudioAudioRuntime.hardwareDsp.updateDecodedInstrumentWeightsZeroAlloc(
-                    decoder = StudioAudioRuntime.instrumentDecoder,
-                    aiAccessEnabled = false,
-                    soundSeparationEnabled = false
-                )
             }
 
             computeSpeakerTelemetry(profile, bypass, overallEnergy / 7f, decodeActive)
 
             peakDbSnapshot = speakerDbs[0]
-            levelsSnapshot = smoothedLevels.copyOf()
-            dbsSnapshot = speakerDbs.copyOf()
-            fft7Snapshot = fft7.copyOf()
-            rta15Snapshot = fft15.copyOf()
+            System.arraycopy(smoothedLevels, 0, publishLevels, 0, smoothedLevels.size)
+            System.arraycopy(speakerDbs, 0, publishDbs, 0, speakerDbs.size)
+            System.arraycopy(fft7, 0, publishFft7, 0, fft7.size)
+            System.arraycopy(fft15, 0, publishRta15, 0, fft15.size)
             focusXSnapshot = focusX
             focusYSnapshot = focusY
         }
 
+        if (sessionToFallback > 0) {
+            fallbackToSessionZero(sessionToFallback)
+            return
+        }
+
         StudioAudioRuntime.publishTelemetry(
             peakDb = peakDbSnapshot,
-            levels = levelsSnapshot,
-            dbs = dbsSnapshot,
-            fft7 = fft7Snapshot,
+            levels = publishLevels,
+            dbs = publishDbs,
+            fft7 = publishFft7,
             focusX = focusXSnapshot,
             focusY = focusYSnapshot,
-            rta15 = rta15Snapshot
+            rta15 = publishRta15
         )
     }
 
@@ -360,6 +463,8 @@ class AudioTelemetryMonitor(private val context: Context) {
 
     companion object {
         private const val TAG = "AudioTelemetryMonitor"
+        private const val SILENT_FRAME_ENERGY_THRESHOLD = 0.005f
+        private const val SILENT_FALLBACK_FRAME_THRESHOLD = 8
         private val FFT_BIN_RANGES = intArrayOf(1, 3, 6, 12, 24, 48, 96, 220)
         private val FFT_BIN_RANGES_15 = intArrayOf(1, 2, 3, 4, 6, 8, 11, 15, 21, 29, 41, 58, 82, 116, 162, 225)
     }

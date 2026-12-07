@@ -1002,8 +1002,7 @@ enum class DspSource(val id: String, val label: String) {
     INDUSTRY_DSP("INDUSTRY_DSP", "Industry DSP"),
     BANK_11M("BANK_11M", "11M Bank"),
     STEREO_1M("STEREO_1M", "1M Stereo Bank"),
-    USER_PRESET("USER_PRESET", "User Preset"),
-    GEMINI_CLOUD_AI("GEMINI_CLOUD_AI", "Gemini Cloud AI");
+    USER_PRESET("USER_PRESET", "User Preset");
 
     companion object {
         fun fromId(id: String?): DspSource =
@@ -1091,10 +1090,6 @@ data class StudioEqUiState(
     val effectiveSoundSeparationMode: SoundSeparationMode = SoundSeparationMode.PAHARI_FOLK,
     val userOverrodeSoundSeparationMode: Boolean = false,
     val activeMusicGenreLabel: String = "Multi-Genre AI",
-    val cloudAiEnabled: Boolean = true, // Hybrid Gemini Cloud AI toggle in Pro Settings
-    val cloudApiKeyOverride: String = "", // Optional masked Settings override (never logged)
-    val hasEffectiveCloudApiKey: Boolean = false,
-    val cloudAiStatusLabel: String = "Hybrid Local + Cloud Ready",
     val dspSource: DspSource = DspSource.INDUSTRY_DSP,
     val activeMatchedPresetTitle: String? = null,
     val smartAutoActive: Boolean = false,
@@ -1123,6 +1118,9 @@ data class StudioEqUiState(
     val userOverrodeOrbitRadius: Boolean = false,
     val lockedFlowNodes: Set<String> = emptySet(),
     val userLockedPeqBands: Set<Int> = emptySet(),
+    val userLockedBands10: Set<Int> = emptySet(),
+    val userLockedBands15: Set<Int> = emptySet(),
+    val userLockedPreamp: Boolean = false,
     // Pin-ON ("Build Around It") enhancer flags: when user turns a toggle ON, AI keeps it ON & adapts around it
     val userPinnedBassBoost: Boolean = false,
     val userPinnedVocalClarity: Boolean = false,
@@ -1142,7 +1140,7 @@ data class StudioEqUiState(
     val estimatedBpm: Float = 100f,
     val liveRmsEnergy: Float = 0.5f,
     val lastShiftRampMs: Int = 350,
-    val dolbyAtmosSynergyAuto: Boolean = true,
+    val dolbyAtmosSynergyAuto: Boolean = false,
     val dolbyAtmosDetected: Boolean = false,
     val dolbyAtmosName: String = "",
     val darkTheme: Boolean = true,
@@ -1191,11 +1189,13 @@ data class StudioEqUiState(
     val activeDeviceCategoryLabel: String = "Phone Speaker",
     val activeDeviceTypeManualOverride: Boolean = false,
     val manualDeviceTypeOverrides: Map<String, DeviceCategory100M> = emptyMap(),
+    val learnedTasteSampleCount: Int = 0,
+    val learnedTasteDeviceLabel: String = "Phone Internal Speaker",
     val estimatedRamMb: Float = 0f,
     val snackbarMessage: String? = null
 ) {
     val isDolbySynergyActive: Boolean
-        get() = dolbyAtmosSynergyAuto && dolbyAtmosDetected
+        get() = dolbyAtmosSynergyAuto
     /**
      * Unified, user-ordered list of all visible `INDUSTRY & USER PRESETS` (excluding the
      * dedicated `auto` Smart Auto banner card and any hidden built-in presets).
@@ -1738,5 +1738,5 @@ object IndustryPresetCatalog {
             stereoLayoutName = "1M Stereo: Warm Analog Wide",
             soundSeparationMode = SoundSeparationMode.ROCK_LIVE
         )
-    )
+    ) + WorldGenrePresetLibrary.allWorldPresets
 }

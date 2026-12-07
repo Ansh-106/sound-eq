@@ -336,11 +336,21 @@ fun FlowSpeakerMapScreen(
                                 selectedLabelColor = primaryColor
                             ),
                             modifier = Modifier
-                                .heightIn(min = 34.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("flow_sep_mode_${mode.id}")
                         )
                     }
                 }
+
+                LiveSoundObjectsStrip(
+                    soundSeparationEnabled = state.soundSeparationEnabled,
+                    isAudioActive = state.isAudioActive,
+                    bypass = state.bypass,
+                    primaryColor = primaryColor,
+                    emeraldColor = emeraldColor,
+                    mutedColor = mutedColor,
+                    borderColor = borderColor
+                )
             }
         }
     }
@@ -1377,5 +1387,111 @@ private fun MotionParameterSliderRow(
                 .fillMaxWidth()
                 .testTag(sliderTag)
         )
+    }
+}
+
+@Composable
+private fun LiveSoundObjectsStrip(
+    soundSeparationEnabled: Boolean,
+    isAudioActive: Boolean,
+    bypass: Boolean,
+    primaryColor: Color,
+    emeraldColor: Color,
+    mutedColor: Color,
+    borderColor: Color
+) {
+    // Leaf observer: collects runtime telemetry pulse without recomposing parent screen
+    val pulseTick by StudioAudioRuntime.masterPeakDb.collectAsStateWithLifecycle()
+    val decoder = StudioAudioRuntime.instrumentDecoder
+    val isMovie = decoder.isMovieContextActive
+    val estimates = remember(pulseTick, soundSeparationEnabled, isAudioActive, bypass, isMovie) {
+        com.example.dsp.InstrumentPositionDecoder.InstrumentRole.entries.map { role ->
+            decoder.getEstimate(role)
+        }
+    }
+    val activeCount = estimates.count { it.isGateActive && it.confidence >= com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("flow_live_sound_objects_strip"),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val headerLabel = when {
+            !soundSeparationEnabled || bypass -> "SEPARATION OFF"
+            isMovie -> "MOVIE 3D ($activeCount)"
+            else -> "STAGE AI ($activeCount)"
+        }
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = if (soundSeparationEnabled && !bypass && activeCount > 0) {
+                emeraldColor.copy(alpha = 0.14f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            },
+            border = BorderStroke(
+                0.5.dp,
+                if (soundSeparationEnabled && !bypass && activeCount > 0) emeraldColor else borderColor
+            )
+        ) {
+            Text(
+                text = headerLabel,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = if (soundSeparationEnabled && !bypass && activeCount > 0) emeraldColor else mutedColor,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                maxLines = 1
+            )
+        }
+
+        LazyRow(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            items(
+                items = estimates,
+                key = { it.role.id }
+            ) { est ->
+                val isActive = soundSeparationEnabled &&
+                    !bypass &&
+                    est.isGateActive &&
+                    est.confidence >= com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE
+                val shortLabel = if (isMovie) {
+                    when (est.role) {
+                        com.example.dsp.InstrumentPositionDecoder.InstrumentRole.KICK_DHOL_SUB -> "LFE"
+                        com.example.dsp.InstrumentPositionDecoder.InstrumentRole.LEAD_VOCALS -> "DIALOGUE"
+                        com.example.dsp.InstrumentPositionDecoder.InstrumentRole.BANSURI_FLUTE_MELODY -> "SFX"
+                        com.example.dsp.InstrumentPositionDecoder.InstrumentRole.PERCUSSION_JHANJHAR_AIR -> "ATMOS"
+                        com.example.dsp.InstrumentPositionDecoder.InstrumentRole.PADS_HARMONIUM_REVERB -> "SCORE"
+                    }
+                } else {
+                    when (est.role) {
+                        com.example.dsp.InstrumentPositionDecoder.InstrumentRole.KICK_DHOL_SUB -> "BASS"
+                        com.example.dsp.InstrumentPositionDecoder.InstrumentRole.LEAD_VOCALS -> "VOCAL"
+                        com.example.dsp.InstrumentPositionDecoder.InstrumentRole.BANSURI_FLUTE_MELODY -> "INST"
+                        com.example.dsp.InstrumentPositionDecoder.InstrumentRole.PERCUSSION_JHANJHAR_AIR -> "AIR"
+                        com.example.dsp.InstrumentPositionDecoder.InstrumentRole.PADS_HARMONIUM_REVERB -> "PAD"
+                    }
+                }
+                val pctText = if (isActive) "${(est.confidence * 100f).toInt()}% -> ${est.primaryNode.key}" else "-> ${est.primaryNode.key}"
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (isActive) primaryColor.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(0.5.dp, if (isActive) primaryColor.copy(alpha = 0.65f) else borderColor),
+                    modifier = Modifier.testTag("flow_sound_obj_${est.role.id}")
+                ) {
+                    Text(
+                        text = "$shortLabel $pctText",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isActive) primaryColor else mutedColor,
+                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                        maxLines = 1
+                    )
+                }
+            }
+        }
     }
 }

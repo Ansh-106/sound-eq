@@ -61,9 +61,21 @@ class MediaSessionTrackListener : NotificationListenerService() {
 
     private fun syncControllers(controllers: List<MediaController>) {
         synchronized(controllersLock) {
-            cleanupControllersLocked()
+            val activeTokens = HashSet<MediaSession.Token>(controllers.size)
+            for (controller in controllers) {
+                activeTokens.add(controller.sessionToken)
+            }
+            // Unregister ONLY sessions that are no longer active (avoids full callback churn & flicker)
+            val staleTokens = trackedControllers.keys.filter { it !in activeTokens }
+            for (stale in staleTokens) {
+                trackedControllers.remove(stale)?.let { (oldController, oldCb) ->
+                    runCatching { oldController.unregisterCallback(oldCb) }
+                }
+            }
+            // Register ONLY newly appearing sessions
             for (controller in controllers) {
                 val token = controller.sessionToken
+                if (trackedControllers.containsKey(token)) continue
                 val cb = object : MediaController.Callback() {
                     override fun onMetadataChanged(metadata: MediaMetadata?) {
                         if (shouldPublishFrom(controller, controller.playbackState)) {
@@ -84,9 +96,6 @@ class MediaSessionTrackListener : NotificationListenerService() {
                     }
                 }
                 runCatching {
-                    trackedControllers.remove(token)?.let { (oldController, oldCb) ->
-                        runCatching { oldController.unregisterCallback(oldCb) }
-                    }
                     controller.registerCallback(cb)
                     trackedControllers[token] = controller to cb
                 }

@@ -31,7 +31,7 @@ import kotlin.math.sin
 
 /**
  * Triple-AI Song Selector, 1M Stereo Pre-Layout, 360° Spatial & [FLOW] Speaker Judge,
- * and Hybrid Gemini Cloud AI Engine:
+ * and 100% Local Offline 1B/100M Acoustic Manifold Engine:
  *
  * - **AI #1 (11M DSP + 1M Stereo Pre-Layout Retriever):** Queries [CentroidBankEngine] via
  *   read-only [MappedLutBankReader] in < 20 ms with a 10-slot circular cooldown.
@@ -49,7 +49,6 @@ import kotlin.math.sin
  */
 class SongIqEngine(
     private val bankEngine: CentroidBankEngine,
-    private val cloudAdvisor: GeminiCloudAdvisor = GeminiCloudAdvisor(),
     private val phoneManifold: PhoneSpeakerManifold5M = PhoneSpeakerManifold5M(bankEngine.bankDirectory),
     val pahariManifold: PahariMusicManifold100M = PahariMusicManifold100M(bankEngine.bankDirectory),
     val allGenreManifold: AllGenreMusicManifold100M = AllGenreMusicManifold100M(bankEngine.bankDirectory),
@@ -163,6 +162,10 @@ class SongIqEngine(
         val allGenreFamily: AllGenreMusicManifold100M.MusicGenreFamily? = null,
         val allGenrePresetId100M: Long? = null,
         val recommendedSeparationMode: com.example.model.SoundSeparationMode = com.example.model.SoundSeparationMode.PAHARI_FOLK,
+        val matchedPresetId: String? = null,
+        val detectedSongType: PresetLibraryAiIntelligence.SongType = PresetLibraryAiIntelligence.SongType.POP_MODERN_VOCAL,
+        val detectedSection: PresetLibraryAiIntelligence.SongSection = PresetLibraryAiIntelligence.SongSection.VOCAL_VERSE,
+        val sectionTransitionReason: String = "",
         val profileLabel: String,
         val statusMessage: String,
         val searchTimeMs: Float
@@ -199,6 +202,9 @@ class SongIqEngine(
     // Dedicated lock serializing all live FFT/onset ring buffer access across threads
     private val ringLock = Any()
 
+    // Stateful 8-section musical transition detector with hysteresis & anti-thrashing cooldowns
+    val sectionDirector = PresetLibraryAiIntelligence.MidSongSectionDirector()
+
     @Volatile
     var latestEstimatedBpm: Float = 100f
         private set
@@ -223,6 +229,8 @@ class SongIqEngine(
             lastOnsetTimeMs = 0L
             prevLowEndEnergy = 0.5f
         }
+        sectionDirector.resetForNewTrack()
+        allGenreManifold.resetGenreHysteresis()
     }
 
     /**
@@ -541,7 +549,8 @@ class SongIqEngine(
         userOverrodeMidShift: Boolean = false,
         dolbySynergyActive: Boolean = false,
         outputKind: ConnectedOutputKind? = null,
-        deviceCategory100M: DeviceCategory100M? = null
+        deviceCategory100M: DeviceCategory100M? = null,
+        learnedTasteResidual: com.example.data.StudioStorageRepository.DeviceTasteResidual? = null
     ): AdaptationResult? {
         if (!aiAccessEnabled) return null
 
@@ -561,6 +570,7 @@ class SongIqEngine(
         val recentAvgCopy: FloatArray
         val spectralDeltaCopy: FloatArray
         val delta: Float
+        var sectionDecision: PresetLibraryAiIntelligence.SectionTransitionDecision? = null
         synchronized(ringLock) {
             val slot = fftRing[ringHead]
             for (i in 0 until 7) {
@@ -603,7 +613,20 @@ class SongIqEngine(
             }
 
             delta = max(absSum / 7f, (relSum / 7f) * 0.35f)
-            if (!delta.isFinite() || delta <= effectiveSens.deltaThreshold) {
+            val cleanTitleForSection = stripYoutubeBoilerplate(track.displayTitle)
+            sectionDecision = sectionDirector.evaluateLiveSection(
+                fft7 = recentAvg,
+                spectralDelta = spectralDelta,
+                spectralMagnitudeDelta = delta,
+                nowMs = nowMs,
+                sensitivity = effectiveSens,
+                estimatedBpm = pacing.estimatedBpm,
+                onsetFlux = pacing.onsetFlux,
+                cleanTitle = cleanTitleForSection,
+                packageName = track.packageName
+            )
+            val confirmedSectionShift = sectionDecision.shouldSwitchPreset && delta >= (effectiveSens.deltaThreshold * 0.62f)
+            if (!delta.isFinite() || (delta <= effectiveSens.deltaThreshold && !confirmedSectionShift)) {
                 return null
             }
 
@@ -611,6 +634,9 @@ class SongIqEngine(
             recentAvgCopy = recentAvg.copyOf()
             spectralDeltaCopy = spectralDelta.copyOf()
         }
+        val effectiveRampMs = sectionDecision?.takeIf { it.shouldSwitchPreset }?.recommendedRampMs
+            ?: pacing.recommendedRampMs
+        val transitionReason = sectionDecision?.takeIf { it.shouldSwitchPreset }?.transitionReason ?: ""
         return runTripleAiArbitration(
             fft7 = recentAvgCopy,
             spectralDelta = spectralDeltaCopy,
@@ -652,12 +678,14 @@ class SongIqEngine(
             userPinnedVocalClarity = userPinnedVocalClarity,
             userPinnedTrebleAir = userPinnedTrebleAir,
             userPinnedSpeakerProtection = userPinnedSpeakerProtection,
-            recommendedRampMs = pacing.recommendedRampMs,
+            recommendedRampMs = effectiveRampMs,
             estimatedBpm = pacing.estimatedBpm,
             liveRmsEnergy = pacing.rmsEnergy,
             dolbySynergyActive = dolbySynergyActive,
             outputKind = outputKind,
-            deviceCategory100M = deviceCategory100M
+            deviceCategory100M = deviceCategory100M,
+            learnedTasteResidual = learnedTasteResidual,
+            sectionTransitionReason = transitionReason
         )
     }
 
@@ -705,7 +733,8 @@ class SongIqEngine(
         userPinnedSpeakerProtection: Boolean = false,
         dolbySynergyActive: Boolean = false,
         outputKind: ConnectedOutputKind? = null,
-        deviceCategory100M: DeviceCategory100M? = null
+        deviceCategory100M: DeviceCategory100M? = null,
+        learnedTasteResidual: com.example.data.StudioStorageRepository.DeviceTasteResidual? = null
     ): AdaptationResult {
         val safe = sanitizeFft(fft7)
         val pacing = analyzeBeatAndPacing(
@@ -761,198 +790,8 @@ class SongIqEngine(
             liveRmsEnergy = pacing.rmsEnergy,
             dolbySynergyActive = dolbySynergyActive,
             outputKind = outputKind,
-            deviceCategory100M = deviceCategory100M
-        )
-    }
-
-    /**
-     * Hybrid Local + Cloud AI synthesis:
-     * 1. Computes fast local 4-Stage Acoustic Pipeline (`MappedByteBuffer` 11M/LUT + 1M Stereo + 5M Phone-360 + FLOW Judge).
-     * 2. When `aiAccessEnabled && cloudAiEnabled` and an effective API key is present, requests
-     *    structured mastering advice from Gemini HTTPS (`2.5s` timeout) and merges it safely while
-     *    strictly enforcing per-section AI switches, manual overrides, `-2.0..0.0 dB` preamp clamping,
-     *    and route-safe 3D bounds.
-     * 3. On offline, disabled, missing key, or timeout/error, returns the local baseline with `0 ms` stall.
-     */
-    suspend fun synthesizeForTrackHybrid(
-        context: Context?,
-        track: MediaTrackInfo,
-        effectiveTarget: AudioTarget,
-        currentProfile: DeviceProfile,
-        aiAccessEnabled: Boolean,
-        cloudAiEnabled: Boolean,
-        effectiveApiKey: String,
-        fft7: FloatArray = defaultEnvelopeForTrack(track),
-        sensitivity: MidShiftSensitivity = MidShiftSensitivity.NORMAL,
-        userOverrodeMaster: Boolean,
-        userOverrodeBeta: Boolean,
-        userOverrodeSpatial: Boolean = false,
-        userOverrodeStereo: Boolean = false,
-        userOverrodePresets: Boolean = false,
-        userOverrodeIndustryRack: Boolean = false,
-        userOverrodeMsImager: Boolean = false,
-        userOverrodeSubExciter: Boolean = false,
-        userOverrodeMultibandGlue: Boolean = false,
-        userOverrodeTruePeakLimiter: Boolean = false,
-        userOverrodeLrBalance: Boolean = false,
-        userOverrodeFlowMap: Boolean = false,
-        lockedFlowNodes: Set<String> = emptySet(),
-        aiAllowsPresets: Boolean = true,
-        aiAllowsMaster: Boolean = true,
-        aiAllowsIndustryRack: Boolean = true,
-        aiAllowsMsImager: Boolean = true,
-        aiAllowsSubExciter: Boolean = true,
-        aiAllowsMultibandGlue: Boolean = true,
-        aiAllowsTruePeakLimiter: Boolean = true,
-        aiAllowsLrBalance: Boolean = true,
-        aiAllowsBeta: Boolean = true,
-        aiAllowsSpatial: Boolean = true,
-        aiAllowsFlowMap: Boolean = true,
-        aiAllowsPeq: Boolean = true,
-        lockedPeqBands: Set<Int> = emptySet(),
-        userPresets: List<StudioPreset> = emptyList(),
-        hiddenBuiltInPresetIds: Set<String> = emptySet(),
-        userPinnedBassBoost: Boolean = false,
-        userPinnedVocalClarity: Boolean = false,
-        userPinnedTrebleAir: Boolean = false,
-        userPinnedSpeakerProtection: Boolean = false,
-        dolbySynergyActive: Boolean = false,
-        outputKind: ConnectedOutputKind? = null,
-        deviceName: String = "",
-        deviceTypeLabel: String = "",
-        deviceCategory100M: DeviceCategory100M? = null
-    ): AdaptationResult {
-        val safeFft = sanitizeFft(fft7)
-        val localBaseline = synthesizeForTrack(
-            track = track,
-            effectiveTarget = effectiveTarget,
-            currentProfile = currentProfile,
-            fft7 = safeFft,
-            sensitivity = sensitivity,
-            userOverrodeMaster = userOverrodeMaster,
-            userOverrodeBeta = userOverrodeBeta,
-            userOverrodeSpatial = userOverrodeSpatial,
-            userOverrodeStereo = userOverrodeStereo,
-            userOverrodePresets = userOverrodePresets,
-            userOverrodeIndustryRack = userOverrodeIndustryRack,
-            userOverrodeMsImager = userOverrodeMsImager,
-            userOverrodeSubExciter = userOverrodeSubExciter,
-            userOverrodeMultibandGlue = userOverrodeMultibandGlue,
-            userOverrodeTruePeakLimiter = userOverrodeTruePeakLimiter,
-            userOverrodeLrBalance = userOverrodeLrBalance,
-            userOverrodeFlowMap = userOverrodeFlowMap,
-            lockedFlowNodes = lockedFlowNodes,
-            aiAllowsPresets = aiAllowsPresets,
-            aiAllowsMaster = aiAllowsMaster,
-            aiAllowsIndustryRack = aiAllowsIndustryRack,
-            aiAllowsMsImager = aiAllowsMsImager,
-            aiAllowsSubExciter = aiAllowsSubExciter,
-            aiAllowsMultibandGlue = aiAllowsMultibandGlue,
-            aiAllowsTruePeakLimiter = aiAllowsTruePeakLimiter,
-            aiAllowsLrBalance = aiAllowsLrBalance,
-            aiAllowsBeta = aiAllowsBeta,
-            aiAllowsSpatial = aiAllowsSpatial,
-            aiAllowsFlowMap = aiAllowsFlowMap,
-            aiAllowsPeq = aiAllowsPeq,
-            lockedPeqBands = lockedPeqBands,
-            userPresets = userPresets,
-            hiddenBuiltInPresetIds = hiddenBuiltInPresetIds,
-            userPinnedBassBoost = userPinnedBassBoost,
-            userPinnedVocalClarity = userPinnedVocalClarity,
-            userPinnedTrebleAir = userPinnedTrebleAir,
-            userPinnedSpeakerProtection = userPinnedSpeakerProtection,
-            dolbySynergyActive = dolbySynergyActive,
-            outputKind = outputKind,
-            deviceCategory100M = deviceCategory100M
-        )
-
-        if (!aiAccessEnabled || !cloudAiEnabled) {
-            return localBaseline
-        }
-        val cleanKey = GeminiCloudAdvisor.sanitizeApiKey(effectiveApiKey)
-        if (cleanKey.isEmpty()) {
-            return localBaseline
-        }
-
-        val advice = cloudAdvisor.requestTrackAdvice(
-            context = context,
-            apiKey = cleanKey,
-            track = track,
-            target = effectiveTarget,
-            fft7 = safeFft,
-            deviceName = deviceName,
-            deviceTypeLabel = deviceTypeLabel
-        ) ?: return localBaseline
-
-        val cloudEqCap = if (dolbySynergyActive) 3.5f else 12.0f
-        // Blend 70% Cloud EQ + 30% Local LUT baseline for smooth, zero-harshness musicality
-        val blendedBands = List(10) { idx ->
-            val raw = 0.70f * advice.bands[idx] + 0.30f * localBaseline.bands[idx]
-            val clamped = if (raw.isFinite()) raw.coerceIn(-minOf(10.0f, cloudEqCap), minOf(10.0f, cloudEqCap)) else 0f
-            ((clamped * 10f).roundToInt() / 10f)
-        }
-        val clampedPreamp = advice.preampDb.coerceIn(-2.0f, 0.0f)
-
-        val canMaster = aiAllowsMaster && !userOverrodeMaster
-        val canBeta = aiAllowsBeta && !userOverrodeBeta
-        val canSpatial = aiAllowsSpatial && !userOverrodeSpatial
-        val canStereo = aiAllowsSpatial && !userOverrodeStereo
-
-        val chosenMaster = if (canMaster) advice.masterDsp else currentProfile.masterDsp
-        val chosenBeta = if (canBeta) advice.betaDsp else currentProfile.betaDsp
-        val chosenSpatialMode = if (canSpatial) advice.spatialMode else currentProfile.spatialMode
-        val rawChosenWidth = if (canSpatial) advice.spatialWidth else currentProfile.spatialWidth
-        val chosenSpatialWidth = if (dolbySynergyActive) rawChosenWidth.coerceIn(0.95f, 1.08f) else rawChosenWidth
-        val chosenSpatialDepth = if (canSpatial) advice.spatialDepth else currentProfile.spatialDepth
-        val rawChosenRoom = if (canSpatial) advice.spatialRoomSize else currentProfile.spatialRoomSize
-        val chosenSpatialRoom = if (dolbySynergyActive) rawChosenRoom.coerceIn(0.0f, 0.12f) else rawChosenRoom
-        val chosenStereoLayout = if (canStereo) advice.stereoLayout else currentProfile.stereoLayoutName
-        val safeMonoCutoff = advice.lowEndMonoAnchorHz.coerceIn(120, if (dolbySynergyActive) 140 else 150)
-
-        val shortTitle = track.displayTitle.ifBlank { "Live Acoustic Stream" }.let {
-            if (it.length > 22) it.take(20) + ".." else it
-        }
-        val cloudPeq = if (aiAllowsPeq) {
-            val baseTemplate = localBaseline.peqBands?.takeIf { it.isNotEmpty() }
-                ?: EqBandHelper.defaultPeqBandsFrom(blendedBands)
-            val updated = baseTemplate.mapIndexed { idx, band ->
-                val g = blendedBands.getOrElse(idx) { band.gainDb }.coerceIn(-cloudEqCap, cloudEqCap)
-                val roundedG = (g * 10f).roundToInt() / 10f
-                val active = when {
-                    idx == 0 || idx == baseTemplate.lastIndex -> true
-                    abs(roundedG) < 0.15f -> false
-                    else -> true
-                }
-                band.copy(gainDb = if (active) roundedG else 0.0f, enabled = active)
-            }
-            EqBandHelper.mergeAiPeqWithLocks(
-                currentPeq = currentProfile.peqBands,
-                aiPeq = EqBandHelper.enforceAscendingFrequencies(updated),
-                lockedIndices = lockedPeqBands,
-                dolbySynergyActive = dolbySynergyActive
-            )
-        } else {
-            currentProfile.peqBands
-        }
-        val formattedWidth = String.format(Locale.US, "%.2fx", chosenSpatialWidth)
-        return localBaseline.copy(
-            bands = blendedBands,
-            bands15 = EqBandHelper.resample10To15(blendedBands),
-            peqBands = cloudPeq,
-            preampDb = clampedPreamp,
-            masterDsp = chosenMaster,
-            betaDsp = chosenBeta,
-            dspSource = DspSource.GEMINI_CLOUD_AI,
-            judgeScore = max(localBaseline.judgeScore, 95.0f),
-            stereoLayoutName = chosenStereoLayout,
-            subMonoCutoffHz = safeMonoCutoff,
-            spatialMode = chosenSpatialMode,
-            spatialWidth = chosenSpatialWidth,
-            spatialDepth = chosenSpatialDepth,
-            spatialRoomSize = chosenSpatialRoom,
-            spatialJudgeSummary = "Gemini Cloud AI • ${chosenSpatialMode.label} $formattedWidth • Mono <${safeMonoCutoff}Hz",
-            profileLabel = "Cloud AI: $shortTitle",
-            statusMessage = "Gemini Cloud AI • ${advice.summaryNote} • ${chosenMaster.label}"
+            deviceCategory100M = deviceCategory100M,
+            learnedTasteResidual = learnedTasteResidual
         )
     }
 
@@ -1008,13 +847,13 @@ class SongIqEngine(
         val isVocalAcousticPodcast = trackFlavor == "Crystal Acoustic" ||
             trackFlavor == "FPS Esports" ||
             masterDsp == MasterDspMode.VOCAL_CLARITY ||
-            (!isDefaultStreamTitle && Regex("podcast|speech|audiobook|vocal|acoustic|unplugged|interview|dialogue|voice|asmr").containsMatchIn(lowerTitle))
+            (!isDefaultStreamTitle && RX_VOCAL_ACOUSTIC_PODCAST.containsMatchIn(lowerTitle))
 
         val isBassEdmHipHop = !isVocalAcousticPodcast && (
             trackFlavor == "Sub-Bass Punch" ||
                 masterDsp == MasterDspMode.CLUB_PUNCH ||
                 (trackFlavor == "Synth Horizon" && bassEnergy >= 1.15f) ||
-                Regex("edm|hip hop|hip-hop|rap|trap|dubstep|phonk|bass|808|club|house|techno|drill|dnb").containsMatchIn(lowerTitle)
+                RX_BASS_EDM_HIPHOP.containsMatchIn(lowerTitle)
             )
 
         val isTransparentReferenceBypass = masterDsp == MasterDspMode.REFERENCE_LINEAR &&
@@ -1163,26 +1002,28 @@ class SongIqEngine(
         }
 
         return when {
-            Regex("night|sleep|quiet|lullaby|late night|soft|whisper|lo-fi|lofi|chill|relax|study").containsMatchIn(cleanTitle) ||
+            (RX_MASTER_LATE_NIGHT.containsMatchIn(cleanTitle) &&
+                !isStrongBassOrBeatDrop &&
+                !RX_MASTER_CLUB_PUNCH.containsMatchIn(cleanTitle)) ||
                 meanEnergy < 0.48f -> MasterDspMode.LATE_NIGHT_LOUDNESS
 
-            Regex("reference|flat|monitor|mastering|audiophile|studio linear|uncolored|analytical").containsMatchIn(cleanTitle) ->
+            RX_MASTER_REFERENCE.containsMatchIn(cleanTitle) ->
                 MasterDspMode.REFERENCE_LINEAR
 
-            Regex("cinema|movie|film|imax|trailer|soundtrack|score|epic|atmos|surround|dolby|zimmer").containsMatchIn(cleanTitle) ||
+            RX_MASTER_CINEMA.containsMatchIn(cleanTitle) ||
                 trackFlavor == "Symphonic 3D" -> MasterDspMode.CINEMA_SURROUND
 
-            Regex("concert|live|arena|stadium|hall|symphony|trance|ambient|cathedral|reverb").containsMatchIn(cleanTitle) ||
+            RX_MASTER_CONCERT.containsMatchIn(cleanTitle) ||
                 trackFlavor == "Synth Horizon" -> MasterDspMode.CONCERT_HALL_3D
 
             (!cleanTitle.equals("live acoustic stream", ignoreCase = true) &&
-                Regex("podcast|speech|vocal|acoustic|unplugged|interview|dialogue|ballad|piano|esports|fps").containsMatchIn(cleanTitle) ||
+                RX_MASTER_VOCAL_CLARITY.containsMatchIn(cleanTitle) ||
                 trackFlavor == "Crystal Acoustic" ||
                 trackFlavor == "FPS Esports" ||
                 isPureSpeechOrSoloVocal) && !isStrongBassOrBeatDrop -> MasterDspMode.VOCAL_CLARITY
 
             trackFlavor == "Sub-Bass Punch" ||
-                Regex("club|edm|trap|phonk|dubstep|hip hop|hip-hop|rap|808|bass|dance|house|techno|dnb").containsMatchIn(cleanTitle) ||
+                RX_MASTER_CLUB_PUNCH.containsMatchIn(cleanTitle) ||
                 isStrongBassOrBeatDrop -> MasterDspMode.CLUB_PUNCH
 
             highAirRatio >= 0.32f && lmidE >= 0.92f && bassEnergy >= 0.90f ->
@@ -1253,11 +1094,11 @@ class SongIqEngine(
         if (isPhoneSpeaker) {
             val cal = phoneManifold.lookupCalibration(safeFft, trackFlavor)
             val phoneMode = when {
-                Regex("hybrid|360|atmos|cinema|concert").containsMatchIn(lowerTitle) ->
+                RX_PHONE_HYBRID.containsMatchIn(lowerTitle) ->
                     SpatialRenderMode.HYBRID_HRTF_XTC
                 else -> SpatialRenderMode.CROSSTALK_CANCEL
             }
-            val phoneMsWidth = if (trackFlavor == "Crystal Acoustic" || Regex("podcast|speech").containsMatchIn(lowerTitle)) {
+            val phoneMsWidth = if (trackFlavor == "Crystal Acoustic" || RX_PODCAST_SPEECH.containsMatchIn(lowerTitle)) {
                 cal.safeMsImagerWidth.coerceIn(0.88f, 1.04f)
             } else {
                 cal.safeMsImagerWidth.coerceIn(0.96f, 1.18f)
@@ -1299,10 +1140,10 @@ class SongIqEngine(
         val isHybridCue = !isBtSpeaker && !isUsbDac && (
             trackFlavor == "Symphonic 3D" ||
                 trackFlavor == "Synth Horizon" ||
-                Regex("360|atmos|hybrid|immersive|surround|concert|arena|stadium|orchestra|symphony|cinema|epic").containsMatchIn(lowerTitle)
+                RX_SPATIAL_HYBRID_CUE.containsMatchIn(lowerTitle)
             )
         val isSpeakerXtcCue = isBtSpeaker ||
-            (!isDefaultStreamTitle && Regex("soundbar|xtc|speaker|nearfield|monitor|room").containsMatchIn(lowerTitle)) ||
+            (!isDefaultStreamTitle && RX_SPATIAL_XTC_CUE.containsMatchIn(lowerTitle)) ||
             (!resolvedKind.isHeadphonesOrIem && (
                 stereoMatch.layoutName.contains("XTC", ignoreCase = true) ||
                     stereoMatch.layoutName.contains("Soundbar", ignoreCase = true)
@@ -1352,7 +1193,7 @@ class SongIqEngine(
 
         // [M/S] Imager active modulation (0.60x .. 1.50x, default 1.0x)
         val rawMsWidth = when {
-            Regex("podcast|speech|audiobook|dialogue").containsMatchIn(lowerTitle) -> 0.84f
+            RX_MS_PODCAST_DIALOGUE.containsMatchIn(lowerTitle) -> 0.84f
             trackFlavor == "Crystal Acoustic" -> 0.96f
             isUsbDac -> stereoMatch.msImagerWidth.coerceIn(1.00f, 1.18f)
             trackFlavor == "Symphonic 3D" || trackFlavor == "Synth Horizon" -> (stereoMatch.msImagerWidth + 0.12f).coerceIn(1.18f, 1.44f)
@@ -1431,11 +1272,11 @@ class SongIqEngine(
         val lowerTitle = trackTitle.lowercase()
 
         val isVocalFocused = trackFlavor == "Crystal Acoustic" ||
-            Regex("podcast|speech|vocal|acoustic|unplugged|ballad|interview|dialogue|asmr").containsMatchIn(lowerTitle)
+            RX_FLOW_VOCAL_FOCUSED.containsMatchIn(lowerTitle)
         val isCinematicOrElectronic = trackFlavor == "Symphonic 3D" ||
             trackFlavor == "Synth Horizon" ||
             trackFlavor == "Sub-Bass Punch" ||
-            Regex("cinema|orchestra|symphony|edm|dubstep|club|trap|atmos|360|surround|epic|remix").containsMatchIn(lowerTitle)
+            RX_FLOW_CINEMATIC_EDM.containsMatchIn(lowerTitle)
         val isEsports = trackFlavor == "FPS Esports"
 
         // 1. NEVER disconnect speakers by default or via AI!
@@ -1455,7 +1296,7 @@ class SongIqEngine(
         connectedSet.add(SpeakerNode.MASTER.key)
         val dynamicRoute = SpeakerNode.entries.map { it.key }.filter { connectedSet.contains(it) }
 
-        val isPurePodcastOrSpeech = Regex("podcast|speech|interview|dialogue|audiobook|lecture").containsMatchIn(lowerTitle) ||
+        val isPurePodcastOrSpeech = RX_FLOW_PURE_SPEECH.containsMatchIn(lowerTitle) ||
             (trackFlavor == "Crystal Acoustic" && bassEnergy <= 0.62f && spatialDepth <= 0.34f)
 
         // Nodes that AI keeps connected in customRoute but attenuates down to 0% ONLY when truly unwanted (e.g. dry spoken-word podcast)
@@ -1701,7 +1542,9 @@ class SongIqEngine(
         liveRmsEnergy: Float = latestRmsEnergy,
         dolbySynergyActive: Boolean = false,
         outputKind: ConnectedOutputKind? = null,
-        deviceCategory100M: DeviceCategory100M? = null
+        deviceCategory100M: DeviceCategory100M? = null,
+        learnedTasteResidual: com.example.data.StudioStorageRepository.DeviceTasteResidual? = null,
+        sectionTransitionReason: String = ""
     ): AdaptationResult {
         val resolvedKind = resolveOutputKind(effectiveTarget, outputKind)
         val appCategory1B = AbsoluteSoundManifold1B.classifyAppCategory(track.packageName, track.displayTitle)
@@ -1721,7 +1564,8 @@ class SongIqEngine(
             currentBands10 = currentProfile.bands,
             currentPreampDb = currentProfile.preampDb,
             trackTitle = track.title,
-            trackArtist = track.artist
+            trackArtist = track.artist,
+            musicVolumeRatio = StudioAudioRuntime.liveMusicVolumeRatio.value
         )
         val pahariMatch = pahariManifold.matchTrackIfPahari(
             trackTitle = track.title,
@@ -1739,7 +1583,9 @@ class SongIqEngine(
                 target = effectiveTarget,
                 deviceCategory = deviceCat1B,
                 fft7 = fft7,
-                dolbyAtmosSynergyEnabled = dolbySynergyActive
+                dolbyAtmosSynergyEnabled = dolbySynergyActive,
+                useHysteresis = true,
+                nowMs = System.currentTimeMillis()
             )
         } else {
             null
@@ -1915,7 +1761,20 @@ class SongIqEngine(
             spectralDelta = spectralDelta
         )
 
-        // Evaluate ALL 20 Built-in Industry, Master & 1M Stereo Presets + ALL User Presets
+        // Classify live Song Type (14 Earth types) & Real-Time Musical Section (8 sections)
+        val liveSongClassification = PresetLibraryAiIntelligence.classifySongAndSection(
+            fft7 = fft7,
+            cleanTitle = stripYoutubeBoilerplate(titleMeta),
+            packageName = track.packageName,
+            estimatedBpm = estimatedBpm,
+            onsetFlux = latestOnsetFlux,
+            meanEnergy = meanE,
+            crestRatio = crestRatio,
+            spectralDelta = spectralDelta,
+            songAvgEnergy = sectionDirector.getSongAvgEnergy()
+        )
+
+        // Evaluate ALL 236 Built-In Presets (25 Industry/Master/1M Stereo + 211 World Genres) + ALL User Presets
         // whenever Presets AI is allowed & unlocked (respecting hiddenBuiltInPresetIds).
         var matchedPresetDecision: StudioPreset? = null
         if (canPresets) {
@@ -1936,9 +1795,18 @@ class SongIqEngine(
                 spectralDelta = spectralDelta,
                 userPresets = userPresets,
                 hiddenBuiltInPresetIds = hiddenBuiltInPresetIds,
-                outputKind = resolvedKind
+                outputKind = resolvedKind,
+                packageName = track.packageName,
+                estimatedBpm = estimatedBpm,
+                precomputedClassification = liveSongClassification
             )
-            if (pahariMatch != null && (bestPresetPair == null || !bestPresetPair.first.isUserPreset || bestPresetPair.second < 96.0f)) {
+            val bestIsExplicitWorldGenre = bestPresetPair != null &&
+                bestPresetPair.first.id.startsWith("wg_") &&
+                bestPresetPair.second >= 93.0f
+            if (pahariMatch != null &&
+                !bestIsExplicitWorldGenre &&
+                (bestPresetPair == null || !bestPresetPair.first.isUserPreset || bestPresetPair.second < 96.0f)
+            ) {
                 matchedPresetBands = pahariMatch.bands10
                 matchedPresetName = pahariMatch.subGenre.presetTitle
                 winningScore = max(winningScore, 98.2f).coerceAtMost(100f)
@@ -1958,6 +1826,11 @@ class SongIqEngine(
                 matchedPresetDecision = preset
                 matchedPresetBands = preset.bands
                 matchedPresetName = preset.title
+                sectionDirector.recordActivePreset(
+                    presetId = preset.id,
+                    section = liveSongClassification.section,
+                    isInitialTrackMatch = !isMidShift
+                )
                 if (presetScore >= winningScore - 1.5f && preset.isUserPreset) {
                     winningScore = max(winningScore, presetScore).coerceAtMost(100f)
                     winningSource = DspSource.USER_PRESET
@@ -1966,12 +1839,18 @@ class SongIqEngine(
                         betaDsp = preset.betaDsp,
                         preampDb = preset.preampDb.coerceIn(-2.0f, 0.0f)
                     )
-                } else if (presetScore > winningScore || preset.category == "1M Stereo" || preset.category == "Master" || preset.category == "Industry") {
+                } else {
+                    // ALL 236 built-in presets (25 flagship + 211 World Genres) propagate their full engineered DSP recipe
                     winningScore = max(winningScore, presetScore).coerceAtMost(100f)
                     winningSource = if (preset.category == "1M Stereo") DspSource.STEREO_1M else DspSource.INDUSTRY_DSP
                     winningCandidate = winningCandidate.copy(
                         masterDsp = preset.masterDsp,
-                        betaDsp = preset.betaDsp
+                        betaDsp = preset.betaDsp,
+                        msImagerWidth = preset.msImagerWidth ?: winningCandidate.msImagerWidth,
+                        subExciterAmt = preset.subExciterAmount,
+                        multibandGlueAmt = preset.multibandGlueAmount,
+                        transientPunchAmt = preset.transientPunchAmount,
+                        preampDb = preset.preampDb.coerceIn(-2.0f, 0.0f)
                     )
                 }
             }
@@ -2131,6 +2010,14 @@ class SongIqEngine(
         for (i in 0 until 10) targetBands[i] -= targetMean
 
         val eqMaxRange = if (dolbySynergyActive) 3.5f else 10.0f
+        if (learnedTasteResidual != null && learnedTasteResidual.hasLearnedTaste) {
+            val w = com.example.data.StudioStorageRepository.TASTE_BLEND_WEIGHT
+            val maxD = com.example.data.StudioStorageRepository.TASTE_BAND_DELTA_MAX_DB
+            for (i in 0 until 10) {
+                val d = learnedTasteResidual.bandDeltas.getOrElse(i) { 0f }.coerceIn(-maxD, maxD)
+                targetBands[i] = (targetBands[i] + d * w).coerceIn(-eqMaxRange, eqMaxRange)
+            }
+        }
         val maxBandStep = if (presetSwitchedMidSong) 3.2f else 1.8f
         val finalBands = FloatArray(10)
         if (isMidShift && currentProfile.bands.size == 10) {
@@ -2181,7 +2068,15 @@ class SongIqEngine(
 
         val chosenSpatialEnabled = if (canSpatial) spatialDecision.spatializerEnabled else currentProfile.spatializerEnabled
         val chosenSpatialMode = if (canSpatial) spatialDecision.spatialMode else currentProfile.spatialMode
-        val rawSpatialWidth = if (canSpatial) smoothValue(currentProfile.spatialWidth, spatialDecision.spatialWidth).coerceIn(0.5f, 2.0f) else currentProfile.spatialWidth
+        val tasteWidthOffset = if (canSpatial && learnedTasteResidual != null && learnedTasteResidual.hasLearnedTaste) {
+            learnedTasteResidual.spatialWidthDelta.coerceIn(
+                -com.example.data.StudioStorageRepository.TASTE_WIDTH_DELTA_MAX,
+                com.example.data.StudioStorageRepository.TASTE_WIDTH_DELTA_MAX
+            ) * com.example.data.StudioStorageRepository.TASTE_BLEND_WEIGHT
+        } else {
+            0f
+        }
+        val rawSpatialWidth = if (canSpatial) (smoothValue(currentProfile.spatialWidth, spatialDecision.spatialWidth) + tasteWidthOffset).coerceIn(0.5f, 2.0f) else currentProfile.spatialWidth
         val chosenSpatialWidth = if (dolbySynergyActive && canSpatial) rawSpatialWidth.coerceAtMost(1.08f) else rawSpatialWidth
         val chosenSpatialDepth = if (canSpatial) smoothValue(currentProfile.spatialDepth, spatialDecision.spatialDepth).coerceIn(0f, 1f) else currentProfile.spatialDepth
         val rawSpatialRoom = if (canSpatial) smoothValue(currentProfile.spatialRoomSize, spatialDecision.spatialRoomSize).coerceIn(0f, 1f) else currentProfile.spatialRoomSize
@@ -2333,10 +2228,12 @@ class SongIqEngine(
             ?: allGenreMatch?.takeIf { it.isExplicitGenreMatch }?.let { " • 100M ${it.genreFamily.displayName} ${it.formattedPresetId}" }
             ?: ""
         val dolbyTag = if (dolbySynergyActive) " • Dolby Atmos Synergy" else ""
+        val sectionTag = " • ${liveSongClassification.explanation}"
+        val shiftNote = if (sectionTransitionReason.isNotBlank()) " ($sectionTransitionReason)" else ""
         val statusMsg = if (isMidShift) {
-            "Mid-Shift [$srcTag] Δ=${String.format(Locale.US, "%.2f", shiftDelta)} (${recommendedRampMs}ms) • ${chosenMaster.label} • ${chosenSpatialMode.label}$phoneTag$pahariTag$dolbyTag • ${String.format(Locale.US, "%.1f", totalSearchMs)} ms"
+            "Mid-Shift [$srcTag] Δ=${String.format(Locale.US, "%.2f", shiftDelta)} (${recommendedRampMs}ms)$sectionTag$shiftNote • ${chosenMaster.label} • ${chosenSpatialMode.label}$phoneTag$pahariTag$dolbyTag • ${String.format(Locale.US, "%.1f", totalSearchMs)} ms"
         } else {
-            "4-Stage AI [$srcTag] $trackFlavor (${String.format(Locale.US, "%.0f", winningScore)}pt) • ${chosenMaster.label} • ${chosenSpatialMode.label}$phoneTag$pahariTag$dolbyTag • ${String.format(Locale.US, "%.1f", totalSearchMs)} ms"
+            "4-Stage AI [$srcTag] $trackFlavor (${String.format(Locale.US, "%.0f", winningScore)}pt)$sectionTag • ${chosenMaster.label} • ${chosenSpatialMode.label}$phoneTag$pahariTag$dolbyTag • ${String.format(Locale.US, "%.1f", totalSearchMs)} ms"
         }
 
         val calibratedPeqBands = if (!aiAllowsPeq) {
@@ -2403,6 +2300,9 @@ class SongIqEngine(
         }
         val calibratedBands15 = EqBandHelper.resample10To15(matchedBandList)
         val resolvedRecommendedSepMode = when {
+            matchedPresetDecision != null &&
+                matchedPresetDecision.soundSeparationMode != com.example.model.SoundSeparationMode.AUTO_AI ->
+                matchedPresetDecision.soundSeparationMode
             pahariMatch != null -> com.example.model.SoundSeparationMode.PAHARI_FOLK
             allGenreMatch != null -> allGenreMatch.recommendedSeparationMode
             else -> unified1B.recommendedSeparationMode
@@ -2465,6 +2365,10 @@ class SongIqEngine(
             allGenreFamily = allGenreMatch?.genreFamily,
             allGenrePresetId100M = allGenreMatch?.presetId100M,
             recommendedSeparationMode = resolvedRecommendedSepMode,
+            matchedPresetId = matchedPresetDecision?.id,
+            detectedSongType = liveSongClassification.songType,
+            detectedSection = liveSongClassification.section,
+            sectionTransitionReason = sectionTransitionReason,
             profileLabel = profileLabel,
             statusMessage = statusMsg,
             searchTimeMs = totalSearchMs
@@ -2501,9 +2405,10 @@ class SongIqEngine(
     }
 
     /**
-     * Scores ALL visible built-in `INDUSTRY & USER PRESETS` (all 20 Industry, Master & 1M Stereo
-     * presets) PLUS all custom User Presets so AI has full access to every single preset and
-     * switches dynamically between them per song, FFT envelope, loudness, and output target.
+     * Scores ALL 236 visible built-in presets (25 Industry/Master/1M Stereo + 211 World Genres)
+     * PLUS all custom User Presets using unified acoustic, tempo, section, output-target, and
+     * semantic metadata intelligence so AI actively uses the entire 236-preset library and
+     * transitions smoothly mid-song.
      */
     fun scoreCatalogAndUserPresets(
         fft7: FloatArray = FloatArray(7) { 1.0f },
@@ -2522,7 +2427,10 @@ class SongIqEngine(
         spectralDelta: FloatArray? = null,
         userPresets: List<StudioPreset> = emptyList(),
         hiddenBuiltInPresetIds: Set<String> = emptySet(),
-        outputKind: ConnectedOutputKind? = null
+        outputKind: ConnectedOutputKind? = null,
+        packageName: String = "",
+        estimatedBpm: Float = latestEstimatedBpm,
+        precomputedClassification: PresetLibraryAiIntelligence.SongClassification? = null
     ): Pair<StudioPreset, Float>? {
         val resolvedKind = resolveOutputKind(effectiveTarget, outputKind)
         val safeFft = sanitizeFft(fft7)
@@ -2555,9 +2463,7 @@ class SongIqEngine(
         val effVocalEnergy = max(vocalEnergy, computedVocalE)
         val effHighEnergy = max(highEnergy, computedHighE)
 
-        val hasExplicitSpeechOrVocalKeyword = Regex(
-            "podcast|speech|audiobook|interview|dialogue|talk|lecture|news|narration|voice|ballad|acapella|duet|lead vocal|choir|soul vocal"
-        ).containsMatchIn(cleanTitle)
+        val hasExplicitSpeechOrVocalKeyword = RX_EXPLICIT_SPEECH_VOCAL.containsMatchIn(cleanTitle)
 
         // 4 Live Acoustic Regimes from live FFT + onset flux:
         // 1. Strong Bass / Beat Drop (high 31–125 Hz + onset flux)
@@ -2601,12 +2507,13 @@ class SongIqEngine(
 
         // 1. Score ALL User Presets cleanly via keywords, live spectrum match & spectral contour fit
         for (up in userPresets) {
-            var s = 73.5f + spectralCurveFitBonus(up.bands)
+            var s = 74.0f + spectralCurveFitBonus(up.bands)
             val upTokens = (up.title + " " + up.subtitle).lowercase()
-                .split(Regex("[^a-z0-9]+"))
-                .filter { it.length > 3 && it !in setOf("user", "preset", "phone", "speaker", "late", "night", "mode", "stereo") }
-            if (cleanTitle.isNotBlank() && upTokens.any { cleanTitle.contains(it) }) {
-                s += 18.0f
+                .split(RX_NON_ALNUM_SPLIT)
+                .filter { it.length > 3 && it !in USER_PRESET_STOPWORDS }
+            val hitCount = if (cleanTitle.isNotBlank()) upTokens.count { cleanTitle.contains(it) } else 0
+            if (hitCount > 0) {
+                s += (21.0f + (hitCount - 1) * 5.0f).coerceAtMost(32.0f)
             }
             if (up.masterDsp == classifiedMaster) {
                 s += 4.5f
@@ -2625,14 +2532,29 @@ class SongIqEngine(
             }
         }
 
-        // 2. Score EVERY SINGLE ONE of ALL 20 Built-In Presets (Industry, Master & 1M Stereo)
+        val songClassification = precomputedClassification ?: PresetLibraryAiIntelligence.classifySongAndSection(
+            fft7 = safeFft,
+            cleanTitle = cleanTitle,
+            packageName = packageName,
+            estimatedBpm = estimatedBpm,
+            onsetFlux = onsetFlux,
+            meanEnergy = meanEnergy,
+            crestRatio = crestRatio,
+            spectralDelta = spectralDelta,
+            songAvgEnergy = sectionDirector.getSongAvgEnergy()
+        )
+        val currentActivePresetId = sectionDirector.getActivePresetId()
+        val primarySongPresetId = sectionDirector.getPrimarySongPresetId()
+
+        // 2. Score EVERY SINGLE ONE of ALL 236 Built-In Presets (25 Flagship + 211 World Genres)
         for (bp in IndustryPresetCatalog.builtInPresets) {
             if (bp.id == "auto" || hiddenBuiltInPresetIds.contains(bp.id)) continue
+            val indexed = PresetLibraryAiIntelligence.indexedById[bp.id]
             var s = 72.0f + spectralCurveFitBonus(bp.bands) * 0.75f
 
             when (bp.id) {
                 "atmos_3d" -> {
-                    if (Regex("atmos|dolby|spatial|3d|ultra|immersive").containsMatchIn(cleanTitle)) s += 19.0f
+                    if (RX_PRESET_ATMOS_3D.containsMatchIn(cleanTitle)) s += 21.0f
                     if (trackFlavor == "Synth Horizon" && subE >= 1.15f && airE >= 1.10f) s += 14.5f
                     else if (trackFlavor == "Symphonic 3D" && airE >= 1.20f) s += 11.5f
                     if (isBalancedPopOrModernMix && airE >= 1.02f && subE >= 0.90f) {
@@ -2640,7 +2562,7 @@ class SongIqEngine(
                     }
                 }
                 "harman_2020" -> {
-                    if (Regex("harman|iem|audiophile|lossless|hi-res|hires|studio pop").containsMatchIn(cleanTitle)) s += 19.0f
+                    if (RX_PRESET_HARMAN.containsMatchIn(cleanTitle)) s += 19.0f
                     if (trackFlavor == "Dynamic Harmonization" && meanEnergy >= 0.65f && abs(effBassEnergy - effHighEnergy) < 0.25f) s += 12.0f
                     if (effectiveTarget == AudioTarget.BLUETOOTH && crestRatio in 1.0f..1.25f && trackFlavor == "Smooth Groove") s += 7.0f
                     if (isBalancedPopOrModernMix && abs(effBassEnergy - effHighEnergy) < 0.22f) {
@@ -2651,7 +2573,7 @@ class SongIqEngine(
                     }
                 }
                 "psycho_bass" -> {
-                    if (Regex("psycho|sub-bass|sub bass|808|trap|phonk|deep bass").containsMatchIn(cleanTitle)) s += 19.5f
+                    if (RX_PRESET_PSYCHO_BASS.containsMatchIn(cleanTitle)) s += 19.5f
                     if (isStrongBassOrBeatDrop && subE >= bassE + 0.06f) {
                         s += 16.2f + ((subE - 1.15f).coerceIn(0f, 0.85f) * 6.0f)
                     } else if (subE > 1.38f && bassE > 1.15f) {
@@ -2659,7 +2581,7 @@ class SongIqEngine(
                     }
                 }
                 "boult_q60" -> {
-                    if (Regex("boult|q60|bassbox|party|workout|gym|slammer|speaker slam").containsMatchIn(cleanTitle)) s += 20.0f
+                    if (RX_PRESET_BOULT_Q60.containsMatchIn(cleanTitle)) s += 20.0f
                     if (isStrongBassOrBeatDrop && bassE >= subE - 0.04f && effBassEnergy >= 1.35f) {
                         s += 15.8f + (if (effectiveTarget == AudioTarget.BLUETOOTH) 2.5f else 0f) + ((bassE - 1.2f).coerceIn(0f, 0.8f) * 4.5f)
                     } else if (effectiveTarget == AudioTarget.BLUETOOTH && bassE > 1.35f) {
@@ -2670,31 +2592,74 @@ class SongIqEngine(
                     }
                 }
                 "vocal_speech" -> {
-                    if (Regex("podcast|speech|audiobook|interview|dialogue|talk|lecture|news|narration|voice").containsMatchIn(cleanTitle)) s += 20.0f
+                    if (RX_PRESET_VOCAL_SPEECH.containsMatchIn(cleanTitle)) s += 21.0f
                     if (isPureSpeechOrAcousticSolo && effVocalEnergy > effBassEnergy * 1.35f) {
-                        s += 15.5f
+                        s += 17.5f
                     } else if (!hasExplicitSpeechOrVocalKeyword) {
                         s -= if (isStrongBassOrBeatDrop) 16.0f else 11.0f
                     }
                 }
                 "fps_esports" -> {
-                    if (Regex("fps|esports|footsteps|valorant|csgo|apex|pubg|cod|warzone|gaming").containsMatchIn(cleanTitle)) s += 21.0f
-                    if (trackFlavor == "FPS Esports") s += 18.0f
+                    if (RX_PRESET_FPS_ESPORTS.containsMatchIn(cleanTitle)) s += 23.0f
+                    if (trackFlavor == "FPS Esports" || songClassification.songType == PresetLibraryAiIntelligence.SongType.GAMING_ESPORTS) s += 19.0f
                     if (effHighEnergy > effBassEnergy * 1.32f && subE < 0.65f && isPureSpeechOrAcousticSolo) s += 8.0f
                     if (isStrongBassOrBeatDrop) s -= 12.0f
                 }
                 "cinema_3d" -> {
-                    if (Regex("cinema|movie|film|imax|trailer|soundtrack|score|zimmer|epic|action").containsMatchIn(cleanTitle)) s += 19.0f
+                    if (RX_PRESET_CINEMA_3D.containsMatchIn(cleanTitle)) s += 19.0f
                     if (trackFlavor == "Symphonic 3D" && effBassEnergy >= 1.15f && crestRatio >= 1.18f) s += 15.5f
                     else if (isWideCinematicOrOrchestral && effBassEnergy >= 1.05f) s += 14.5f
                 }
+                "pahari_folk_nati" -> {
+                    if (indexed != null) {
+                        s += PresetLibraryAiIntelligence.computeWorldAndUnifiedPresetBonus(
+                            indexed = indexed,
+                            fft7 = safeFft,
+                            eqTargetBands = eqTargetBands,
+                            cleanTitle = cleanTitle,
+                            classification = songClassification,
+                            effectiveTarget = effectiveTarget,
+                            outputKind = resolvedKind,
+                            estimatedBpm = estimatedBpm,
+                            onsetFlux = onsetFlux,
+                            isMidShift = isMidShift,
+                            currentActivePresetId = currentActivePresetId,
+                            primarySongPresetId = primarySongPresetId
+                        )
+                    }
+                }
+                "electronic_edm_stage", "hiphop_trap_808", "rock_live_stage", "acoustic_vocal_intimate" -> {
+                    if (indexed != null) {
+                        val unified = PresetLibraryAiIntelligence.computeWorldAndUnifiedPresetBonus(
+                            indexed = indexed,
+                            fft7 = safeFft,
+                            eqTargetBands = eqTargetBands,
+                            cleanTitle = cleanTitle,
+                            classification = songClassification,
+                            effectiveTarget = effectiveTarget,
+                            outputKind = resolvedKind,
+                            estimatedBpm = estimatedBpm,
+                            onsetFlux = onsetFlux,
+                            isMidShift = isMidShift,
+                            currentActivePresetId = currentActivePresetId,
+                            primarySongPresetId = primarySongPresetId
+                        )
+                        // On untagged pure speech or extreme club drops, keep classic flagship priority clear
+                        val cap = if (!songClassification.hasExplicitGenreSignal && (isPureSpeechOrAcousticSolo || isStrongBassOrBeatDrop)) {
+                            12.0f
+                        } else {
+                            32.0f
+                        }
+                        s += unified.coerceAtMost(cap)
+                    }
+                }
                 "flat_ref" -> {
-                    if (Regex("reference|flat|monitor|mastering|uncolored|analytical|linear|bit-perfect").containsMatchIn(cleanTitle)) s += 21.0f
+                    if (RX_PRESET_FLAT_REF.containsMatchIn(cleanTitle)) s += 21.0f
                     if (classifiedMaster == MasterDspMode.REFERENCE_LINEAR) s += 16.0f
                     if (effectiveTarget == AudioTarget.WIRED_USB && abs(effBassEnergy - effVocalEnergy) < 0.12f && abs(effVocalEnergy - effHighEnergy) < 0.12f) s += 14.0f
                 }
                 "master_glue" -> {
-                    if (Regex("glue|pop|funk|indie|mixdown|session|groove|disco").containsMatchIn(cleanTitle)) s += 19.0f
+                    if (RX_PRESET_MASTER_GLUE.containsMatchIn(cleanTitle)) s += 19.0f
                     if (isBalancedPopOrModernMix) {
                         s += 15.6f + (if (effBassEnergy >= 0.85f && effVocalEnergy >= 0.82f) 2.5f else 0f) + (if (isUsbDac) 3.5f else 0f)
                     } else if (classifiedMaster == MasterDspMode.STUDIO_GLUE && crestRatio in 1.0f..1.30f) {
@@ -2702,18 +2667,18 @@ class SongIqEngine(
                     }
                 }
                 "master_club" -> {
-                    if (Regex("club|dance|house|techno|rave|banger|edm drop|nightclub|dj mix").containsMatchIn(cleanTitle)) s += 19.5f
+                    if (RX_PRESET_MASTER_CLUB.containsMatchIn(cleanTitle)) s += 19.5f
                     if (isStrongBassOrBeatDrop) {
-                        s += 16.8f +
+                        s += 17.8f +
                             ((effBassEnergy - 1.05f).coerceIn(0f, 0.85f) * 5.5f) +
                             (onsetFlux.coerceIn(0f, 0.6f) * 5.0f) +
-                            (if (isMidShift && bassSurge >= 0.18f) 2.5f else 0f)
+                            (if (isMidShift && bassSurge >= 0.18f) 3.0f else 0f)
                     } else if (classifiedMaster == MasterDspMode.CLUB_PUNCH) {
                         s += 14.5f
                     }
                 }
                 "master_hall" -> {
-                    if (Regex("concert|hall|live arena|stadium|symphony|unplugged live|crowd|tour|orchestra").containsMatchIn(cleanTitle)) s += 20.0f
+                    if (RX_PRESET_MASTER_HALL.containsMatchIn(cleanTitle)) s += 20.0f
                     if ((trackFlavor == "Symphonic 3D" || classifiedMaster == MasterDspMode.CONCERT_HALL_3D) && airSurge >= 0.22f) s += 15.5f
                     else if (isWideCinematicOrOrchestral && airE >= 1.12f) {
                         s += 15.8f + ((airE - 1.05f).coerceIn(0f, 0.7f) * 4.5f)
@@ -2722,10 +2687,10 @@ class SongIqEngine(
                     }
                 }
                 "master_vocal" -> {
-                    if (Regex("ballad|acapella|duet|lead vocal|choir|soul vocal|master vocal clarity").containsMatchIn(cleanTitle)) s += 20.0f
-                    if (isPureSpeechOrAcousticSolo && effVocalEnergy >= 0.98f && !Regex("podcast|speech|interview").containsMatchIn(cleanTitle)) {
-                        s += 15.5f
-                    } else if (trackFlavor == "Crystal Acoustic" && !isStrongBassOrBeatDrop && effBassEnergy < 0.82f && effVocalEnergy >= 1.0f && !Regex("podcast|speech|interview").containsMatchIn(cleanTitle)) {
+                    if (RX_PRESET_MASTER_VOCAL.containsMatchIn(cleanTitle)) s += 20.0f
+                    if (isPureSpeechOrAcousticSolo && effVocalEnergy >= 0.98f && !RX_PODCAST_INTERVIEW.containsMatchIn(cleanTitle)) {
+                        s += 17.5f
+                    } else if (trackFlavor == "Crystal Acoustic" && !isStrongBassOrBeatDrop && effBassEnergy < 0.82f && effVocalEnergy >= 1.0f && !RX_PODCAST_INTERVIEW.containsMatchIn(cleanTitle)) {
                         s += 14.5f
                     } else if (!hasExplicitSpeechOrVocalKeyword) {
                         // Never allow Master: Vocal Clarity to win by default on bass/beat/pop tracks
@@ -2733,22 +2698,27 @@ class SongIqEngine(
                     }
                 }
                 "master_cinema" -> {
-                    if (Regex("surround|theatrical|dolby cinema|drama|orchestral|blu-ray|episode").containsMatchIn(cleanTitle)) s += 20.0f
+                    if (RX_PRESET_MASTER_CINEMA.containsMatchIn(cleanTitle)) s += 20.0f
                     if (trackFlavor == "Symphonic 3D" && isMidShift && (bassSurge > 0.2f || airSurge > 0.2f)) s += 16.0f
                     else if (isWideCinematicOrOrchestral && effBassEnergy in 0.95f..1.25f) s += 15.2f
                     else if (classifiedMaster == MasterDspMode.CINEMA_SURROUND && meanEnergy < 1.15f) s += 13.5f
                 }
                 "master_latenight" -> {
-                    if (Regex("night|late|sleep|quiet|lullaby|soft|whisper|lofi|lo-fi|relax|study|midnight").containsMatchIn(cleanTitle)) s += 21.0f
-                    if (meanEnergy < 0.52f || classifiedMaster == MasterDspMode.LATE_NIGHT_LOUDNESS) s += 17.5f
+                    val isDropOrBuild = isStrongBassOrBeatDrop ||
+                        bassSurge >= 0.14f ||
+                        songClassification.section == PresetLibraryAiIntelligence.SongSection.CHORUS_DROP ||
+                        RX_MASTER_CLUB_PUNCH.containsMatchIn(cleanTitle)
+                    if (RX_PRESET_MASTER_LATENIGHT.containsMatchIn(cleanTitle) && !isDropOrBuild) s += 21.0f
+                    if (!isDropOrBuild && (meanEnergy < 0.52f || classifiedMaster == MasterDspMode.LATE_NIGHT_LOUDNESS)) s += 17.5f
+                    if (isMidShift && songClassification.section == PresetLibraryAiIntelligence.SongSection.QUIET_BRIDGE) s += 6.5f
                 }
                 "stereo_1m_holographic" -> {
-                    if (Regex("holographic|synthwave|retrowave|dream|neon|cyber|trance|wide stage").containsMatchIn(cleanTitle)) s += 20.0f
+                    if (RX_PRESET_STEREO_HOLOGRAPHIC.containsMatchIn(cleanTitle)) s += 20.0f
                     if (trackFlavor == "Synth Horizon" && airE >= 1.15f && effBassEnergy in 0.75f..1.25f) s += 15.5f
                     else if (isWideCinematicOrOrchestral && highAirRatio >= 0.32f) s += 15.2f
                 }
                 "stereo_1m_vocal_anchor" -> {
-                    if (Regex("vocal center|center lock|singer-songwriter|folk|country|indie vocal|modern vocal").containsMatchIn(cleanTitle)) s += 20.0f
+                    if (RX_PRESET_STEREO_VOCAL_ANCHOR.containsMatchIn(cleanTitle)) s += 20.0f
                     if (isBalancedPopOrModernMix && vocalPresenceRatio >= 0.44f && effBassEnergy in 0.75f..1.12f) {
                         s += 15.8f + ((vocalPresenceRatio - 0.42f).coerceIn(0f, 0.15f) * 18.0f)
                     } else if (trackFlavor == "Modern Vocal" && effVocalEnergy >= 0.95f && !isStrongBassOrBeatDrop) {
@@ -2756,15 +2726,15 @@ class SongIqEngine(
                     }
                 }
                 "stereo_1m_binaural_velour" -> {
-                    if (Regex("velour|velvet|jazz|lounge|downtempo|neo-soul|bossa|chill|smooth|r&b").containsMatchIn(cleanTitle)) s += 20.0f
+                    if (RX_PRESET_STEREO_VELOUR.containsMatchIn(cleanTitle)) s += 20.0f
                     if (trackFlavor == "Smooth Groove" && upperMidHarshness <= 1.02f) s += 15.0f
                 }
                 "stereo_1m_xtc_speaker" -> {
-                    if (Regex("xtc|soundbar|nearfield|desk speaker|phone speaker").containsMatchIn(cleanTitle)) s += 19.5f
+                    if (RX_PRESET_STEREO_XTC.containsMatchIn(cleanTitle)) s += 19.5f
                     if (isPhoneSpeaker && isBalancedPopOrModernMix && abs(effBassEnergy - effVocalEnergy) < 0.12f) s += 5.5f
                 }
                 "stereo_1m_club_sub" -> {
-                    if (Regex("sub-coherent|progressive|melodic techno|future bass|remix|electro bass").containsMatchIn(cleanTitle)) s += 20.0f
+                    if (RX_PRESET_STEREO_CLUB_SUB.containsMatchIn(cleanTitle)) s += 20.0f
                     if (isStrongBassOrBeatDrop && subE >= 1.25f && airE >= 1.15f) {
                         s += 16.4f + ((subE + airE - 2.3f).coerceIn(0f, 1.0f) * 5.0f)
                     } else if (subE >= 1.30f && airE >= 1.20f) {
@@ -2772,9 +2742,54 @@ class SongIqEngine(
                     }
                 }
                 "stereo_1m_analog_wide" -> {
-                    if (Regex("analog|warm|tube|vinyl|guitar|rock|blues|vintage|classic rock").containsMatchIn(cleanTitle)) s += 20.0f
+                    if (RX_PRESET_STEREO_ANALOG.containsMatchIn(cleanTitle)) s += 20.0f
                     if (trackFlavor == "Rock Dynamics" && (lmidE + midE) * 0.5f >= 0.92f) s += 15.5f
                 }
+                else -> {
+                    // ALL 211 World Genre Presets (Earth Sound Library):
+                    // Scored via unified 7-band acoustic fingerprint, 10-band contour cosine similarity,
+                    // 14 song types, 8 live musical sections, BPM/flux fit, output target, and rich genre/artist tokens!
+                    if (indexed != null) {
+                        val unifiedBonus = PresetLibraryAiIntelligence.computeWorldAndUnifiedPresetBonus(
+                            indexed = indexed,
+                            fft7 = safeFft,
+                            eqTargetBands = eqTargetBands,
+                            cleanTitle = cleanTitle,
+                            classification = songClassification,
+                            effectiveTarget = effectiveTarget,
+                            outputKind = resolvedKind,
+                            estimatedBpm = estimatedBpm,
+                            onsetFlux = onsetFlux,
+                            isMidShift = isMidShift,
+                            currentActivePresetId = currentActivePresetId,
+                            primarySongPresetId = primarySongPresetId
+                        )
+                        // When a track has no genre/artist metadata AND is in an unambiguous extreme regime
+                        // (pure solo voice or generic heavy bass drop), keep flagship vocal/club presets decisive;
+                        // in ALL other cases (explicit genre/artist OR acoustic sub-genre match OR mid-song section),
+                        // all 211 World Genre presets compete at full power!
+                        val adjustedBonus = if (!songClassification.hasExplicitGenreSignal &&
+                            (isPureSpeechOrAcousticSolo || isStrongBassOrBeatDrop)
+                        ) {
+                            unifiedBonus.coerceAtMost(13.5f)
+                        } else {
+                            unifiedBonus
+                        }
+                        s += adjustedBonus
+                    }
+                }
+            }
+
+            // Section alignment & exact-title specificity for the 20 classic flagship presets too
+            if (indexed != null && indexed.isFlagship && bp.id !in setOf(
+                    "pahari_folk_nati", "electronic_edm_stage", "hiphop_trap_808", "rock_live_stage", "acoustic_vocal_intimate"
+                )
+            ) {
+                if (cleanTitle.isNotBlank() && cleanTitle.contains(indexed.titleLower)) {
+                    s += 14.0f
+                }
+                val secWeight = indexed.sectionWeights[songClassification.section.ordinal]
+                s += (secWeight - 0.50f) * (if (isMidShift) 5.5f else 2.2f)
             }
 
             if (s > bestScore) {
@@ -2981,5 +2996,47 @@ class SongIqEngine(
         val FLAVOR_ACOUSTIC_REGEX = Regex("acoustic|unplugged|piano|vocal|speech|podcast|asmr|ballad|lo-fi|lofi|chill")
         val FLAVOR_SYMPHONIC_REGEX = Regex("orchestra|classical|symphony|ambient|soundtrack|score|cinema|epic|zimmer|concert|arena|stadium")
         val FLAVOR_POP_REGEX = Regex("pop|k-pop|kpop|hit|radio|chart|hindi|bollywood")
+
+        // Pre-compiled runtime regexes (eliminates 38 NFA compilations per track/mid-shift)
+        val RX_VOCAL_ACOUSTIC_PODCAST = Regex("podcast|speech|audiobook|vocal|acoustic|unplugged|interview|dialogue|voice|asmr")
+        val RX_BASS_EDM_HIPHOP = Regex("edm|hip hop|hip-hop|rap|trap|dubstep|phonk|bass|808|club|house|techno|drill|dnb")
+        val RX_MASTER_LATE_NIGHT = Regex("night|sleep|quiet|lullaby|late night|soft|whisper|lo-fi|lofi|chill|relax|study")
+        val RX_MASTER_REFERENCE = Regex("reference|flat|monitor|mastering|audiophile|studio linear|uncolored|analytical")
+        val RX_MASTER_CINEMA = Regex("cinema|movie|film|imax|trailer|soundtrack|score|epic|atmos|surround|dolby|zimmer")
+        val RX_MASTER_CONCERT = Regex("concert|live|arena|stadium|hall|symphony|trance|ambient|cathedral|reverb")
+        val RX_MASTER_VOCAL_CLARITY = Regex("podcast|speech|vocal|acoustic|unplugged|interview|dialogue|ballad|piano|esports|fps")
+        val RX_MASTER_CLUB_PUNCH = Regex("club|edm|trap|phonk|dubstep|hip hop|hip-hop|rap|808|bass|dance|house|techno|dnb")
+        val RX_PHONE_HYBRID = Regex("hybrid|360|atmos|cinema|concert")
+        val RX_PODCAST_SPEECH = Regex("podcast|speech")
+        val RX_SPATIAL_HYBRID_CUE = Regex("360|atmos|hybrid|immersive|surround|concert|arena|stadium|orchestra|symphony|cinema|epic")
+        val RX_SPATIAL_XTC_CUE = Regex("soundbar|xtc|speaker|nearfield|monitor|room")
+        val RX_MS_PODCAST_DIALOGUE = Regex("podcast|speech|audiobook|dialogue")
+        val RX_FLOW_VOCAL_FOCUSED = Regex("podcast|speech|vocal|acoustic|unplugged|ballad|interview|dialogue|asmr")
+        val RX_FLOW_CINEMATIC_EDM = Regex("cinema|orchestra|symphony|edm|dubstep|club|trap|atmos|360|surround|epic|remix")
+        val RX_FLOW_PURE_SPEECH = Regex("podcast|speech|interview|dialogue|audiobook|lecture")
+        val RX_EXPLICIT_SPEECH_VOCAL = Regex("podcast|speech|audiobook|interview|dialogue|talk|lecture|news|narration|voice|ballad|acapella|duet|lead vocal|choir|soul vocal")
+        val RX_NON_ALNUM_SPLIT = Regex("[^a-z0-9]+")
+        val USER_PRESET_STOPWORDS = setOf("user", "preset", "phone", "speaker", "late", "night", "mode", "stereo")
+        val RX_PRESET_ATMOS_3D = Regex("atmos|dolby|spatial|3d|ultra|immersive")
+        val RX_PRESET_HARMAN = Regex("harman|iem|audiophile|lossless|hi-res|hires|studio pop")
+        val RX_PRESET_PSYCHO_BASS = Regex("psycho|sub-bass|sub bass|808|trap|phonk|deep bass")
+        val RX_PRESET_BOULT_Q60 = Regex("boult|q60|bassbox|party|workout|gym|slammer|speaker slam")
+        val RX_PRESET_VOCAL_SPEECH = Regex("podcast|speech|audiobook|interview|dialogue|talk|lecture|news|narration|voice")
+        val RX_PRESET_FPS_ESPORTS = Regex("fps|esports|footsteps|valorant|csgo|apex|pubg|cod|warzone|gaming")
+        val RX_PRESET_CINEMA_3D = Regex("cinema|movie|film|imax|trailer|soundtrack|score|zimmer|epic|action")
+        val RX_PRESET_FLAT_REF = Regex("reference|flat|monitor|mastering|uncolored|analytical|linear|bit-perfect")
+        val RX_PRESET_MASTER_GLUE = Regex("glue|pop|funk|indie|mixdown|session|groove|disco")
+        val RX_PRESET_MASTER_CLUB = Regex("club|dance|house|techno|rave|banger|edm drop|nightclub|dj mix")
+        val RX_PRESET_MASTER_HALL = Regex("concert|hall|live arena|stadium|symphony|unplugged live|crowd|tour|orchestra")
+        val RX_PRESET_MASTER_VOCAL = Regex("ballad|acapella|duet|lead vocal|choir|soul vocal|master vocal clarity")
+        val RX_PODCAST_INTERVIEW = Regex("podcast|speech|interview")
+        val RX_PRESET_MASTER_CINEMA = Regex("surround|theatrical|dolby cinema|drama|orchestral|blu-ray|episode")
+        val RX_PRESET_MASTER_LATENIGHT = Regex("night|late|sleep|quiet|lullaby|soft|whisper|lofi|lo-fi|relax|study|midnight")
+        val RX_PRESET_STEREO_HOLOGRAPHIC = Regex("holographic|synthwave|retrowave|dream|neon|cyber|trance|wide stage")
+        val RX_PRESET_STEREO_VOCAL_ANCHOR = Regex("vocal center|center lock|singer-songwriter|folk|country|indie vocal|modern vocal")
+        val RX_PRESET_STEREO_VELOUR = Regex("velour|velvet|jazz|lounge|downtempo|neo-soul|bossa|chill|smooth|r&b")
+        val RX_PRESET_STEREO_XTC = Regex("xtc|soundbar|nearfield|desk speaker|phone speaker")
+        val RX_PRESET_STEREO_CLUB_SUB = Regex("sub-coherent|progressive|melodic techno|future bass|remix|electro bass")
+        val RX_PRESET_STEREO_ANALOG = Regex("analog|warm|tube|vinyl|guitar|rock|blues|vintage|classic rock")
     }
 }

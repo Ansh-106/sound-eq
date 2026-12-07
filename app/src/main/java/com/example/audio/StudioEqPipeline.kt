@@ -53,7 +53,7 @@ object StudioEqPipeline {
 
         // Layer 2: AI Brain, Manifolds & Live Instrument Decoder
         val aiAccessEnabled: Boolean = true,
-        val aiAutoEqActive: Boolean = false,
+        val aiAutoEqActive: Boolean = true,
         val activeGenreLabel: String = "Multi-Genre AI",
         val pahariSubGenre: PahariMusicManifold100M.PahariSubGenre? = null,
         val allGenreFamily: AllGenreMusicManifold100M.MusicGenreFamily? = null,
@@ -101,6 +101,17 @@ object StudioEqPipeline {
     }
 
     /**
+     * Immediately synchronizes master AI Access state in the pipeline snapshot before
+     * any subsequent hardware DSP profile or `[FLOW]` tick dispatch executes.
+     */
+    fun setAiAccessEnabled(enabled: Boolean) {
+        StudioAudioRuntime.aiAccessEnabled = enabled
+        if (_snapshot.value.aiAccessEnabled != enabled) {
+            _snapshot.value = _snapshot.value.copy(aiAccessEnabled = enabled)
+        }
+    }
+
+    /**
      * Synchronizes the unified 4-layer [PipelineSnapshot] from [StudioAudioRuntime] and
      * [DeviceCalibrationEngine] whenever Layer 1 (route/track/telemetry), Layer 2 (AI manifolds/decoder),
      * or Layer 3 (Hardware DSP/Sound Separation/Dolby Synergy) updates.
@@ -109,13 +120,14 @@ object StudioEqPipeline {
         profile: DeviceProfile = StudioAudioRuntime.activeProfileSnapshot,
         effectiveTarget: AudioTarget = StudioAudioRuntime.activeEffectiveTarget,
         bypass: Boolean = StudioAudioRuntime.activeBypass,
-        aiAccessEnabled: Boolean = true,
+        aiAccessEnabled: Boolean = _snapshot.value.aiAccessEnabled,
         activeGenreLabel: String = _snapshot.value.activeGenreLabel,
         pahariSubGenre: PahariMusicManifold100M.PahariSubGenre? = _snapshot.value.pahariSubGenre,
         allGenreFamily: AllGenreMusicManifold100M.MusicGenreFamily? = _snapshot.value.allGenreFamily,
         presetId1B: Long? = _snapshot.value.presetId1B,
         deviceCategoryOverride: DeviceCategory100M? = null
     ) {
+        StudioAudioRuntime.aiAccessEnabled = aiAccessEnabled
         val liveDevice = StudioAudioRuntime.liveOutputDevice.value
         val outputKind = StudioAudioRuntime.liveOutputKind.value
         val track: MediaTrackInfo = StudioAudioRuntime.currentTrack.value
@@ -127,8 +139,7 @@ object StudioEqPipeline {
             ConnectedOutputKind.USB_DAC -> DeviceCategory100M.OVER_EAR_IEM
         }
         val dsp = StudioAudioRuntime.hardwareDsp
-        val dolbyActive = dsp.dolbySynergyAutoEnabled &&
-            (dsp.simulatedDolbyAtmosOverride ?: (dsp.lastDetectedDolbyAtmos || StudioAudioRuntime.dolbyAtmosDetected.value))
+        val dolbyActive = dsp.isDolbySynergyActive
         val calSpec = DeviceCalibrationEngine.getCalibrationSpec(
             category = category,
             outputKind = outputKind,
@@ -180,5 +191,103 @@ object StudioEqPipeline {
             masterOrbitMode = StudioAudioRuntime.masterOrbitMode,
             tileSubtitle = subtitle
         )
+    }
+
+    private val dspSyncLock = Any()
+
+    /**
+     * Single synchronized Layer-3 DSP dispatch path for full profile updates.
+     * Prevents `applyProfile(...)` and the 12.5 Hz `[FLOW]` motion loop from competing
+     * or overwriting each other's independent Left/Right Post-EQ state.
+     */
+    fun dispatchSynchronizedProfileUpdate(
+        profile: DeviceProfile,
+        effectiveTarget: AudioTarget,
+        bypass: Boolean,
+        clippingGuard: Boolean,
+        loudnessMatchedBypass: Boolean,
+        audioSessionId: Int,
+        masterX: Float,
+        masterY: Float,
+        lockedNodes: Set<String>
+    ) {
+        synchronized(dspSyncLock) {
+            val dsp = StudioAudioRuntime.hardwareDsp
+            val liveDev = StudioAudioRuntime.liveOutputDevice.value
+            val isCar = _snapshot.value.deviceCategory100M == DeviceCategory100M.CAR_AUDIO ||
+                liveDev.deviceName.contains("car", ignoreCase = true) ||
+                liveDev.deviceName.contains("auto", ignoreCase = true)
+            dsp.isCarAudioRoute = isCar
+
+            val aiEnabled = _snapshot.value.aiAccessEnabled && StudioAudioRuntime.aiAccessEnabled
+            if (aiEnabled && !bypass && profile.soundSeparationEnabled &&
+                StudioAudioRuntime.instrumentDecoder.dominantInstrumentConfidence <
+                com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE
+            ) {
+                StudioAudioRuntime.instrumentDecoder.applyGenreFallbackWhenSilentZeroAlloc(
+                    soundSeparationMode = profile.effectiveSoundSeparationMode,
+                    masterX = masterX,
+                    masterY = masterY
+                )
+            }
+            dsp.updateDecodedInstrumentWeightsZeroAlloc(
+                decoder = StudioAudioRuntime.instrumentDecoder,
+                aiAccessEnabled = aiEnabled,
+                soundSeparationEnabled = profile.soundSeparationEnabled && !bypass
+            )
+            dsp.applyProfile(
+                profile = profile,
+                effectiveTarget = effectiveTarget,
+                bypass = bypass,
+                clippingGuard = clippingGuard,
+                loudnessMatchedBypass = loudnessMatchedBypass,
+                audioSessionId = audioSessionId,
+                masterXOverride = masterX,
+                masterYOverride = masterY,
+                lockedNodes = lockedNodes
+            )
+        }
+    }
+
+    /**
+     * Single synchronized Layer-3 DSP dispatch path for 12.5 Hz `[FLOW]` spatial motion ticks
+     * and live FFT modulation updates.
+     */
+    fun dispatchSynchronizedFlowTick(
+        masterX: Float,
+        masterY: Float,
+        profile: DeviceProfile = StudioAudioRuntime.activeProfileSnapshot,
+        effectiveTarget: AudioTarget = StudioAudioRuntime.activeEffectiveTarget,
+        bypass: Boolean = StudioAudioRuntime.activeBypass,
+        clippingGuard: Boolean = StudioAudioRuntime.activeClippingGuard
+    ) {
+        if (bypass) return
+        synchronized(dspSyncLock) {
+            val dsp = StudioAudioRuntime.hardwareDsp
+            val aiEnabled = _snapshot.value.aiAccessEnabled && StudioAudioRuntime.aiAccessEnabled
+            if (aiEnabled && profile.soundSeparationEnabled &&
+                StudioAudioRuntime.instrumentDecoder.dominantInstrumentConfidence <
+                com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE
+            ) {
+                StudioAudioRuntime.instrumentDecoder.applyGenreFallbackWhenSilentZeroAlloc(
+                    soundSeparationMode = profile.effectiveSoundSeparationMode,
+                    masterX = masterX,
+                    masterY = masterY
+                )
+            }
+            dsp.updateDecodedInstrumentWeightsZeroAlloc(
+                decoder = StudioAudioRuntime.instrumentDecoder,
+                aiAccessEnabled = aiEnabled,
+                soundSeparationEnabled = profile.soundSeparationEnabled
+            )
+            dsp.applyMaster360Position(
+                masterX = masterX,
+                masterY = masterY,
+                profile = profile,
+                effectiveTarget = effectiveTarget,
+                bypass = bypass,
+                clippingGuard = clippingGuard
+            )
+        }
     }
 }

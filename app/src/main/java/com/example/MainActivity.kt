@@ -504,7 +504,7 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
-                                text = "AI Access: ${if (state.aiAccessEnabled) "ON" else "OFF"} • Cloud AI: ${if (state.cloudAiEnabled) "ON" else "OFF"} • [FLOW]: ${if (state.autoRouteMode) "AI" else "Manual"}",
+                                text = "AI Access: ${if (state.aiAccessEnabled) "ON" else "OFF"} • Local 1B/100M AI • [FLOW]: ${if (state.autoRouteMode) "AI" else "Manual"}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (state.autoRouteMode) studioColors.liveEmerald else studioColors.bypassAmber
                             )
@@ -786,9 +786,6 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                             AppTab.PRO -> SettingsScreen(
                                 state = state,
                                 onToggleAiAccess = viewModel::toggleAiAccess,
-                                onToggleCloudAi = viewModel::toggleCloudAiEnabled,
-                                onSaveCloudApiKey = viewModel::setCloudApiKeyOverride,
-                                onClearCloudApiKey = viewModel::clearCloudApiKeyOverride,
                                 onSetLrBalance = viewModel::setLrBalance,
                                 onToggleAiLrBalance = viewModel::setAiLrBalanceEnabled,
                                 onUnlockLrBalance = viewModel::unlockLrBalanceOverride,
@@ -819,6 +816,7 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                                 onTogglePerAppAutoProfiles = viewModel::togglePerAppAutoProfiles,
                                 onUpsertPerAppRule = viewModel::upsertPerAppRule,
                                 onRemovePerAppRule = viewModel::removePerAppRule,
+                                onResetLearnedTaste = viewModel::resetLearnedTasteForActiveDevice,
                                 isLandscape = isLandscape
                             )
                         }

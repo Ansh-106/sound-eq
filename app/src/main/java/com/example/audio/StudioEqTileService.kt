@@ -31,13 +31,13 @@ import java.io.File
  * without altering the user's AI Auto-EQ or A/B LIVE bypass flags.
  *
  * Battery & Visual Polish:
- * - Animates 6 crisp monochrome equalizer bar frames (`250 ms` ticker) ONLY while the QS shade
- *   is actively open (`onStartListening`), [StudioAudioService] is running, AND real audio is
- *   playing ([AudioManager.isMusicActive] or [StudioAudioRuntime.currentTrack] playing).
- * - Deduplicates `qsTile.updateTile()` calls when audio is paused/silent so static icon state
- *   never hammers Samsung One UI SystemUI.
+ * - Animates 6 crisp monochrome equalizer bar frames (`250 ms` ticker) whenever the QS shade
+ *   is actively open (`onStartListening`) AND [StudioAudioService] is running (`Tile.STATE_ACTIVE`),
+ *   never freezing if `AudioManager.isMusicActive` / `isAudioActive` returns `false` or lags on One UI.
+ * - Includes the current `animationFrameIndex` (`0..5`) in `updateTile()` deduplication so every
+ *   250 ms tick assigns a fresh `Icon.createWithResource(this, frameResId)` and calls `tile.updateTile()`.
  * - Immediately cancels all coroutines in `onStopListening()` / `onDestroy()` or when the service
- *   stops (`0%` background CPU when shade is closed or service is off).
+ *   stops (`0%` background CPU and `0%` battery when shade is closed or service is off).
  * - Formats the API 29+ tile subtitle cleanly (`<= 18` chars) on word boundaries with zero mid-word
  *   clipping and zero synchronous Main-thread disk I/O.
  */
@@ -63,6 +63,9 @@ class StudioEqTileService : TileService() {
     private var lastAppliedDrawableRes: Int = 0
 
     @Volatile
+    private var lastAppliedAnimationFrameIndex: Int = -1
+
+    @Volatile
     private var lastAppliedSubtitle: String? = null
 
     @Volatile
@@ -81,6 +84,7 @@ class StudioEqTileService : TileService() {
 
     private fun resetTileRenderCache() {
         lastAppliedDrawableRes = 0
+        lastAppliedAnimationFrameIndex = -1
         lastAppliedSubtitle = null
         lastAppliedServiceRunning = null
     }
@@ -198,11 +202,11 @@ class StudioEqTileService : TileService() {
     }
 
     internal fun shouldAnimateBars(): Boolean {
-        return isListening && StudioAudioRuntime.isServiceRunning.value && isSystemAudioActive()
+        return isListening && StudioAudioRuntime.isServiceRunning.value
     }
 
     internal fun syncAnimationTicker(forceRestart: Boolean = false) {
-        if (!isListening || !StudioAudioRuntime.isServiceRunning.value) {
+        if (!shouldAnimateBars()) {
             cancelTickerOnly(resetToStaticIcon = true)
             return
         }
@@ -210,20 +214,21 @@ class StudioEqTileService : TileService() {
         tickerJob?.cancel()
         val scope = ensureListeningScope()
         tickerJob = scope.launch {
-            while (isActive && isListening && StudioAudioRuntime.isServiceRunning.value) {
+            while (isActive && shouldAnimateBars()) {
                 delay(TICK_INTERVAL_MS)
-                if (!isActive || !isListening || !StudioAudioRuntime.isServiceRunning.value) break
-                if (isSystemAudioActive()) {
-                    currentFrameIndex = (currentFrameIndex + 1) % FRAME_DRAWABLES.size
-                    applyTileFrame(FRAME_DRAWABLES[currentFrameIndex])
-                } else {
-                    currentFrameIndex = 0
-                    applyTileFrame(R.drawable.ic_tile_studio_eq)
-                }
+                if (!isActive || !shouldAnimateBars()) break
+                currentFrameIndex = (currentFrameIndex + 1) % FRAME_DRAWABLES.size
+                applyTileFrame(
+                    drawableRes = FRAME_DRAWABLES[currentFrameIndex],
+                    animationFrameIndex = currentFrameIndex
+                )
             }
-            if (isActive) {
+            if (isActive && isListening && !StudioAudioRuntime.isServiceRunning.value) {
                 currentFrameIndex = 0
-                applyTileFrame(R.drawable.ic_tile_studio_eq)
+                applyTileFrame(
+                    drawableRes = R.drawable.ic_tile_studio_eq,
+                    animationFrameIndex = STATIC_FRAME_INDEX
+                )
             }
         }
     }
@@ -233,7 +238,10 @@ class StudioEqTileService : TileService() {
         tickerJob = null
         currentFrameIndex = 0
         if (resetToStaticIcon) {
-            applyTileFrame(R.drawable.ic_tile_studio_eq)
+            applyTileFrame(
+                drawableRes = R.drawable.ic_tile_studio_eq,
+                animationFrameIndex = STATIC_FRAME_INDEX
+            )
         }
     }
 
@@ -248,11 +256,14 @@ class StudioEqTileService : TileService() {
         listeningScope = null
         currentFrameIndex = 0
         if (resetToStaticIcon) {
-            applyTileFrame(R.drawable.ic_tile_studio_eq)
+            applyTileFrame(
+                drawableRes = R.drawable.ic_tile_studio_eq,
+                animationFrameIndex = STATIC_FRAME_INDEX
+            )
         }
     }
 
-    private fun applyTileFrame(drawableRes: Int) {
+    private fun applyTileFrame(drawableRes: Int, animationFrameIndex: Int) {
         val serviceRunning = StudioAudioRuntime.isServiceRunning.value
         val runtimeProfileName = StudioAudioRuntime.activeProfileSnapshot.profileName.trim()
         val effectiveProfileName = when {
@@ -270,12 +281,14 @@ class StudioEqTileService : TileService() {
             aiActive = aiActive
         )
         if (lastAppliedDrawableRes == drawableRes &&
+            lastAppliedAnimationFrameIndex == animationFrameIndex &&
             lastAppliedSubtitle == cleanSubtitle &&
             lastAppliedServiceRunning == serviceRunning
         ) {
             return
         }
         lastAppliedDrawableRes = drawableRes
+        lastAppliedAnimationFrameIndex = animationFrameIndex
         lastAppliedSubtitle = cleanSubtitle
         lastAppliedServiceRunning = serviceRunning
 
@@ -284,7 +297,7 @@ class StudioEqTileService : TileService() {
         val tile = tileProvider() ?: return
         tile.state = if (serviceRunning) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = "Studio EQ"
-        tile.icon = Icon.createWithResource(applicationContext ?: this, drawableRes)
+        tile.icon = Icon.createWithResource(this, drawableRes)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = cleanSubtitle
         }
@@ -292,17 +305,24 @@ class StudioEqTileService : TileService() {
     }
 
     internal fun refreshTileVisualState() {
-        val iconRes = if (shouldAnimateBars()) {
-            FRAME_DRAWABLES[currentFrameIndex.coerceIn(0, FRAME_DRAWABLES.lastIndex)]
+        if (shouldAnimateBars()) {
+            val frameIdx = currentFrameIndex.coerceIn(0, FRAME_DRAWABLES.lastIndex)
+            applyTileFrame(
+                drawableRes = FRAME_DRAWABLES[frameIdx],
+                animationFrameIndex = frameIdx
+            )
         } else {
             currentFrameIndex = 0
-            R.drawable.ic_tile_studio_eq
+            applyTileFrame(
+                drawableRes = R.drawable.ic_tile_studio_eq,
+                animationFrameIndex = STATIC_FRAME_INDEX
+            )
         }
-        applyTileFrame(iconRes)
     }
 
     companion object {
         private const val TAG = "StudioEqTileService"
+        private const val STATIC_FRAME_INDEX: Int = -1
         const val TICK_INTERVAL_MS: Long = 250L
         const val MAX_SUBTITLE_LENGTH: Int = 18
 
@@ -336,7 +356,6 @@ class StudioEqTileService : TileService() {
                 .removePrefix("Smart Audio Tracking:")
                 .removePrefix("100M:")
                 .removePrefix("Song IQ:")
-                .removePrefix("Cloud AI:")
                 .trim()
                 .replace(TRAILING_ROUTE_REGEX, "")
                 .trim()

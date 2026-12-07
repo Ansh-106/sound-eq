@@ -7,7 +7,6 @@ import com.example.audio.StudioAudioRuntime
 import com.example.data.StudioStorageRepository
 import com.example.dsp.CentroidBankEngine
 import com.example.dsp.CoreTenBandDspEngine
-import com.example.dsp.GeminiCloudAdvisor
 import com.example.dsp.HardwareDspController
 import com.example.dsp.Master360MotionEngine
 import com.example.dsp.PhoneSpeakerManifold5M
@@ -83,139 +82,48 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun geminiCloudAdvisor_parsesAndClampsStrictly_andFallsBackInstantlyOnTimeoutOrDisabled() = runBlocking {
+    fun localOfflineSongIq_synthesizesAndCachesStrictlyOffline() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val dir = File(context.cacheDir, "cloud_banks_${System.nanoTime()}")
-        val cacheDir = File(context.cacheDir, "cloud_cache_${System.nanoTime()}")
-        val callCount = AtomicInteger(0)
-
-        val mockJsonResponse = """
-            {
-              "candidates": [
-                {
-                  "content": {
-                    "parts": [
-                      {
-                        "text": "{\"bands\":[15.0,4.2,2.1,-1.5,-2.0,1.0,2.5,1.8,0.5,2.2],\"preampDb\":-9.5,\"masterDspId\":2,\"betaDspId\":4,\"stereoLayout\":\"Cloud Holographic Stage\",\"lowEndMonoAnchorHz\":80,\"spatialMode\":\"binaural\",\"spatialWidth\":3.5,\"spatialDepth\":1.9,\"spatialRoomSize\":0.95,\"preference\":\"GEMINI_CLOUD_AI\",\"note\":\"Crisp 360 Cloud Master\"}"
-                      }
-                    ]
-                  }
-                }
-              ]
-            }
-        """.trimIndent()
-
-        val successTransport = GeminiCloudAdvisor.CloudHttpTransport { endpoint, apiKey, _, timeoutMs ->
-            callCount.incrementAndGet()
-            assertTrue("Must use HTTPS Gemini endpoint", endpoint.startsWith("https://generativelanguage.googleapis.com/"))
-            assertEquals(GeminiCloudAdvisor.TIMEOUT_MS, timeoutMs)
-            assertEquals("TEST_KEY_123", apiKey)
-            mockJsonResponse
-        }
+        val dir = File(context.cacheDir, "offline_banks_${System.nanoTime()}")
+        val cacheDir = File(context.cacheDir, "offline_cache_${System.nanoTime()}")
 
         try {
             CentroidBankEngine(dir).use { bank ->
-                val advisor = GeminiCloudAdvisor(successTransport)
-                val iq = SongIqEngine(bank, advisor)
+                val iq = SongIqEngine(bank)
                 val baseProfile = DeviceProfile.defaultFor(AudioTarget.PHONE_SPEAKER)
                 val track = MediaTrackInfo(title = "Orchestra Cinema Score", artist = "Studio", isPlaying = true)
 
-                // 1. Online Cloud AI ON -> returns clamped Gemini Cloud AI result
-                val cloudRes = iq.synthesizeForTrackHybrid(
-                    context = null,
+                val localRes = iq.synthesizeForTrack(
                     track = track,
                     effectiveTarget = AudioTarget.PHONE_SPEAKER,
                     currentProfile = baseProfile,
-                    aiAccessEnabled = true,
-                    cloudAiEnabled = true,
-                    effectiveApiKey = "TEST_KEY_123",
                     userOverrodeMaster = false,
                     userOverrodeBeta = false,
                     userOverrodeSpatial = false,
                     userOverrodeStereo = false
                 )
-                assertEquals(1, callCount.get())
-                assertEquals(DspSource.GEMINI_CLOUD_AI, cloudRes.dspSource)
-                assertTrue("Preamp must be clamped -2.0..0.0 dB", cloudRes.preampDb in -2.0f..0.0f)
-                assertEquals(-2.0f, cloudRes.preampDb, 0.01f)
-                assertTrue("Phone speaker spatial width must be route-clamped <= 1.22x", cloudRes.spatialWidth <= 1.22f)
-                assertTrue("Phone speaker room size must be route-clamped <= 0.28", cloudRes.spatialRoomSize <= 0.28f)
-                assertTrue("Sub-bass mono anchor must be clamped 120..150 Hz", cloudRes.subMonoCutoffHz in 120..150)
-                assertEquals(MasterDspMode.CONCERT_HALL_3D, cloudRes.masterDsp)
-                assertEquals(BetaDspMode.MICRO_HAAS_360, cloudRes.betaDsp)
-                assertEquals("Cloud Holographic Stage", cloudRes.stereoLayoutName)
+                assertTrue(localRes.bands.all { it.isFinite() })
+                assertTrue("Preamp must be clamped -2.0..0.0 dB", localRes.preampDb in -2.0f..0.0f)
+                assertTrue("Sub-bass mono anchor must be clamped 120..150 Hz", localRes.subMonoCutoffHz in 120..150)
 
-                // 2. Cloud AI OFF -> makes ZERO network calls and uses local MappedByteBuffer banks
-                val offlineDisabledRes = iq.synthesizeForTrackHybrid(
-                    context = null,
-                    track = track,
-                    effectiveTarget = AudioTarget.PHONE_SPEAKER,
-                    currentProfile = baseProfile,
-                    aiAccessEnabled = true,
-                    cloudAiEnabled = false,
-                    effectiveApiKey = "TEST_KEY_123",
-                    userOverrodeMaster = false,
-                    userOverrodeBeta = false
-                )
-                assertEquals("cloudAiEnabled=false must make zero network calls", 1, callCount.get())
-                assertTrue(offlineDisabledRes.dspSource != DspSource.GEMINI_CLOUD_AI)
-
-                // 3. Placeholder key MY_GEMINI_API_KEY -> treated as unconfigured, zero network calls
-                val placeholderRes = iq.synthesizeForTrackHybrid(
-                    context = null,
-                    track = track,
-                    effectiveTarget = AudioTarget.BLUETOOTH,
-                    currentProfile = baseProfile,
-                    aiAccessEnabled = true,
-                    cloudAiEnabled = true,
-                    effectiveApiKey = "MY_GEMINI_API_KEY",
-                    userOverrodeMaster = false,
-                    userOverrodeBeta = false
-                )
-                assertEquals("Placeholder key must not trigger network calls", 1, callCount.get())
-                assertTrue(placeholderRes.dspSource != DspSource.GEMINI_CLOUD_AI)
-
-                // 4. Timeout / Network Exception -> instant clean fallback to local banks
-                val failingAdvisor = GeminiCloudAdvisor(
-                    GeminiCloudAdvisor.CloudHttpTransport { _, _, _, _ ->
-                        throw java.net.SocketTimeoutException("Simulated 2.5s timeout")
-                    }
-                )
-                val fallbackIq = SongIqEngine(bank, failingAdvisor)
-                val fallbackRes = fallbackIq.synthesizeForTrackHybrid(
-                    context = null,
-                    track = track,
-                    effectiveTarget = AudioTarget.BLUETOOTH,
-                    currentProfile = baseProfile,
-                    aiAccessEnabled = true,
-                    cloudAiEnabled = true,
-                    effectiveApiKey = "TEST_KEY_123",
-                    userOverrodeMaster = false,
-                    userOverrodeBeta = false
-                )
-                assertTrue("Timeout must fall back to local banks", fallbackRes.dspSource != DspSource.GEMINI_CLOUD_AI)
-                assertTrue(fallbackRes.bands.all { it.isFinite() })
-                assertTrue(fallbackRes.preampDb in -2.0f..0.0f)
-
-                // 5. Per-song cache prevents hitting Cloud AI twice for the same song + route
                 val repo = StudioStorageRepository(cacheDir)
                 val cacheKey = "${AudioTarget.BLUETOOTH.id}::${track.displayTitle}"
                 repo.putCachedSongProfile(
                     cacheKey,
                     StudioStorageRepository.CachedSongProfile(
-                        bands = cloudRes.bands,
-                        preampDb = cloudRes.preampDb,
-                        masterDsp = cloudRes.masterDsp,
-                        betaDsp = cloudRes.betaDsp,
-                        dspSource = cloudRes.dspSource,
-                        label = cloudRes.profileLabel,
-                        stereoLayoutName = cloudRes.stereoLayoutName
+                        bands = localRes.bands,
+                        preampDb = localRes.preampDb,
+                        masterDsp = localRes.masterDsp,
+                        betaDsp = localRes.betaDsp,
+                        dspSource = localRes.dspSource,
+                        label = localRes.profileLabel,
+                        stereoLayoutName = localRes.stereoLayoutName
                     )
                 )
                 val cachedHit = repo.getCachedSongProfile(cacheKey)
-                assertNotNull("Cached Cloud AI song profile must hit on second lookup", cachedHit)
-                assertEquals(DspSource.GEMINI_CLOUD_AI, cachedHit!!.dspSource)
-                assertEquals("Cloud Holographic Stage", cachedHit.stereoLayoutName)
+                assertNotNull("Cached offline song profile must hit on second lookup", cachedHit)
+                assertEquals(localRes.dspSource, cachedHit!!.dspSource)
+                assertEquals(localRes.stereoLayoutName, cachedHit.stereoLayoutName)
             }
         } finally {
             dir.deleteRecursively()
@@ -224,15 +132,14 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun storageRepository_persistsPerDeviceMemoryPresetsCloudSettingsAndSongCache() {
+    fun storageRepository_persistsPerDeviceMemoryPresetsOfflineSettingsAndSongCache() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val dir = File(context.cacheDir, "studio_storage_test_${System.nanoTime()}")
         val repo = StudioStorageRepository(dir)
 
-        // Verify first-launch defaults: AI Access, Cloud AI, Smart Audio Tracking, FLOW AI Mode & all 6 per-section AI switches ON
+        // Verify first-launch defaults: AI Access, Smart Audio Tracking, FLOW AI Mode & all 6 per-section AI switches ON
         val defaultSettings = repo.loadSettings()
         assertTrue("aiAccessEnabled must default to true", defaultSettings.aiAccessEnabled)
-        assertTrue("cloudAiEnabled must default to true", defaultSettings.cloudAiEnabled)
         assertTrue("aiAutoEqEnabled must default to true", defaultSettings.aiAutoEqEnabled)
         assertTrue("flowAiMode must default to true", defaultSettings.flowAiMode)
         assertTrue(defaultSettings.aiPresetsEnabled)
@@ -241,12 +148,10 @@ class ExampleRobolectricTest {
         assertTrue(defaultSettings.aiBetaDspEnabled)
         assertTrue(defaultSettings.aiSpatial3dEnabled)
         assertTrue(defaultSettings.aiFlowMapEnabled)
-        assertEquals("", defaultSettings.cloudApiKeyOverride)
 
         repo.saveSettings(
             defaultSettings.copy(
                 aiAccessEnabled = false,
-                cloudAiEnabled = false,
                 aiPresetsEnabled = false,
                 aiMasterDspEnabled = false,
                 aiIndustryRackEnabled = false,
@@ -255,13 +160,11 @@ class ExampleRobolectricTest {
                 aiFlowMapEnabled = false,
                 flowAiMode = false,
                 userOverrodeIndustryRack = true,
-                userOverrodeFlowMap = true,
-                cloudApiKeyOverride = "LOCAL_TEST_OVERRIDE_KEY"
+                userOverrodeFlowMap = true
             )
         )
         val reloadedSettings = repo.loadSettings()
         assertFalse(reloadedSettings.aiAccessEnabled)
-        assertFalse(reloadedSettings.cloudAiEnabled)
         assertFalse(reloadedSettings.aiPresetsEnabled)
         assertFalse(reloadedSettings.aiMasterDspEnabled)
         assertFalse(reloadedSettings.aiIndustryRackEnabled)
@@ -271,7 +174,6 @@ class ExampleRobolectricTest {
         assertFalse(reloadedSettings.flowAiMode)
         assertTrue(reloadedSettings.userOverrodeIndustryRack)
         assertTrue(reloadedSettings.userOverrodeFlowMap)
-        assertEquals("LOCAL_TEST_OVERRIDE_KEY", reloadedSettings.cloudApiKeyOverride)
 
         val mem = repo.loadDeviceMemory()
         mem[AudioTarget.BLUETOOTH] = DeviceProfile.defaultFor(AudioTarget.BLUETOOTH).copy(
@@ -336,9 +238,8 @@ class ExampleRobolectricTest {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val vm = StudioEqViewModel(app)
 
-        // 0. First-launch defaults: AI Access, Cloud AI, Smart Audio Tracking, all 6 per-section toggles & FLOW AI ON
+        // 0. First-launch defaults: AI Access, Smart Audio Tracking, all 6 per-section toggles & FLOW AI ON
         assertTrue("AI Access must default ON", vm.uiState.value.aiAccessEnabled)
-        assertTrue("Cloud AI must default ON", vm.uiState.value.cloudAiEnabled)
         assertTrue("Smart Audio Tracking must default ON", vm.uiState.value.aiAutoEqEnabled)
         assertTrue("FLOW AI Mode must default ON", vm.uiState.value.flowAiMode)
         assertTrue("autoRouteMode must default ON when unlocked in AI mode", vm.uiState.value.autoRouteMode)
@@ -467,17 +368,9 @@ class ExampleRobolectricTest {
         assertEquals("AI Access OFF must block Smart Auto changes", frozenProfile, vm.uiState.value.profile)
         assertFalse("AI Access OFF must prevent enabling AI Auto-EQ", vm.uiState.value.aiAutoEqEnabled)
 
-        // Re-enable AI Access & test Cloud AI toggle + masked key override
+        // Re-enable AI Access
         vm.setAiAccessEnabled(true)
         assertTrue(vm.uiState.value.aiAccessEnabled)
-        vm.setCloudApiKeyOverride("TEST_SETTINGS_KEY")
-        assertTrue(vm.uiState.value.hasEffectiveCloudApiKey)
-        assertTrue(vm.uiState.value.cloudAiStatusLabel.contains("Custom Settings Key"))
-        vm.toggleCloudAiEnabled()
-        assertFalse(vm.uiState.value.cloudAiEnabled)
-        assertTrue(vm.uiState.value.cloudAiStatusLabel.contains("Offline"))
-        vm.clearCloudApiKeyOverride()
-        assertEquals("", vm.uiState.value.cloudApiKeyOverride)
 
         // 6. Instant A/B Bypass, User Preset Save/Load/Delete, Balance & Tabs
         assertFalse(vm.uiState.value.bypass)

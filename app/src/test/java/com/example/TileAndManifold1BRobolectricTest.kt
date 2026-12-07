@@ -15,7 +15,6 @@ import com.example.dsp.AllGenreMusicManifold100M
 import com.example.dsp.CentroidBankEngine
 import com.example.dsp.DeviceAcousticManifold100M
 import com.example.dsp.DeviceCalibrationEngine
-import com.example.dsp.GeminiCloudAdvisor
 import com.example.dsp.HardwareDspController
 import com.example.dsp.InstrumentPositionDecoder
 import com.example.dsp.PahariMusicManifold100M
@@ -183,21 +182,31 @@ class TileAndManifold1BRobolectricTest {
 
         val startFrame = service.currentFrameIndex
         Shadows.shadowOf(service.mainLooper).idleFor(260L, TimeUnit.MILLISECONDS)
-        assertTrue("Frame should advance after 250 ms when audio is active", service.currentFrameIndex != startFrame)
+        assertTrue("Frame should advance after 250 ms when tile is active", service.currentFrameIndex != startFrame)
         assertTrue(renderedFrames.any { it.first in StudioEqTileService.FRAME_DRAWABLES.toList() })
 
-        // Pause audio while service stays running -> settles on static base icon with zero duplicate updates on subsequent ticks
+        // Even when AudioManager.isMusicActive returns false (Samsung One UI lag/paused audio),
+        // tile MUST keep animating all 6 distinct frames at 250 ms while shade is open & service is active
         shadowAudioManager.setIsMusicActive(false)
-        Shadows.shadowOf(service.mainLooper).idleFor(260L, TimeUnit.MILLISECONDS)
-        assertEquals("Silent audio must reset frame index to 0", 0, service.currentFrameIndex)
-        assertEquals("Silent audio must settle on static base icon", R.drawable.ic_tile_studio_eq, renderedFrames.last().first)
-        val countAfterSettle = renderedFrames.size
-        Shadows.shadowOf(service.mainLooper).idleFor(520L, TimeUnit.MILLISECONDS)
-        assertEquals("Deduplicated silent ticker must not invoke redundant tile updates", countAfterSettle, renderedFrames.size)
+        assertTrue("Tile must keep animating while shade is open and service is active even when isMusicActive is false", service.shouldAnimateBars())
+        val framesBeforeSilentTicks = renderedFrames.size
+        repeat(6) {
+            Shadows.shadowOf(service.mainLooper).idleFor(250L, TimeUnit.MILLISECONDS)
+        }
+        val silentAnimatedFrames = renderedFrames.drop(framesBeforeSilentTicks).map { it.first }
+        assertEquals("Every 250 ms tick must redraw past deduplication with the new frame", 6, silentAnimatedFrames.size)
+        assertEquals(
+            "All 6 distinct monochrome equalizer frames must be rendered",
+            StudioEqTileService.FRAME_DRAWABLES.toSet(),
+            silentAnimatedFrames.toSet()
+        )
 
-        // Close shade -> ticker must immediately cancel (0% CPU)
+        // Close shade -> ticker must immediately cancel (0% CPU / 0% battery)
         service.onStopListening()
         assertFalse("Ticker must cancel immediately in onStopListening()", service.isTickerActive())
+        val countAfterStopListening = renderedFrames.size
+        Shadows.shadowOf(service.mainLooper).idleFor(600L, TimeUnit.MILLISECONDS)
+        assertEquals("No tile frames may be rendered after onStopListening()", countAfterStopListening, renderedFrames.size)
 
         // Reopen shade and tap again -> stops StudioAudioService via stopService(), never alters bypass/AI
         service.onStartListening()
@@ -210,10 +219,19 @@ class TileAndManifold1BRobolectricTest {
         assertFalse("Ticker must stop when service stops", service.isTickerActive())
         assertEquals("Off", renderedFrames.last().second)
         assertFalse(renderedFrames.last().third)
+        assertEquals("Stopped tile must show static base icon", R.drawable.ic_tile_studio_eq, renderedFrames.last().first)
         assertTrue("Tile stop must NOT alter AI Auto-EQ state", StudioAudioRuntime.aiAutoEqActive)
         assertFalse("Tile stop must NOT alter A/B bypass state", StudioAudioRuntime.activeBypass)
 
-        service.onStopListening()
+        // Also verify onDestroy cancels ticker cleanly if destroyed while listening
+        StudioAudioRuntime.updateServiceRunning(true)
+        service.onStartListening()
+        assertTrue(service.isTickerActive())
+        // Robolectric SDK 36 throws ClassCastException inside super.onDestroy() (ShadowTileService -> ShadowService),
+        // after StudioEqTileService.onDestroy() has already cancelled its coroutines.
+        runCatching { service.onDestroy() }
+        assertFalse("Listening state must clear immediately in onDestroy()", service.isListening)
+        assertFalse("Ticker must cancel immediately in onDestroy()", service.isTickerActive())
         ShadowLooper.idleMainLooper()
     }
 
@@ -228,10 +246,7 @@ class TileAndManifold1BRobolectricTest {
         assertNotNull("StudioAudioService.stop() must call stopService()", stopIntent)
         assertEquals(StudioAudioService::class.java.name, stopIntent.component?.className)
 
-        // 2. GeminiCloudAdvisor uses valid gemini-2.5-flash model ID
-        assertEquals("gemini-2.5-flash", GeminiCloudAdvisor.MODEL_ID)
-
-        // 3. Editing band 11 of an imported 12-band Equalizer APO PEQ preset preserves all 12 bands
+        // 2. Editing band 11 of an imported 12-band Equalizer APO PEQ preset preserves all 12 bands
         val vm = StudioEqViewModel(app)
         ShadowLooper.idleMainLooper()
         val apo12 = buildString {
@@ -832,22 +847,26 @@ class TileAndManifold1BRobolectricTest {
             0.001f
         )
 
-        // Zone 3 (Inst -> FL/FR/L/R, band 3 = 2.5 kHz) & Zone 4 (Air -> SL/SR, band 4..5) pan asymmetrically toward Right
+        // Zone 3 (Inst -> FL/FR/L/R, Band 4 = 1100–2800 Hz & Band 5 = 2800–5500 Hz) pan in SAME direction toward Right;
+        // Zone 4 (Air -> SL/SR, Band 6 = 5500–10000 Hz & Band 7 = 10000–20000 Hz) tilt opposite
         assertTrue(
             "Expected positive R-L instrument pan when MASTER moves right, got ${dsp.lastAppliedInstLrPanDb}",
             dsp.lastAppliedInstLrPanDb > 0.20f
         )
         assertTrue(
-            "Right channel instrument band (2.5 kHz) must exceed Left channel when MASTER is on the right",
-            rightFocusRightEq[3] > rightFocusLeftEq[3] + 0.20f
+            "Right channel lead melody band (Band 4: 1100–2800 Hz) must exceed Left channel when MASTER is on the right",
+            rightFocusRightEq[4] > rightFocusLeftEq[4] + 0.20f
         )
         assertTrue(
-            "Right channel air/shimmer band (14 kHz) must exceed Left channel when MASTER moves right",
-            rightFocusRightEq[5] > rightFocusLeftEq[5] + 0.10f
+            "Right channel upper melody band (Band 5: 2800–5500 Hz) must pan in SAME direction as Band 4",
+            rightFocusRightEq[5] > rightFocusLeftEq[5] + 0.20f
+        )
+        assertTrue(
+            "Left channel air/shimmer band (Band 7: 10–20 kHz) must tilt opposite melody when MASTER moves right",
+            rightFocusLeftEq[7] > rightFocusRightEq[7] + 0.10f
         )
 
         // 2. Move MASTER toward Left-Front (FL/L: x = 0.25f, y = 0.25f) -> asymmetry flips cleanly to Left
-        // Allow 4 ticks for the <= 0.35 dB/tick anti-pumping slew ramp to smoothly cross from Right to Left
         for (tick in 0 until 4) {
             dsp.applyMaster360Position(
                 masterX = 0.25f,
@@ -866,8 +885,8 @@ class TileAndManifold1BRobolectricTest {
             dsp.lastAppliedInstLrPanDb < -0.20f
         )
         assertTrue(
-            "Left channel instrument band (2.5 kHz) must exceed Right channel when MASTER is on the left",
-            leftFocusLeftEq[3] > leftFocusRightEq[3] + 0.20f
+            "Left channel lead melody band (Band 4: 1100–2800 Hz) must exceed Right channel when MASTER is on the left",
+            leftFocusLeftEq[4] > leftFocusRightEq[4] + 0.20f
         )
         assertEquals(
             "SUB low-end band 0 must remain phase-locked when MASTER moves left",
@@ -876,7 +895,8 @@ class TileAndManifold1BRobolectricTest {
             0.001f
         )
 
-        // 3. Verify Dolby Atmos Synergy strictly clamps all separated per-channel bands within ±3.5 dB
+        // 3. Verify Dolby Atmos Synergy strictly clamps all 8 separated per-channel bands within ±3.5 dB when user turns toggle ON
+        dsp.dolbySynergyAutoEnabled = true
         dsp.simulatedDolbyAtmosOverride = true
         val hotProfile = baseProfile.copy(
             bassBoost = true,
@@ -897,7 +917,7 @@ class TileAndManifold1BRobolectricTest {
             bypass = false,
             clippingGuard = true
         )
-        for (i in 0 until 6) {
+        for (i in 0 until 8) {
             assertTrue("Left Post-EQ[$i] exceeded Dolby ±3.5 dB cap: ${dsp.lastAppliedPostEqLeft[i]}", abs(dsp.lastAppliedPostEqLeft[i]) <= 3.51f)
             assertTrue("Right Post-EQ[$i] exceeded Dolby ±3.5 dB cap: ${dsp.lastAppliedPostEqRight[i]}", abs(dsp.lastAppliedPostEqRight[i]) <= 3.51f)
         }
@@ -905,6 +925,7 @@ class TileAndManifold1BRobolectricTest {
             assertTrue("Left Pre-EQ[$i] exceeded Dolby ±3.5 dB cap: ${dsp.lastAppliedPreEqLeft[i]}", abs(dsp.lastAppliedPreEqLeft[i]) <= 3.51f)
             assertTrue("Right Pre-EQ[$i] exceeded Dolby ±3.5 dB cap: ${dsp.lastAppliedPreEqRight[i]}", abs(dsp.lastAppliedPreEqRight[i]) <= 3.51f)
         }
+        dsp.dolbySynergyAutoEnabled = false
         dsp.simulatedDolbyAtmosOverride = null
     }
 
@@ -1049,6 +1070,7 @@ class TileAndManifold1BRobolectricTest {
 
         // Verify HardwareDspController modulation & Dolby Atmos Synergy ±3.5 dB / <= 1.08x M/S cap
         val dsp = StudioAudioRuntime.hardwareDsp
+        dsp.dolbySynergyAutoEnabled = true
         dsp.simulatedDolbyAtmosOverride = true
         val profile = DeviceProfile.defaultFor(AudioTarget.BLUETOOTH).copy(
             soundSeparationEnabled = true,
@@ -1075,7 +1097,7 @@ class TileAndManifold1BRobolectricTest {
         )
         assertTrue(dsp.decodedPercussionAirWeight >= 0.80f)
         assertTrue("Expected Dolby M/S width <= 1.08f, got ${dsp.lastAppliedEffectiveMsWidth}", dsp.lastAppliedEffectiveMsWidth <= 1.081f)
-        for (i in 0 until 6) {
+        for (i in 0 until 8) {
             assertTrue(abs(dsp.lastAppliedPostEqLeft[i]) <= 3.51f)
             assertTrue(abs(dsp.lastAppliedPostEqRight[i]) <= 3.51f)
         }
@@ -1084,6 +1106,7 @@ class TileAndManifold1BRobolectricTest {
             aiAccessEnabled = false,
             soundSeparationEnabled = false
         )
+        dsp.dolbySynergyAutoEnabled = false
         dsp.simulatedDolbyAtmosOverride = null
     }
 
@@ -1235,6 +1258,7 @@ class TileAndManifold1BRobolectricTest {
 
         // Verify HardwareDspController applies each mode cleanly and enforces Dolby Atmos Synergy ±3.5 dB caps
         val dsp = StudioAudioRuntime.hardwareDsp
+        dsp.dolbySynergyAutoEnabled = true
         dsp.simulatedDolbyAtmosOverride = true
         for (mode in SoundSeparationMode.entries) {
             val profile = DeviceProfile.defaultFor(AudioTarget.BLUETOOTH).copy(
@@ -1263,7 +1287,7 @@ class TileAndManifold1BRobolectricTest {
                 bypass = false,
                 clippingGuard = true
             )
-            for (i in 0 until 6) {
+            for (i in 0 until 8) {
                 assertTrue("Mode ${mode.id} Left Post-EQ[$i] exceeded ±3.5 dB cap", abs(dsp.lastAppliedPostEqLeft[i]) <= 3.51f)
                 assertTrue("Mode ${mode.id} Right Post-EQ[$i] exceeded ±3.5 dB cap", abs(dsp.lastAppliedPostEqRight[i]) <= 3.51f)
             }
@@ -1273,6 +1297,7 @@ class TileAndManifold1BRobolectricTest {
             }
             assertTrue("Mode ${mode.id} M/S width exceeded 1.08x Dolby cap", dsp.lastAppliedEffectiveMsWidth <= 1.081f)
         }
+        dsp.dolbySynergyAutoEnabled = false
         dsp.simulatedDolbyAtmosOverride = null
     }
 
@@ -1462,23 +1487,28 @@ class TileAndManifold1BRobolectricTest {
 
         val leftPostRightShift = dsp.lastAppliedPostEqLeft
         val rightPostRightShift = dsp.lastAppliedPostEqRight
-        assertEquals(6, leftPostRightShift.size)
-        assertEquals(6, rightPostRightShift.size)
+        assertEquals(8, leftPostRightShift.size)
+        assertEquals(8, rightPostRightShift.size)
 
-        // Complementary L/R instrument panning across 2.5 kHz (idx 3) and 6.5 kHz (idx 4)
+        // Same-direction L/R instrument panning across Band 4 (1100–2800 Hz) & Band 5 (2800–5500 Hz)
         assertTrue(
-            "Expected Right Post-EQ 2.5kHz (${rightPostRightShift[3]}) > Left Post-EQ (${leftPostRightShift[3]}) when MASTER shifts Right",
-            rightPostRightShift[3] > leftPostRightShift[3] + 0.8f
-        )
-        assertTrue(
-            "Expected Right Post-EQ 6.5kHz (${rightPostRightShift[4]}) > Left Post-EQ (${leftPostRightShift[4]}) when MASTER shifts Right",
+            "Expected Right Post-EQ Band 4 (${rightPostRightShift[4]}) > Left (${leftPostRightShift[4]}) when MASTER shifts Right",
             rightPostRightShift[4] > leftPostRightShift[4] + 0.8f
         )
-        // Vocal core (idx 2 @ 800 Hz) stays strictly centered across Left and Right (L == R)
+        assertTrue(
+            "Expected Right Post-EQ Band 5 (${rightPostRightShift[5]}) > Left (${leftPostRightShift[5]}) in SAME direction as Band 4",
+            rightPostRightShift[5] > leftPostRightShift[5] + 0.8f
+        )
+        // Opposite-side AIR tilt at Band 6 (5500–10000 Hz) & Band 7 (10000–20000 Hz)
+        assertTrue(
+            "Expected Left Post-EQ Band 6 (${leftPostRightShift[6]}) > Right (${rightPostRightShift[6]}) for opposite-side percussion/air separation",
+            leftPostRightShift[6] > rightPostRightShift[6] + 0.8f
+        )
+        // Vocal core (Band 3: 360–1100 Hz) stays strictly centered across Left and Right (L == R)
         assertEquals(
-            "Expected vocal core (800 Hz) to remain centered across Left and Right Post-EQ",
-            leftPostRightShift[2],
-            rightPostRightShift[2],
+            "Expected vocal core (Band 3: 360–1100 Hz) to remain centered across Left and Right Post-EQ",
+            leftPostRightShift[3],
+            rightPostRightShift[3],
             0.05f
         )
         // Constant-power input panning: Right input gain > Left input gain when MASTER is on the Right
@@ -1487,15 +1517,25 @@ class TileAndManifold1BRobolectricTest {
             dsp.lastAppliedRightInputGainDb > dsp.lastAppliedLeftInputGainDb + 0.35f
         )
 
-        // 2. Phone Speaker cap check: constant-power L/R pan offset never exceeds ±1.2 dB on PHONE_SPEAKER
-        val (phoneL, phoneR) = dsp.computeConstantPowerChannelInputGains(
+        // 2. Phone Speaker cap check: ±1.5 dB when Sound Separation is OFF, raised to ±2.4 dB when Sound Separation is ON
+        val (phoneOffL, phoneOffR) = dsp.computeConstantPowerChannelInputGains(
             baseInputGainDb = -1.0f,
             lrBalance = 1.0f,
             flowLrDelta = 1.0f,
             effectiveTarget = AudioTarget.PHONE_SPEAKER,
-            dolbyActive = false
+            dolbyActive = false,
+            soundSeparationEnabled = false
         )
-        assertTrue("Expected Phone Speaker pan spread <= 2.4 dB (±1.2 dB per channel)", abs(phoneR - phoneL) <= 2.41f)
+        assertTrue("Expected Phone Speaker pan spread <= 3.0 dB (±1.5 dB per channel) when separation OFF", abs(phoneOffR - phoneOffL) <= 3.01f)
+        val (phoneOnL, phoneOnR) = dsp.computeConstantPowerChannelInputGains(
+            baseInputGainDb = -1.0f,
+            lrBalance = 1.0f,
+            flowLrDelta = 1.0f,
+            effectiveTarget = AudioTarget.PHONE_SPEAKER,
+            dolbyActive = false,
+            soundSeparationEnabled = true
+        )
+        assertTrue("Expected Phone Speaker pan spread in [3.8, 4.81] dB (±2.4 dB cap) when separation ON", abs(phoneOnR - phoneOnL) in 3.8f..4.81f)
     }
 
     @Test
@@ -1532,10 +1572,10 @@ class TileAndManifold1BRobolectricTest {
                 clippingGuard = true
             )
         }
-        val frontPresence2500 = dsp.lastAppliedPostEqLeft[3]
-        val frontAir6500 = dsp.lastAppliedPostEqLeft[4]
-        val frontAir14k = dsp.lastAppliedPostEqLeft[5]
-        val frontWarmth260 = dsp.lastAppliedPostEqLeft[1]
+        val frontPresence2800 = dsp.lastAppliedPostEqLeft[4]
+        val frontAir10k = dsp.lastAppliedPostEqLeft[6]
+        val frontAir20k = dsp.lastAppliedPostEqLeft[7]
+        val frontWarmth220 = dsp.lastAppliedPostEqLeft[1]
 
         // Move MASTER to Rear (0.50, 0.88) -> head-shadowing pinna contour
         for (tick in 0 until 20) {
@@ -1548,26 +1588,26 @@ class TileAndManifold1BRobolectricTest {
                 clippingGuard = true
             )
         }
-        val rearPresence2500 = dsp.lastAppliedPostEqLeft[3]
-        val rearAir6500 = dsp.lastAppliedPostEqLeft[4]
-        val rearAir14k = dsp.lastAppliedPostEqLeft[5]
-        val rearWarmth260 = dsp.lastAppliedPostEqLeft[1]
+        val rearPresence2800 = dsp.lastAppliedPostEqLeft[4]
+        val rearAir10k = dsp.lastAppliedPostEqLeft[6]
+        val rearAir20k = dsp.lastAppliedPostEqLeft[7]
+        val rearWarmth220 = dsp.lastAppliedPostEqLeft[1]
 
         assertTrue(
-            "Front 2.5 kHz presence ($frontPresence2500) must exceed Rear pinna-notched 2.5 kHz ($rearPresence2500) by >= 1.2 dB",
-            frontPresence2500 > rearPresence2500 + 1.2f
+            "Front 1100–2800 Hz presence ($frontPresence2800) must exceed Rear pinna-notched ($rearPresence2800) by >= 1.2 dB",
+            frontPresence2800 > rearPresence2800 + 1.2f
         )
         assertTrue(
-            "Front 6.5 kHz air ($frontAir6500) must exceed Rear head-shadowed 6.5 kHz ($rearAir6500) by >= 1.5 dB",
-            frontAir6500 > rearAir6500 + 1.5f
+            "Front 5500–10000 Hz air ($frontAir10k) must exceed Rear head-shadowed ($rearAir10k) by >= 1.5 dB",
+            frontAir10k > rearAir10k + 1.5f
         )
         assertTrue(
-            "Front 14 kHz air ($frontAir14k) must exceed Rear head-shadowed 14 kHz ($rearAir14k) by >= 1.5 dB",
-            frontAir14k > rearAir14k + 1.5f
+            "Front 10000–20000 Hz air ($frontAir20k) must exceed Rear head-shadowed ($rearAir20k) by >= 1.5 dB",
+            frontAir20k > rearAir20k + 1.5f
         )
         assertTrue(
-            "Rear 260 Hz warm body ($rearWarmth260) must exceed Front 260 Hz ($frontWarmth260)",
-            rearWarmth260 > frontWarmth260 + 0.3f
+            "Rear 120–220 Hz warm bass body ($rearWarmth220) must exceed Front ($frontWarmth220)",
+            rearWarmth220 > frontWarmth220 + 0.3f
         )
     }
 
@@ -1672,8 +1712,9 @@ class TileAndManifold1BRobolectricTest {
         assertEquals(pahariPreset.effectivePeqBands, stateAfterPreset.profile.peqBands)
         assertEquals(SoundSeparationMode.PAHARI_FOLK, stateAfterPreset.soundSeparationMode)
 
-        // Verify Dolby Atmos Synergy ±3.5 dB clamp holds across both Left (ch 0) and Right (ch 1) Post-EQ channels
+        // Verify Dolby Atmos Synergy ±3.5 dB clamp holds across all 8 bands on Left (ch 0) and Right (ch 1) Post-EQ channels
         val dsp = HardwareDspController()
+        dsp.dolbySynergyAutoEnabled = true
         dsp.simulatedDolbyAtmosOverride = true
         dsp.applyProfile(
             profile = stateAfterPreset.profile.copy(
@@ -1700,7 +1741,7 @@ class TileAndManifold1BRobolectricTest {
             bypass = false,
             clippingGuard = true
         )
-        for (i in 0 until 6) {
+        for (i in 0 until 8) {
             val lGain = dsp.lastAppliedPostEqLeft[i]
             val rGain = dsp.lastAppliedPostEqRight[i]
             assertTrue("Dolby Left Post-EQ band $i exceeded ±3.5 dB: $lGain", abs(lGain) <= 3.51f)

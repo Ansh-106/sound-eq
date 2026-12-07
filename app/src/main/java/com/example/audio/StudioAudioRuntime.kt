@@ -112,7 +112,10 @@ object StudioAudioRuntime {
         private set
 
     @Volatile
-    var aiAutoEqActive: Boolean = false
+    var aiAccessEnabled: Boolean = true
+
+    @Volatile
+    var aiAutoEqActive: Boolean = true
 
     @Volatile
     var master360OrbitEnabled: Boolean = true
@@ -194,6 +197,9 @@ object StudioAudioRuntime {
     var onOutputDeviceChanged: ((DetectedOutputDevice) -> Unit)? = null
 
     @Volatile
+    var onMemoryTrimCallback: ((Int) -> Unit)? = null
+
+    @Volatile
     var bluetoothConnectGrantedOverride: Boolean? = null
 
     data class RawOutputDescriptor(
@@ -211,6 +217,8 @@ object StudioAudioRuntime {
 
     @Volatile
     private var isDeviceMonitorRegistered: Boolean = false
+
+    fun isDeviceMonitorActive(): Boolean = isDeviceMonitorRegistered
 
     @Volatile
     private var monitoredAppContext: Context? = null
@@ -269,6 +277,13 @@ object StudioAudioRuntime {
     private val _isLowRamDevice = MutableStateFlow(false)
     val isLowRamDevice: StateFlow<Boolean> = _isLowRamDevice.asStateFlow()
 
+    /** Normalized AudioManager.STREAM_MUSIC volume ratio (0.0f..1.0f), updated reactively on volume/route events. */
+    private val _liveMusicVolumeRatio = MutableStateFlow(0.60f)
+    val liveMusicVolumeRatio: StateFlow<Float> = _liveMusicVolumeRatio.asStateFlow()
+
+    @Volatile
+    private var lastAppliedVolumeContourRatio: Float = 0.60f
+
     private val ZERO_SPEAKER_LEVELS: List<Float> =
         Collections.unmodifiableList(ArrayList<Float>(SpeakerNode.entries.size).apply {
             repeat(SpeakerNode.entries.size) { add(0f) }
@@ -306,8 +321,13 @@ object StudioAudioRuntime {
     private val rtaViews: Array<List<Float>> = Array(3) { idx ->
         Collections.unmodifiableList(rtaPool[idx])
     }
+    private val telemetryPublishLock = Any()
     private var telemetryPoolCursor = 0
     private var rtaPoolCursor = 0
+    @Volatile
+    private var lastHandledVolumeEventMs: Long = 0L
+    @Volatile
+    private var lastHandledVolumeRatio: Float = -1f
 
     private val _masterPeakDb = MutableStateFlow(-75f)
     val masterPeakDb: StateFlow<Float> = _masterPeakDb.asStateFlow()
@@ -472,15 +492,15 @@ object StudioAudioRuntime {
             }
         }
 
-        hardwareDsp.applyProfile(
+        StudioEqPipeline.dispatchSynchronizedProfileUpdate(
             profile = profile,
             effectiveTarget = effectiveTarget,
             bypass = bypass,
             clippingGuard = clippingGuard,
             loudnessMatchedBypass = loudnessMatchedBypass,
             audioSessionId = audioSessionId,
-            masterXOverride = mx,
-            masterYOverride = my,
+            masterX = mx,
+            masterY = my,
             lockedNodes = activeLockedFlowNodes
         )
         syncCoreDspEngine(
@@ -563,6 +583,7 @@ object StudioAudioRuntime {
         _liveDeviceName.value = deviceName
         _liveOutputKind.value = kind
         _liveOutputDevice.value = detected
+        hardwareDsp.isBluetoothEarbudsRoute = (kind == ConnectedOutputKind.BLUETOOTH_HEADPHONES)
         onOutputDeviceChanged?.invoke(detected)
         return detected
     }
@@ -837,7 +858,11 @@ object StudioAudioRuntime {
 
             val receiver = runtimeRouteBroadcastReceiver ?: object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
-                    refreshDetectedOutputFromSystem(ctx ?: monitoredAppContext)
+                    if (intent?.action == ACTION_VOLUME_CHANGED) {
+                        handleSystemVolumeChanged(ctx ?: monitoredAppContext)
+                    } else {
+                        refreshDetectedOutputFromSystem(ctx ?: monitoredAppContext)
+                    }
                 }
             }.also { runtimeRouteBroadcastReceiver = it }
 
@@ -848,6 +873,7 @@ object StudioAudioRuntime {
                 addAction(AudioManager.ACTION_HEADSET_PLUG)
                 addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
                 addAction(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED)
+                addAction(ACTION_VOLUME_CHANGED)
             }
             ContextCompat.registerReceiver(
                 appCtx,
@@ -881,8 +907,65 @@ object StudioAudioRuntime {
             ?: emptyArray()
     }
 
+    const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
+
+    fun refreshMusicVolumeRatio(context: Context? = monitoredAppContext): Float {
+        val ctx = context ?: monitoredAppContext
+        val am = ctx?.getSystemService(AudioManager::class.java) ?: return _liveMusicVolumeRatio.value
+        val maxVol = runCatching { am.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(0)
+        if (maxVol <= 0) return _liveMusicVolumeRatio.value
+        val curVol = runCatching { am.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(-1)
+        if (curVol < 0) return _liveMusicVolumeRatio.value
+        val ratio = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+        _liveMusicVolumeRatio.value = ratio
+        hardwareDsp.currentMusicVolumeRatio = ratio
+        return ratio
+    }
+
+    fun setMusicVolumeRatioForTest(ratio: Float) {
+        val clamped = if (ratio.isFinite()) ratio.coerceIn(0f, 1f) else 0.60f
+        _liveMusicVolumeRatio.value = clamped
+        hardwareDsp.currentMusicVolumeRatio = clamped
+        lastAppliedVolumeContourRatio = clamped
+    }
+
+    fun handleSystemVolumeChanged(context: Context? = monitoredAppContext) {
+        val prev = lastAppliedVolumeContourRatio
+        val next = refreshMusicVolumeRatio(context)
+        val nowMs = android.os.SystemClock.uptimeMillis()
+        if (kotlin.math.abs(next - lastHandledVolumeRatio) < 0.002f &&
+            (nowMs - lastHandledVolumeEventMs) in 0L..120L
+        ) {
+            return
+        }
+        lastHandledVolumeRatio = next
+        lastHandledVolumeEventMs = nowMs
+        val prevTier = volumeContourTier(prev)
+        val nextTier = volumeContourTier(next)
+        val movedInActiveContour = (nextTier != 1 || prevTier != 1) && kotlin.math.abs(next - prev) >= 0.04f
+        if ((prevTier != nextTier || movedInActiveContour) && hardwareDsp.isAttached && !activeBypass) {
+            lastAppliedVolumeContourRatio = next
+            applyHardwareProfile(
+                profile = activeProfileSnapshot,
+                effectiveTarget = activeEffectiveTarget,
+                bypass = activeBypass,
+                clippingGuard = activeClippingGuard,
+                audioSessionId = _activeAudioSessionId.value
+            )
+        } else if (prevTier == 1 && nextTier == 1) {
+            lastAppliedVolumeContourRatio = next
+        }
+    }
+
+    private fun volumeContourTier(ratio: Float): Int = when {
+        ratio < 0.35f -> 0
+        ratio > 0.85f -> 2
+        else -> 1
+    }
+
     fun refreshDetectedOutputFromSystem(context: Context? = monitoredAppContext): DetectedOutputDevice {
         val ctx = context ?: monitoredAppContext
+        refreshMusicVolumeRatio(ctx)
         val am = ctx?.getSystemService(AudioManager::class.java)
         if (am == null) {
             return _liveOutputDevice.value
@@ -1012,6 +1095,7 @@ object StudioAudioRuntime {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
             songIqEngineInstance?.resetShiftHistory()
         }
+        onMemoryTrimCallback?.invoke(level)
     }
 
     fun publishTelemetry(
@@ -1024,30 +1108,41 @@ object StudioAudioRuntime {
         rta15: FloatArray? = null
     ) {
         _masterPeakDb.value = if (peakDb.isFinite()) peakDb else -75f
-        if (_isUiForeground.value && _isScreenInteractive.value) {
-            val slotIdx = telemetryPoolCursor
-            telemetryPoolCursor = (telemetryPoolCursor + 1) % 3
-            val dstLevels = levelPool[slotIdx]
-            val dstDbs = dbPool[slotIdx]
-            val count = minOf(SpeakerNode.entries.size, levels.size, dbs.size)
-            for (i in 0 until count) {
-                dstLevels[i] = levels[i]
-                dstDbs[i] = dbs[i]
+        var hasFftEnergy = false
+        for (i in 0 until fft7.size) {
+            val v = fft7[i]
+            if (v.isFinite() && v > 0.05f) {
+                hasFftEnergy = true
+                break
             }
-            _speakerLevels.value = levelViews[slotIdx]
-            _speakerDbs.value = dbViews[slotIdx]
-            if (rta15 != null && _isAudioActive.value) {
-                val rtaSlot = rtaPoolCursor
-                rtaPoolCursor = (rtaPoolCursor + 1) % 3
-                val dstRta = rtaPool[rtaSlot]
-                val rtaCount = minOf(15, rta15.size)
-                for (i in 0 until rtaCount) {
-                    val v = rta15[i]
-                    dstRta[i] = if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
+        }
+        val hasLiveSignal = _isAudioActive.value || hasFftEnergy
+        if (_isUiForeground.value && _isScreenInteractive.value) {
+            synchronized(telemetryPublishLock) {
+                val slotIdx = telemetryPoolCursor
+                telemetryPoolCursor = (telemetryPoolCursor + 1) % 3
+                val dstLevels = levelPool[slotIdx]
+                val dstDbs = dbPool[slotIdx]
+                val count = minOf(SpeakerNode.entries.size, levels.size, dbs.size)
+                for (i in 0 until count) {
+                    dstLevels[i] = levels[i]
+                    dstDbs[i] = dbs[i]
                 }
-                _rtaBins.value = rtaViews[rtaSlot]
-            } else if (!_isAudioActive.value) {
-                _rtaBins.value = ZERO_RTA_BINS
+                _speakerLevels.value = levelViews[slotIdx]
+                _speakerDbs.value = dbViews[slotIdx]
+                if (rta15 != null && hasLiveSignal) {
+                    val rtaSlot = rtaPoolCursor
+                    rtaPoolCursor = (rtaPoolCursor + 1) % 3
+                    val dstRta = rtaPool[rtaSlot]
+                    val rtaCount = minOf(15, rta15.size)
+                    for (i in 0 until rtaCount) {
+                        val v = rta15[i]
+                        dstRta[i] = if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
+                    }
+                    _rtaBins.value = rtaViews[rtaSlot]
+                } else if (!hasLiveSignal) {
+                    _rtaBins.value = ZERO_RTA_BINS
+                }
             }
             val safeX = if (focusX.isFinite()) focusX.coerceIn(0.10f, 0.90f) else 0.5f
             val safeY = if (focusY.isFinite()) focusY.coerceIn(0.10f, 0.90f) else 0.5f
@@ -1056,7 +1151,7 @@ object StudioAudioRuntime {
                 _acousticFocusPoint.value = SpeakerCoordinate(safeX, safeY)
             }
         }
-        if (aiAutoEqActive && _isScreenInteractive.value && _isAudioActive.value) {
+        if (aiAccessEnabled && aiAutoEqActive && _isScreenInteractive.value && hasLiveSignal) {
             onLiveSpectrumFrame?.invoke(fft7)
         }
     }
@@ -1172,6 +1267,12 @@ object StudioAudioRuntime {
         }
     }
 
+    @Volatile
+    var isOrbitLoopActive: Boolean = false
+
+    @Volatile
+    var lastFlowTickDispatchMs: Long = 0L
+
     fun updateLiveMasterPosition(
         x: Float,
         y: Float,
@@ -1192,7 +1293,8 @@ object StudioAudioRuntime {
         _liveMasterAzimuthDeg.value = cues.azimuthDeg
 
         if (applyHardwareDsp && !activeBypass) {
-            hardwareDsp.applyMaster360Position(
+            lastFlowTickDispatchMs = android.os.SystemClock.uptimeMillis()
+            StudioEqPipeline.dispatchSynchronizedFlowTick(
                 masterX = sx,
                 masterY = sy,
                 profile = profile,

@@ -1,11 +1,12 @@
 package com.example
 
 import com.example.data.StudioStorageRepository
+import com.example.dsp.AllGenreMusicManifold100M
 import com.example.dsp.CentroidBankEngine
 import com.example.dsp.CoreTenBandDspEngine
 import com.example.dsp.DeviceAcousticManifold100M
-import com.example.dsp.GeminiCloudAdvisor
 import com.example.dsp.HardwareDspController
+import com.example.dsp.InstrumentPositionDecoder
 import com.example.dsp.MappedLutBankReader
 import com.example.dsp.Master360MotionEngine
 import com.example.dsp.SongIqEngine
@@ -21,6 +22,7 @@ import com.example.model.MediaTrackInfo
 import com.example.model.MidShiftSensitivity
 import com.example.model.PeqBand
 import com.example.model.PeqFilterType
+import com.example.model.SoundSeparationMode
 import com.example.model.SpatialRenderMode
 import com.example.model.SpeakerCoordinate
 import com.example.model.SpeakerNode
@@ -316,13 +318,13 @@ class DspEngineUnitTest {
                         ),
                         effectiveTarget = target
                     )
-                    assertEquals(6, contour.size)
+                    assertEquals(8, contour.size)
                     for (g in contour) {
                         assertTrue("Post-EQ gain must be finite & safely bounded [-6, 6] dB", g.isFinite() && g in -6.0f..6.0f)
                     }
                     assertTrue(
-                        "Upper-mid 6.5 kHz band must be de-harshed below 3.2 dB",
-                        contour[4] <= 3.2f
+                        "Upper-mid 5.5–10 kHz band must be de-harshed below 3.2 dB",
+                        contour[6] <= 3.2f
                     )
                 }
             }
@@ -925,13 +927,16 @@ class DspEngineUnitTest {
             subExciterEnabled = true,
             subExciterAmount = 0.8f
         )
+        dsp.dolbySynergyAutoEnabled = false
         dsp.simulatedDolbyAtmosOverride = false
         val normalPre = dsp.buildEffectivePreEqBands(hotProfile, AudioTarget.BLUETOOTH)
         val normalPost = dsp.computePostEqContour(hotProfile, AudioTarget.BLUETOOTH)
 
+        dsp.dolbySynergyAutoEnabled = true
         dsp.simulatedDolbyAtmosOverride = true
         val dolbyPre = dsp.buildEffectivePreEqBands(hotProfile, AudioTarget.BLUETOOTH)
         val dolbyPost = dsp.computePostEqContour(hotProfile, AudioTarget.BLUETOOTH)
+        dsp.dolbySynergyAutoEnabled = false
         dsp.simulatedDolbyAtmosOverride = null
 
         assertTrue("Dolby Atmos Synergy must clamp Pre-EQ bands to <= 3.5 dB", dolbyPre.all { it.second in -3.5f..3.5f })
@@ -947,6 +952,1120 @@ class DspEngineUnitTest {
         val loadedOversized = readBoundedUtf8Text(ByteArrayInputStream(oversizedBytes), 1024)
         assertNull("Streams exceeding maxBytes must return null immediately", loadedOversized)
     }
+
+    @Test
+    fun soundSeparation_usesIndependentPostEqWithStrongLrContrast_andSurvivesSilentFft() {
+        val dsp = HardwareDspController()
+        dsp.simulatedDolbyAtmosOverride = false
+
+        val capturedPostEq = mutableMapOf<Int, FloatArray>()
+        var allChannelsCalls = 0
+        dsp.postEqChannelWriteHook = { channelIndex, gains ->
+            capturedPostEq[channelIndex] = gains.copyOf()
+        }
+        dsp.postEqAllChannelsWriteHook = {
+            allChannelsCalls++
+        }
+
+        val profile = DeviceProfile.defaultFor(AudioTarget.BLUETOOTH).copy(
+            soundSeparationEnabled = true,
+            soundSeparationMode = SoundSeparationMode.AUTO_AI,
+            spatializerEnabled = true
+        )
+
+        // 1. Apply profile and move MASTER to Right (R) -> strong independent Post-EQ L/R split, Pre-EQ stays symmetric, ZERO setPostEqAllChannelsTo calls
+        dsp.applyProfile(
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true
+        )
+        dsp.applyMaster360Position(
+            masterX = 0.86f,
+            masterY = 0.50f,
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true
+        )
+
+        assertEquals("setPostEqAllChannelsTo must NOT be called when Sound Separation is active", 0, allChannelsCalls)
+        assertEquals("postEqAllChannelsWriteCount must remain 0", 0, dsp.postEqAllChannelsWriteCount)
+        assertTrue("Expected independent per-channel Post-EQ writes", dsp.postEqPerChannelWriteCount >= 4)
+
+        val rightModeL = capturedPostEq[0]
+        val rightModeR = capturedPostEq[1]
+        assertNotNull("Expected Post-EQ channel 0 (Left) write", rightModeL)
+        assertNotNull("Expected Post-EQ channel 1 (Right) write", rightModeR)
+
+        // Band 4 (1100–2800 Hz) & Band 5 (2800–5500 Hz) must pan in the SAME L/R direction toward Right
+        val rightContrastBand4Db = rightModeR!![4] - rightModeL!![4]
+        val rightContrastBand5Db = rightModeR[5] - rightModeL[5]
+        assertTrue(
+            "Expected |L - R| >= 3.0 dB in Band 4 (1100–2800 Hz) when MASTER is at R (got L=${rightModeL[4]}, R=${rightModeR[4]}, diff=$rightContrastBand4Db dB)",
+            rightContrastBand4Db >= 3.0f
+        )
+        assertTrue(
+            "Expected Band 5 (2800–5500 Hz) to pan in SAME direction as Band 4 (L=${rightModeL[5]}, R=${rightModeR[5]}, diff=$rightContrastBand5Db dB)",
+            rightContrastBand5Db >= 2.5f
+        )
+        // Percussion / Air (Band 6 @ 5.5–10 kHz & Band 7 @ 10–20 kHz) must tilt to the OPPOSITE side (Left > Right)
+        assertTrue(
+            "Expected opposite-side AIR tilt (L > R at Band 6: 5.5–10 kHz) when MASTER is at R (L=${rightModeL[6]}, R=${rightModeR[6]})",
+            rightModeL[6] > rightModeR[6] + 1.0f
+        )
+        assertTrue(
+            "Expected opposite-side AIR tilt (L > R at Band 7: 10–20 kHz) when MASTER is at R (L=${rightModeL[7]}, R=${rightModeR[7]})",
+            rightModeL[7] > rightModeR[7] + 1.0f
+        )
+        // Sub (Band 0 @ 0–120 Hz), Warm Bass (Band 1 @ 120–220 Hz), Mud Pocket (Band 2 @ 220–360 Hz), and Vocals (Band 3 @ 360–1100 Hz) stay strictly centered (L == R)
+        assertEquals("SUB bass band must remain mono-centered (L == R)", rightModeL[0], rightModeR[0], 0.01f)
+        assertEquals("Warm bass body band must remain centered (L == R)", rightModeL[1], rightModeR[1], 0.01f)
+        assertEquals("Mud carve band must remain symmetric (L == R)", rightModeL[2], rightModeR[2], 0.01f)
+        assertEquals("Vocal center band must remain centered (L == R)", rightModeL[3], rightModeR[3], 0.01f)
+        // Mud carve at Band 2 (220–360 Hz) applies -2.0 dB on both channels
+        assertTrue("Expected mud carve around -2.0 dB (got ${dsp.lastAppliedMudCarveDb})", dsp.lastAppliedMudCarveDb in -2.1f..-1.9f)
+        // Pre-EQ remains strictly symmetric across channels so 4-band MBC never collapses L/R separation
+        for (i in dsp.lastAppliedPreEqLeft.indices) {
+            assertEquals(
+                "Pre-EQ band $i must stay symmetric (L == R) so MBC does not collapse separation",
+                dsp.lastAppliedPreEqLeft[i],
+                dsp.lastAppliedPreEqRight[i],
+                0.001f
+            )
+        }
+
+        // 2. Move MASTER to Left (L) -> flips separation cleanly to Left across BOTH Bands 4 & 5
+        dsp.applyMaster360Position(
+            masterX = 0.14f,
+            masterY = 0.50f,
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true
+        )
+        val leftModeL = capturedPostEq[0]!!
+        val leftModeR = capturedPostEq[1]!!
+        val leftContrastDb = leftModeL[4] - leftModeR[4]
+        assertTrue(
+            "Expected |L - R| >= 3.0 dB in Band 4 (1100–2800 Hz) when MASTER is at L (got L=${leftModeL[4]}, R=${leftModeR[4]}, diff=$leftContrastDb dB)",
+            leftContrastDb >= 3.0f
+        )
+        assertTrue(
+            "Expected Band 5 (2800–5500 Hz) to flip to Left in SAME direction as Band 4",
+            leftModeL[5] > leftModeR[5] + 2.5f
+        )
+        assertTrue(
+            "Expected opposite-side AIR tilt (R > L at Band 6: 5.5–10 kHz) when MASTER is at L",
+            leftModeR[6] > leftModeL[6] + 1.0f
+        )
+        assertEquals("setPostEqAllChannelsTo must still be 0 after L/R sweeps", 0, dsp.postEqAllChannelsWriteCount)
+
+        // 3. Silent / zero FFT input -> InstrumentPositionDecoder smoothly falls back to Genre Separation Profile
+        //    and Sound Separation remains audibly active (>= 3.0 dB contrast)
+        val decoder = InstrumentPositionDecoder()
+        val silentFft = ByteArray(512) // all zeros (silent Visualizer frame or unavailable RECORD_AUDIO)
+        decoder.decodeRawFftZeroAlloc(
+            fft = silentFft,
+            samplingRate = 44_100,
+            nowMs = 1_000L,
+            trackTitle = "Acoustic Live Session",
+            trackArtist = "Studio",
+            soundSeparationMode = SoundSeparationMode.AUTO_AI,
+            masterX = 0.86f,
+            masterY = 0.50f
+        )
+        assertTrue("Silent FFT must activate genre fallback instead of collapsing separation", decoder.isUsingGenreFallback)
+        assertTrue("Silent FFT fallback must keep melody/INST weight active (> 0.65)", decoder.liveBansuriMelodyWeight > 0.65f)
+        assertTrue("Silent FFT fallback must keep VOCAL weight active (> 0.65)", decoder.liveVocalCenterWeight > 0.65f)
+        assertTrue("Silent FFT fallback must keep BASS weight active (> 0.65)", decoder.liveKickDholSubWeight > 0.65f)
+        assertTrue("Silent FFT fallback must keep AIR weight active (> 0.65)", decoder.livePercussionAirWeight > 0.65f)
+
+        dsp.updateDecodedInstrumentWeightsZeroAlloc(
+            decoder = decoder,
+            aiAccessEnabled = true,
+            soundSeparationEnabled = true
+        )
+        dsp.applyMaster360Position(
+            masterX = 0.86f,
+            masterY = 0.50f,
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true
+        )
+        val silentFallbackL = capturedPostEq[0]!!
+        val silentFallbackR = capturedPostEq[1]!!
+        assertTrue(
+            "Sound Separation must remain audibly active (>= 3.0 dB) even when FFT input is silent (got diff=${silentFallbackR[4] - silentFallbackL[4]} dB)",
+            (silentFallbackR[4] - silentFallbackL[4]) >= 3.0f
+        )
+        assertEquals(0, dsp.postEqAllChannelsWriteCount)
+    }
+
+    @Test
+    fun postEq8Band_cutoffsEndAt20kHz_mudCarveAvoidsBass_andBands4And5PanSameDirection() {
+        // 1. Verify exact 8 upper-edge cutoffs ending at 20000f Hz
+        assertEquals(8, HardwareDspController.POST_EQ_BAND_COUNT)
+        assertEquals(8, HardwareDspController.POST_EQ_CUTOFFS_HZ.size)
+        assertEquals(120f, HardwareDspController.POST_EQ_CUTOFFS_HZ[0], 0.01f)
+        assertEquals(220f, HardwareDspController.POST_EQ_CUTOFFS_HZ[1], 0.01f)
+        assertEquals(360f, HardwareDspController.POST_EQ_CUTOFFS_HZ[2], 0.01f)
+        assertEquals(1100f, HardwareDspController.POST_EQ_CUTOFFS_HZ[3], 0.01f)
+        assertEquals(2800f, HardwareDspController.POST_EQ_CUTOFFS_HZ[4], 0.01f)
+        assertEquals(5500f, HardwareDspController.POST_EQ_CUTOFFS_HZ[5], 0.01f)
+        assertEquals(10000f, HardwareDspController.POST_EQ_CUTOFFS_HZ[6], 0.01f)
+        assertEquals(20000f, HardwareDspController.POST_EQ_CUTOFFS_HZ[7], 0.01f)
+
+        val dsp = HardwareDspController()
+        val flatBase = DeviceProfile.defaultFor(AudioTarget.BLUETOOTH).copy(
+            masterDsp = MasterDspMode.REFERENCE_LINEAR,
+            betaDsp = BetaDspMode.BINAURAL_HRTF_3D,
+            spatializerEnabled = false,
+            msImagerEnabled = false,
+            preampDb = -0.5f,
+            soundSeparationEnabled = false
+        )
+        val (offL, offR) = dsp.computeSeparatedChannelPostEq(
+            profile = flatBase,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            masterX = 0.85f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+        val sepProfile = flatBase.copy(soundSeparationEnabled = true)
+        val (onL, onR) = dsp.computeSeparatedChannelPostEq(
+            profile = sepProfile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            masterX = 0.85f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+
+        // Band 0 (0–120 Hz) is boosted, NOT carved by the 220–360 Hz mud carve
+        assertTrue("Band 0 (0–120 Hz) must stay untouched by mud carve (off=${offL[0]}, on=${onL[0]})", onL[0] > offL[0])
+        assertEquals(onL[0], onR[0], 0.01f)
+        // Band 1 (120–220 Hz) warm bass body is untouched by the 220–360 Hz mud carve
+        assertEquals("Band 1 (120–220 Hz) must remain untouched by mud carve", offL[1], onL[1], 0.01f)
+        assertEquals(onL[1], onR[1], 0.01f)
+        // Band 2 (220–360 Hz) receives the clean -2.0 dB mud carve equally on L and R
+        assertEquals(-2.0f, onL[2] - offL[2], 0.05f)
+        assertEquals(onL[2], onR[2], 0.01f)
+        // Band 3 (360–1100 Hz) vocal core is dead-center (L == R) with +1.4 dB presence lift
+        assertEquals(onL[3], onR[3], 0.01f)
+        assertTrue("Vocal core must receive centered presence boost", onL[3] - offL[3] in 1.1f..1.8f)
+        // Bands 4 (1100–2800 Hz) & 5 (2800–5500 Hz) pan in the SAME L/R direction (Right > Left)
+        assertTrue("Band 4 must pan Right (R > L)", onR[4] > onL[4] + 4.0f)
+        assertTrue("Band 5 must pan Right in SAME direction as Band 4 (R > L)", onR[5] > onL[5] + 3.5f)
+        // Bands 6 (5500–10000 Hz) & 7 (10000–20000 Hz) tilt OPPOSITE (Left > Right)
+        assertTrue("Band 6 must tilt opposite (L > R)", onL[6] > onR[6] + 2.5f)
+        assertTrue("Band 7 must tilt opposite (L > R)", onL[7] > onR[7] + 2.0f)
+
+        // Automatic -2.2 dB headroom compensation applies before the Limiter when Sound Separation is ON
+        dsp.applyProfile(
+            profile = sepProfile.copy(preampDb = 0.0f),
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = false
+        )
+        val avgInputGainDb = (dsp.lastAppliedLeftInputGainDb + dsp.lastAppliedRightInputGainDb) * 0.5f
+        assertTrue(
+            "Expected automatic -2.2 dB headroom in inputGain when Sound Separation is ON (avg=$avgInputGainDb dB)",
+            avgInputGainDb <= -2.15f
+        )
+    }
+
+    @Test
+    fun dolbySynergy_firmwarePresenceAloneDoesNotForceThrottlingWhenUserToggleOff() {
+        val dsp = HardwareDspController()
+        // Default user toggle is OFF
+        assertFalse("Dolby Atmos Synergy must default to OFF", dsp.dolbySynergyAutoEnabled)
+        assertFalse("isDolbySynergyActive must be false by default", dsp.isDolbySynergyActive)
+
+        // Even if detectDolbyAtmosOrSpatializer runs (or firmware/simulated flag reports Dolby present),
+        // user toggle OFF MUST keep isDolbySynergyActive == false (no silent ±3.5 dB / cueScale throttling).
+        val (detectedNoCtx, _) = dsp.detectDolbyAtmosOrSpatializer(context = null)
+        assertFalse("Passive firmware queryEffects must NOT mark Dolby Atmos active", detectedNoCtx)
+        assertFalse(dsp.isDolbySynergyActive)
+
+        dsp.simulatedDolbyAtmosOverride = true
+        dsp.detectDolbyAtmosOrSpatializer(context = null)
+        assertFalse("User toggle OFF must keep isDolbySynergyActive = false even when override is true", dsp.isDolbySynergyActive)
+
+        // Explicitly turning the PRO toggle ON activates Dolby Atmos Synergy
+        dsp.dolbySynergyAutoEnabled = true
+        assertTrue("Explicitly turning Dolby Atmos Synergy ON must activate synergy", dsp.isDolbySynergyActive)
+
+        // Turning it OFF again restores full unthrottled range
+        dsp.dolbySynergyAutoEnabled = false
+        assertFalse(dsp.isDolbySynergyActive)
+    }
+
+    @Test
+    fun genreClassifier_acousticGuitarSoftVocalClassifiesAsAcousticAndResistsSingleFrameFlicker() {
+        val dir = tempFolder.newFolder("genre_hysteresis_bank")
+        AllGenreMusicManifold100M(dir).use { manifold ->
+            // 1. Acoustic guitar + soft vocal FFT profile (moderate bass, strong warm mid/vocal harmonicity, soft transients)
+            val acousticFft = floatArrayOf(0.42f, 0.62f, 0.88f, 1.05f, 0.86f, 0.64f, 0.48f)
+            val acousticRes = manifold.resolveGenreManifold(
+                title = "Evening Unplugged Session",
+                artist = "Indie Duo",
+                bpmEstimate = 96f,
+                fft7 = acousticFft,
+                transientCrestDb = 8.4f,
+                useHysteresis = true,
+                nowMs = 1_000L
+            )
+            assertEquals(
+                "Acoustic guitar + soft vocal profile must classify as ACOUSTIC_CLASSICAL_JAZZ (NOT Hip-Hop/Pop)",
+                AllGenreMusicManifold100M.MusicGenreFamily.ACOUSTIC_CLASSICAL_JAZZ,
+                acousticRes.genreFamily
+            )
+            assertTrue(
+                "Acoustic track must NOT map to HIP_HOP_POP separation mode",
+                acousticRes.recommendedSeparationMode != SoundSeparationMode.HIP_HOP_POP
+            )
+
+            // Also verify unlabeled acoustic FFT with no keywords classifies as ACOUSTIC_CLASSICAL_JAZZ (NOT Hip-Hop/Pop)
+            val unlabeledAcoustic = manifold.resolveGenreManifold(
+                title = "Track 04",
+                artist = "Unknown Artist",
+                bpmEstimate = 98f,
+                fft7 = acousticFft,
+                transientCrestDb = 8.6f,
+                useHysteresis = false
+            )
+            assertEquals(
+                "Unlabeled acoustic guitar + soft vocal FFT must classify as ACOUSTIC_CLASSICAL_JAZZ",
+                AllGenreMusicManifold100M.MusicGenreFamily.ACOUSTIC_CLASSICAL_JAZZ,
+                unlabeledAcoustic.genreFamily
+            )
+
+            // 2. Anti-flicker hysteresis: feed steady acoustic frames, then inject noisy single-frame heavy-sub dips
+            //    every 2 seconds -> active genre MUST NOT flicker away from ACOUSTIC_CLASSICAL_JAZZ!
+            manifold.resetGenreHysteresis("Track 04|Unknown Artist")
+            val noisyTrapDipFft = floatArrayOf(1.45f, 1.10f, 0.35f, 0.40f, 0.85f, 0.60f, 0.55f)
+            val f0 = manifold.resolveGenreManifold(
+                title = "Track 04", artist = "Unknown Artist", bpmEstimate = 96f,
+                fft7 = acousticFft, transientCrestDb = 8.4f, useHysteresis = true, nowMs = 10_000L
+            )
+            assertEquals(AllGenreMusicManifold100M.MusicGenreFamily.ACOUSTIC_CLASSICAL_JAZZ, f0.genreFamily)
+
+            val f1 = manifold.resolveGenreManifold(
+                title = "Track 04", artist = "Unknown Artist", bpmEstimate = 96f,
+                fft7 = acousticFft, transientCrestDb = 8.4f, useHysteresis = true, nowMs = 11_000L
+            )
+            val f2 = manifold.resolveGenreManifold(
+                title = "Track 04", artist = "Unknown Artist", bpmEstimate = 84f,
+                fft7 = noisyTrapDipFft, transientCrestDb = 11.4f, useHysteresis = true, nowMs = 12_000L
+            )
+            val f3 = manifold.resolveGenreManifold(
+                title = "Track 04", artist = "Unknown Artist", bpmEstimate = 96f,
+                fft7 = acousticFft, transientCrestDb = 8.4f, useHysteresis = true, nowMs = 13_000L
+            )
+            val f4 = manifold.resolveGenreManifold(
+                title = "Track 04", artist = "Unknown Artist", bpmEstimate = 84f,
+                fft7 = noisyTrapDipFft, transientCrestDb = 11.4f, useHysteresis = true, nowMs = 14_000L
+            )
+            assertEquals("Single noisy dip at +2s must NOT flicker genre", AllGenreMusicManifold100M.MusicGenreFamily.ACOUSTIC_CLASSICAL_JAZZ, f1.genreFamily)
+            assertEquals("Single noisy dip at +2s must NOT flicker genre", AllGenreMusicManifold100M.MusicGenreFamily.ACOUSTIC_CLASSICAL_JAZZ, f2.genreFamily)
+            assertEquals("Genre must stay locked on ACOUSTIC_CLASSICAL_JAZZ", AllGenreMusicManifold100M.MusicGenreFamily.ACOUSTIC_CLASSICAL_JAZZ, f3.genreFamily)
+            assertEquals("Second isolated noisy dip at +4s must NOT flicker genre", AllGenreMusicManifold100M.MusicGenreFamily.ACOUSTIC_CLASSICAL_JAZZ, f4.genreFamily)
+
+            // 3. Track title change resets hysteresis immediately so a real Hip-Hop / 808 track snaps right away
+            val nextTrackTrap = manifold.resolveGenreManifold(
+                title = "808 Trap Anthem",
+                artist = "Metro Boomin",
+                bpmEstimate = 142f,
+                fft7 = noisyTrapDipFft,
+                transientCrestDb = 11.8f,
+                useHysteresis = true,
+                nowMs = 14_500L
+            )
+            assertEquals(
+                "Track change must reset hysteresis immediately and classify explicit 808 Trap track",
+                AllGenreMusicManifold100M.MusicGenreFamily.HIP_HOP_TRAP,
+                nextTrackTrap.genreFamily
+            )
+        }
+    }
+
+    @Test
+    fun densePolyphonicMix_hpssSeparatesAllFiveRolesWithHighAccuracyAndNonCollidingSectors() {
+        val decoder = InstrumentPositionDecoder()
+        val fft = ByteArray(512)
+        val half = 256
+        var nowMs = 5_000L
+
+        // Helper writing a dense 5-instrument polyphonic FFT frame in-place (zero per-frame allocations):
+        // - Wide sustained Pad / Harmonium bed across 280–2100 Hz (bins 3..22)
+        // - Sustained Lead Vocal formants f0=562.5 Hz (bin 6) + 2f0=1125 Hz (bin 12)
+        // - Narrow sustained Bansuri / Flute lead peak at 2437.5 Hz (bin 26)
+        // - Pulsing Sub-Bass Kick transient at 93.75 Hz (bin 1)
+        // - Pulsing Hi-Hat / Jhanjhar transient at 8.5 kHz (bins 88..94)
+        fun fillDenseMixFrame(transientStrike: Boolean) {
+            fft.fill(0)
+            for (k in 1 until half) {
+                fft[2 * k] = 1
+                fft[2 * k + 1] = 0
+            }
+            // Wide sustained pad bed (bins 3..22 -> 281..2062 Hz)
+            for (k in 3..22) {
+                fft[2 * k] = 24
+            }
+            // Sustained vocal formants (bin 6 = 562.5 Hz, bin 12 = 1125 Hz)
+            fft[2 * 6] = 104
+            fft[2 * 5] = 44
+            fft[2 * 7] = 44
+            fft[2 * 12] = 78
+            fft[2 * 11] = 36
+            fft[2 * 13] = 36
+            // Narrow sustained 2.4 kHz flute/melody peak (bin 26 = 2437.5 Hz)
+            fft[2 * 26] = 112
+            fft[2 * 25] = 42
+            fft[2 * 27] = 42
+            // Kick sub-bass transient (< 160 Hz, bin 1 = 93.75 Hz)
+            fft[2 * 1] = if (transientStrike) 118 else 16
+            // Hi-Hat / Jhanjhar transient (~8.5 kHz, bins 88..94)
+            val airAmp = if (transientStrike) 104 else 10
+            for (k in 88..94) {
+                fft[2 * k] = airAmp.toByte()
+            }
+        }
+
+        // Feed 10 alternating transient/sustain dense frames (60 ms step = 600 ms total)
+        repeat(10) { idx ->
+            nowMs += 60L
+            fillDenseMixFrame(transientStrike = (idx % 2 == 1))
+            decoder.decodeRawFftZeroAlloc(
+                fft = fft,
+                samplingRate = 48_000,
+                nowMs = nowMs,
+                trackTitle = "Dense Pahari Folk Ensemble",
+                trackArtist = "Studio Mix"
+            )
+        }
+
+        // 1. Dense polyphonic density must exceed 0.65f threshold
+        assertTrue(
+            "Dense 5-instrument mix must report polyphonicDensity > 0.65f, got ${decoder.livePolyphonicDensity}",
+            decoder.livePolyphonicDensity > InstrumentPositionDecoder.DENSE_MIX_THRESHOLD
+        )
+
+        val kick = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.KICK_DHOL_SUB)
+        val vocal = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.LEAD_VOCALS)
+        val melody = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.BANSURI_FLUTE_MELODY)
+        val percussion = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.PERCUSSION_JHANJHAR_AIR)
+        val pads = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.PADS_HARMONIUM_REVERB)
+        val allRoles = listOf(kick, vocal, melody, percussion, pads)
+
+        // 2. Verify all 5 roles cleanly separated above gate with zero NaN and zero 0.95+ uniform saturation
+        for (est in allRoles) {
+            assertTrue("${est.role} confidence must be finite", est.confidence.isFinite())
+            assertTrue("${est.role} X must be finite", est.estimatedX.isFinite())
+            assertTrue("${est.role} Y must be finite", est.estimatedY.isFinite())
+            assertTrue(
+                "${est.role} must be detected above confidence gate (0.78f), got ${est.confidence}",
+                est.isGateActive && est.confidence >= InstrumentPositionDecoder.CONFIDENCE_GATE
+            )
+            assertTrue(
+                "${est.role} must NOT saturate to 0.95+ in dense mix, got ${est.confidence}",
+                est.confidence <= 0.94f
+            )
+        }
+        assertTrue(
+            "Background pad bed (${pads.confidence}) must score strictly below top foreground role",
+            pads.confidence < maxOf(vocal.confidence, melody.confidence, kick.confidence, percussion.confidence)
+        )
+
+        // 3. Localization accuracy >= 82% (5/5 = 100% localized into exact non-colliding sectors)
+        var correctCount = 0
+        if (vocal.primaryNode == SpeakerNode.C && vocal.estimatedX in 0.47f..0.53f) correctCount++
+        if (kick.primaryNode == SpeakerNode.SUB && kick.estimatedX in 0.46f..0.54f) correctCount++
+        if (melody.primaryNode in setOf(SpeakerNode.FL, SpeakerNode.FR, SpeakerNode.L, SpeakerNode.R)) correctCount++
+        if (percussion.primaryNode in setOf(SpeakerNode.SL, SpeakerNode.SR)) correctCount++
+        if (pads.primaryNode in setOf(SpeakerNode.LR, SpeakerNode.RL, SpeakerNode.BL, SpeakerNode.BR)) correctCount++
+        val accuracy = correctCount.toFloat() / 5.0f
+        assertTrue(
+            "Expected >= 82% localization accuracy in dense 5-instrument mix, got ${(accuracy * 100f).toInt()}% ($correctCount/5)",
+            accuracy >= 0.82f
+        )
+
+        // 4. Non-colliding spatial sectors: minimum 0.22f Euclidean separation between Melody, Percussion, and Pads
+        val dMelAir = kotlin.math.hypot(melody.estimatedX - percussion.estimatedX, melody.estimatedY - percussion.estimatedY)
+        val dMelPad = kotlin.math.hypot(melody.estimatedX - pads.estimatedX, melody.estimatedY - pads.estimatedY)
+        val dAirPad = kotlin.math.hypot(percussion.estimatedX - pads.estimatedX, percussion.estimatedY - pads.estimatedY)
+        assertTrue("Melody and Percussion must stay >= 0.22f apart, got $dMelAir", dMelAir >= InstrumentPositionDecoder.MIN_SECTOR_SEPARATION - 0.001f)
+        assertTrue("Melody and Pads must stay >= 0.22f apart, got $dMelPad", dMelPad >= InstrumentPositionDecoder.MIN_SECTOR_SEPARATION - 0.001f)
+        assertTrue("Percussion and Pads must stay >= 0.22f apart, got $dAirPad", dAirPad >= InstrumentPositionDecoder.MIN_SECTOR_SEPARATION - 0.001f)
+
+        // 5. Snapshot includes live polyphonicDensity
+        val snap = decoder.buildStageSnapshot()
+        assertTrue("Stage snapshot polyphonicDensity must be > 0.65f", snap.polyphonicDensity > 0.65f)
+    }
+
+    @Test
+    fun denseMixPostEq_deepensMudCarve_protectsCenterVocals_andScalesForegroundPansZeroAlloc() {
+        val dsp = HardwareDspController()
+        dsp.dolbySynergyAutoEnabled = false
+        dsp.simulatedDolbyAtmosOverride = false
+
+        val baseProfile = DeviceProfile.defaultFor(AudioTarget.BLUETOOTH).copy(
+            soundSeparationEnabled = true,
+            soundSeparationMode = SoundSeparationMode.PAHARI_FOLK,
+            spatializerEnabled = false,
+            masterDsp = MasterDspMode.REFERENCE_LINEAR,
+            betaDsp = BetaDspMode.BINAURAL_HRTF_3D,
+            msImagerEnabled = false
+        )
+        val sepOffProfile = baseProfile.copy(soundSeparationEnabled = false)
+
+        // Baseline: Sound Separation OFF
+        dsp.setDecodedDenseMixStateForTest(polyphonicDensity = 0.0f)
+        val (offL, _) = dsp.computeSeparatedChannelPostEq(
+            profile = sepOffProfile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            masterX = 0.80f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+
+        // 1. Normal density (0.40f <= 0.65f): Band 2 mud carve is -2.0 dB
+        dsp.setDecodedDenseMixStateForTest(
+            polyphonicDensity = 0.40f,
+            melodyWeight = 0.88f,
+            percussionWeight = 0.86f,
+            padsWeight = 0.72f,
+            vocalWeight = 0.88f,
+            kickWeight = 0.86f,
+            melodyPanBiasLr = 0.80f
+        )
+        val (normL, normR) = dsp.computeSeparatedChannelPostEq(
+            profile = baseProfile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            masterX = 0.80f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+        assertEquals("Normal density Band 2 mud carve must be -2.0 dB", -2.0f, normL[2] - offL[2], 0.05f)
+        assertEquals("Normal density Band 2 must be L == R", normL[2], normR[2], 0.001f)
+
+        // 2. High polyphonicDensity (0.86f > 0.65f) with strong foreground margin over pads:
+        //    Band 2 mud carve deepens to -2.6 dB (L == R), Band 3 vocals stay strictly centered & protected.
+        dsp.setDecodedDenseMixStateForTest(
+            polyphonicDensity = 0.86f,
+            melodyWeight = 0.93f,
+            percussionWeight = 0.91f,
+            padsWeight = 0.78f,
+            vocalWeight = 0.90f,
+            kickWeight = 0.88f,
+            melodyPanBiasLr = 0.82f
+        )
+        val (denseHiL, denseHiR) = dsp.computeSeparatedChannelPostEq(
+            profile = baseProfile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            masterX = 0.80f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+        assertEquals("Dense mix Band 2 mud carve must deepen to -2.6 dB", -2.6f, denseHiL[2] - offL[2], 0.05f)
+        assertEquals("Dense mix Band 2 must stay symmetric (L == R)", denseHiL[2], denseHiR[2], 0.001f)
+        assertEquals("Dense mix Band 3 vocal core must remain dead-center (L == R)", denseHiL[3], denseHiR[3], 0.001f)
+        assertTrue(
+            "Dense mix Band 3 vocal clarity (${denseHiL[3]}) must stay protected (>= normal ${normL[3]})",
+            denseHiL[3] >= normL[3] - 0.01f
+        )
+
+        // 3. High polyphonicDensity (0.86f) when foreground margin over pads is 0 (dense background wash):
+        //    Bands 4–5 and Bands 6–7 L/R pan contrast must scale down cleanly vs high foreground margin!
+        dsp.setDecodedDenseMixStateForTest(
+            polyphonicDensity = 0.86f,
+            melodyWeight = 0.80f,
+            percussionWeight = 0.80f,
+            padsWeight = 0.82f,
+            vocalWeight = 0.88f,
+            kickWeight = 0.84f,
+            melodyPanBiasLr = 0.82f
+        )
+        val (denseLoL, denseLoR) = dsp.computeSeparatedChannelPostEq(
+            profile = baseProfile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            masterX = 0.80f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+        val hiBand4Contrast = kotlin.math.abs(denseHiR[4] - denseHiL[4])
+        val loBand4Contrast = kotlin.math.abs(denseLoR[4] - denseLoL[4])
+        val hiBand5Contrast = kotlin.math.abs(denseHiR[5] - denseHiL[5])
+        val loBand5Contrast = kotlin.math.abs(denseLoR[5] - denseLoL[5])
+        val hiBand6Contrast = kotlin.math.abs(denseHiR[6] - denseHiL[6])
+        val loBand6Contrast = kotlin.math.abs(denseLoR[6] - denseLoL[6])
+        val hiBand7Contrast = kotlin.math.abs(denseHiR[7] - denseHiL[7])
+        val loBand7Contrast = kotlin.math.abs(denseLoR[7] - denseLoL[7])
+
+        assertTrue("High-margin Band 4 L/R contrast ($hiBand4Contrast) must exceed pad-dominated ($loBand4Contrast)", hiBand4Contrast > loBand4Contrast + 1.5f)
+        assertTrue("High-margin Band 5 L/R contrast ($hiBand5Contrast) must exceed pad-dominated ($loBand5Contrast)", hiBand5Contrast > loBand5Contrast + 1.2f)
+        assertTrue("High-margin Band 6 L/R contrast ($hiBand6Contrast) must exceed pad-dominated ($loBand6Contrast)", hiBand6Contrast > loBand6Contrast + 0.8f)
+        assertTrue("High-margin Band 7 L/R contrast ($hiBand7Contrast) must exceed pad-dominated ($loBand7Contrast)", hiBand7Contrast > loBand7Contrast + 0.6f)
+        assertEquals("Vocal Band 3 stays dead-center (L == R) even during pad-dominated dense mix", denseLoL[3], denseLoR[3], 0.001f)
+
+        // 4. End-to-end zero-allocation wire from InstrumentPositionDecoder -> HardwareDspController
+        val decoder = InstrumentPositionDecoder()
+        val scratchFft = ByteArray(512)
+        for (k in 1 until 256) scratchFft[2 * k] = 1
+        for (k in 3..22) scratchFft[2 * k] = 24
+        scratchFft[2 * 1] = 114; scratchFft[2 * 6] = 104; scratchFft[2 * 12] = 78; scratchFft[2 * 26] = 110
+        for (k in 88..94) scratchFft[2 * k] = 100
+        repeat(4) { i ->
+            decoder.decodeRawFftZeroAlloc(fft = scratchFft, samplingRate = 48_000, nowMs = 9_000L + i * 60L)
+        }
+        dsp.updateDecodedInstrumentWeightsZeroAlloc(decoder, aiAccessEnabled = true, soundSeparationEnabled = true)
+        assertTrue("HardwareDspController must receive live polyphonicDensity > 0.65f", dsp.decodedPolyphonicDensity > 0.65f)
+
+        // Run repeated real-time ticks: zero all-channel Post-EQ flattening, all 8 bands finite
+        repeat(20) { tick ->
+            dsp.applyMaster360Position(
+                masterX = 0.72f + (tick % 3) * 0.02f,
+                masterY = 0.48f,
+                profile = baseProfile,
+                effectiveTarget = AudioTarget.BLUETOOTH,
+                bypass = false,
+                clippingGuard = true
+            )
+        }
+        assertEquals("Zero all-channel Post-EQ flattening writes permitted", 0, dsp.postEqAllChannelsWriteCount)
+        assertTrue("Independent per-channel Post-EQ writes must be active", dsp.postEqPerChannelWriteCount >= 40)
+        for (b in 0 until HardwareDspController.POST_EQ_BAND_COUNT) {
+            assertTrue("Left Post-EQ band $b must be finite", dsp.lastAppliedPostEqLeft[b].isFinite())
+            assertTrue("Right Post-EQ band $b must be finite", dsp.lastAppliedPostEqRight[b].isFinite())
+        }
+    }
+
+    @Test
+    fun aiAccessPipelineSync_singleBandLockScoping_andLiveFftDispatch_regression() {
+        // 1. Default pipeline state has aiAccessEnabled == true & syncs StudioAudioRuntime
+        com.example.audio.StudioEqPipeline.setAiAccessEnabled(true)
+        assertTrue(com.example.audio.StudioEqPipeline.snapshot.value.aiAccessEnabled)
+        assertTrue(com.example.audio.StudioAudioRuntime.aiAccessEnabled)
+
+        val bank = CentroidBankEngine(tempFolder.newFolder("ai_sync_bank"))
+        bank.ensureInitialized()
+        val songIq = SongIqEngine(bank)
+        val baseProfile = DeviceProfile.defaultFor(AudioTarget.BLUETOOTH).copy(
+            soundSeparationEnabled = true,
+            soundSeparationMode = SoundSeparationMode.AUTO_AI
+        )
+        val track = MediaTrackInfo(title = "Pahari Nati Flute", artist = "Himachal Folk", isPlaying = true)
+        val liveFft7 = floatArrayOf(1.35f, 1.25f, 1.05f, 1.45f, 1.60f, 1.30f, 1.15f)
+        val aiRes = songIq.synthesizeForTrack(
+            track = track,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            currentProfile = baseProfile,
+            fft7 = liveFft7,
+            userOverrodeMaster = false,
+            userOverrodeBeta = false
+        )
+
+        // 2. Single-band lock preserves locked band 0 while applying AI updates to remaining 9 unlocked bands & DSP/Separation
+        val lockedBands = setOf(0)
+        val manualBands = baseProfile.bands.toMutableList().apply { this[0] = 5.0f }
+        val mergedBands = List(10) { idx -> if (idx in lockedBands) manualBands[idx] else aiRes.bands[idx] }
+        assertEquals(5.0f, mergedBands[0], 0.001f)
+        assertTrue("Unlocked bands must reflect live AI adaptation", mergedBands.drop(1).zip(aiRes.bands.drop(1)).all { (a, b) -> kotlin.math.abs(a - b) < 0.001f })
+        assertTrue("AI adaptation produces non-flat EQ or active DSP", aiRes.bands.any { kotlin.math.abs(it) > 0.1f })
+
+        val updatedProfile = baseProfile.copy(
+            bands = mergedBands,
+            masterDsp = aiRes.masterDsp,
+            resolvedAutoSeparationMode = aiRes.recommendedSeparationMode
+        )
+
+        // Feed live high-res FFT into decoder and dispatch synchronized profile + [FLOW] tick with AI Access ON
+        val decoder = com.example.audio.StudioAudioRuntime.instrumentDecoder
+        decoder.reset()
+        val rawFft = InstrumentPositionDecoder.buildSyntheticVisualizerFftFrame(
+            primaryFreqHz = 1_750f,
+            primaryAmplitude = 116,
+            secondaryFreqHz = 10_000f,
+            secondaryAmplitude = 92,
+            bandSpreadBins = 4,
+            noiseFloorAmplitude = 2
+        )
+        repeat(5) { step ->
+            decoder.decodeRawFftZeroAlloc(
+                fft = rawFft,
+                samplingRate = 48_000,
+                nowMs = 5_000L + step * 50L,
+                trackTitle = track.title,
+                trackArtist = track.artist,
+                soundSeparationMode = updatedProfile.effectiveSoundSeparationMode,
+                masterX = 0.78f,
+                masterY = 0.45f
+            )
+        }
+        com.example.audio.StudioEqPipeline.dispatchSynchronizedProfileUpdate(
+            profile = updatedProfile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true,
+            loudnessMatchedBypass = true,
+            audioSessionId = 0,
+            masterX = 0.78f,
+            masterY = 0.45f,
+            lockedNodes = emptySet()
+        )
+        com.example.audio.StudioEqPipeline.dispatchSynchronizedFlowTick(
+            masterX = 0.80f,
+            masterY = 0.46f,
+            profile = updatedProfile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true
+        )
+        val dsp = com.example.audio.StudioAudioRuntime.hardwareDsp
+        val activeWeightSum = dsp.decodedVocalCenterWeight +
+            dsp.decodedKickDholSubWeight +
+            dsp.decodedBansuriMelodyWeight +
+            dsp.decodedPercussionAirWeight +
+            dsp.decodedPadsHarmoniumWeight
+        assertTrue("AI Access ON must drive decoded weights into HardwareDspController (sum=$activeWeightSum)", activeWeightSum >= InstrumentPositionDecoder.CONFIDENCE_GATE)
+        assertTrue("AI Access ON must apply audible L/R Post-EQ contrast on [FLOW] tick", kotlin.math.abs(dsp.lastAppliedPostEqRight[4] - dsp.lastAppliedPostEqLeft[4]) > 1.5f)
+
+        // 3. Turning AI Access OFF cleanly freezes decoded modulation on both profile and [FLOW] ticks
+        com.example.audio.StudioEqPipeline.setAiAccessEnabled(false)
+        assertFalse(com.example.audio.StudioEqPipeline.snapshot.value.aiAccessEnabled)
+        assertFalse(com.example.audio.StudioAudioRuntime.aiAccessEnabled)
+        com.example.audio.StudioEqPipeline.dispatchSynchronizedFlowTick(
+            masterX = 0.82f,
+            masterY = 0.46f,
+            profile = updatedProfile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true
+        )
+        assertEquals(0f, dsp.decodedVocalCenterWeight, 0.0001f)
+        assertEquals(0f, dsp.decodedBansuriMelodyWeight, 0.0001f)
+        assertEquals(0f, dsp.decodedPercussionAirWeight, 0.0001f)
+
+        // Restore default ON state
+        com.example.audio.StudioEqPipeline.setAiAccessEnabled(true)
+        bank.close()
+    }
+
+    @Test
+    fun phoneSpeakerSoundSeparation_acousticUnmasking_xtcPanning_andUnchangedHeadphoneCarAudio() {
+        val dsp = HardwareDspController()
+        dsp.simulatedDolbyAtmosOverride = false
+        dsp.dolbySynergyAutoEnabled = false
+        dsp.currentMusicVolumeRatio = 0.65f // Mid-volume neutral Fletcher-Munson zone
+
+        val phoneBase = DeviceProfile.defaultFor(AudioTarget.PHONE_SPEAKER).copy(
+            masterDsp = MasterDspMode.REFERENCE_LINEAR,
+            betaDsp = BetaDspMode.BINAURAL_HRTF_3D,
+            spatialMode = SpatialRenderMode.BINAURAL,
+            spatializerEnabled = false,
+            msImagerEnabled = false,
+            preampDb = 0.0f,
+            soundSeparationEnabled = true,
+            soundSeparationMode = SoundSeparationMode.AUTO_AI
+        )
+
+        // 1. PHONE_SPEAKER with soundSeparationEnabled = true and MASTER at R
+        val (phoneL, phoneR) = dsp.computeSeparatedChannelPostEq(
+            profile = phoneBase,
+            effectiveTarget = AudioTarget.PHONE_SPEAKER,
+            masterX = 0.86f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+        assertEquals(8, phoneL.size)
+        assertEquals(8, phoneR.size)
+        // Band 0 (0–120 Hz): Sub Cut / Excursion Guard <= -3.0 dB (L == R)
+        assertTrue("PHONE_SPEAKER Band 0 must be cut <= -3.0 dB (got L=${phoneL[0]}, R=${phoneR[0]})", phoneL[0] <= -3.0f && phoneR[0] <= -3.0f)
+        assertEquals("PHONE_SPEAKER Band 0 must remain centered (L == R)", phoneL[0], phoneR[0], 0.02f)
+
+        // Band 1 (120–220 Hz): Kick / Dhol Punch (+2.0 dB at mid volume, L == R)
+        assertTrue("PHONE_SPEAKER Band 1 must receive ~+2.0 dB punch at mid volume (got ${phoneL[1]})", phoneL[1] >= 1.85f)
+        assertEquals("PHONE_SPEAKER Band 1 must remain centered (L == R)", phoneL[1], phoneR[1], 0.02f)
+
+        // Band 2 (220–360 Hz): Deep Box-Resonance Mud Carve <= -3.0 dB (L == R)
+        assertTrue("PHONE_SPEAKER Band 2 must be carved <= -3.0 dB (got L=${phoneL[2]}, R=${phoneR[2]})", phoneL[2] <= -3.0f && phoneR[2] <= -3.0f)
+        assertEquals("PHONE_SPEAKER Band 2 must remain centered (L == R)", phoneL[2], phoneR[2], 0.02f)
+
+        // Band 3 (360–1100 Hz): Forward Vocal Anchor (+1.8 dB, L == R)
+        assertTrue("PHONE_SPEAKER Band 3 must hold forward vocal anchor >= +1.6 dB (got ${phoneL[3]})", phoneL[3] >= 1.6f)
+        assertEquals("PHONE_SPEAKER Band 3 must remain centered (L == R)", phoneL[3], phoneR[3], 0.02f)
+
+        // Bands 4 & 5 (1100–2800 Hz & 2800–5500 Hz): Pan in SAME direction (R > L) with |R - L| >= 6.0 dB
+        val band4Spread = phoneR[4] - phoneL[4]
+        val band5Spread = phoneR[5] - phoneL[5]
+        assertTrue("PHONE_SPEAKER Band 4 must pan Right with |R - L| >= 6.0 dB (got $band4Spread dB)", band4Spread >= 6.0f)
+        assertTrue("PHONE_SPEAKER Band 5 must pan Right in SAME direction with |R - L| >= 6.0 dB (got $band5Spread dB)", band5Spread >= 6.0f)
+
+        // Bands 6 & 7 (5500–10000 Hz & 10000–20000 Hz): Tilt OPPOSITE (L > R)
+        assertTrue("PHONE_SPEAKER Band 6 must tilt opposite (L > R, got L=${phoneL[6]}, R=${phoneR[6]})", phoneL[6] > phoneR[6] + 3.5f)
+        assertTrue("PHONE_SPEAKER Band 7 must tilt opposite (L > R, got L=${phoneL[7]}, R=${phoneR[7]})", phoneL[7] > phoneR[7] + 2.5f)
+
+        // Dense polyphonic mix (> 0.65f) deepens Band 2 box-resonance carve to ~ -3.6 dB
+        dsp.setDecodedDenseMixStateForTest(polyphonicDensity = 0.82f)
+        val (densePhoneL, _) = dsp.computeSeparatedChannelPostEq(
+            profile = phoneBase,
+            effectiveTarget = AudioTarget.PHONE_SPEAKER,
+            masterX = 0.86f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+        assertTrue("Dense polyphonic mix must deepen PHONE_SPEAKER Band 2 carve to <= -3.5 dB (got ${densePhoneL[2]})", densePhoneL[2] <= -3.5f)
+        dsp.setDecodedDenseMixStateForTest(polyphonicDensity = 0f)
+
+        // 2. High-volume (> 85%) Fletcher-Munson protection pulls back Band 1 punch & tightens pre-limiter headroom
+        dsp.applyProfile(
+            profile = phoneBase,
+            effectiveTarget = AudioTarget.PHONE_SPEAKER,
+            bypass = false,
+            clippingGuard = false
+        )
+        val midVolAvgInputGain = (dsp.lastAppliedLeftInputGainDb + dsp.lastAppliedRightInputGainDb) * 0.5f
+        assertTrue("Mid-volume PHONE_SPEAKER must keep <= -2.2 dB pre-limiter headroom (got $midVolAvgInputGain)", midVolAvgInputGain <= -2.15f)
+        // BINAURAL automatically switches to CROSSTALK_CANCEL (Speaker XTC Wide) on PHONE_SPEAKER when AI Access is ON
+        assertEquals(SpatialRenderMode.CROSSTALK_CANCEL, dsp.lastAppliedSpatialMode)
+        assertEquals("Speaker XTC Wide", dsp.lastAppliedSpatialMode.label)
+        assertEquals(
+            SpatialRenderMode.CROSSTALK_CANCEL,
+            com.example.dsp.PhoneSpeakerManifold5M.resolvePhoneSpatialMode(
+                currentMode = SpatialRenderMode.BINAURAL,
+                aiAccessEnabled = true,
+                userOverrodeSpatial = false
+            )
+        )
+        assertEquals(
+            SpatialRenderMode.BINAURAL,
+            com.example.dsp.PhoneSpeakerManifold5M.resolvePhoneSpatialMode(
+                currentMode = SpatialRenderMode.BINAURAL,
+                aiAccessEnabled = false,
+                userOverrodeSpatial = false
+            )
+        )
+
+        dsp.currentMusicVolumeRatio = 0.96f
+        val (highVolPhoneL, _) = dsp.computeSeparatedChannelPostEq(
+            profile = phoneBase,
+            effectiveTarget = AudioTarget.PHONE_SPEAKER,
+            masterX = 0.86f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+        assertTrue(
+            "High volume (>85%) must scale down PHONE_SPEAKER Band 1 kick punch (mid=${phoneL[1]}, high=${highVolPhoneL[1]})",
+            highVolPhoneL[1] < phoneL[1] - 0.5f
+        )
+        dsp.applyProfile(
+            profile = phoneBase,
+            effectiveTarget = AudioTarget.PHONE_SPEAKER,
+            bypass = false,
+            clippingGuard = false
+        )
+        val highVolAvgInputGain = (dsp.lastAppliedLeftInputGainDb + dsp.lastAppliedRightInputGainDb) * 0.5f
+        assertTrue(
+            "High volume (>85%) must further tighten pre-limiter headroom below -2.2 dB (mid=$midVolAvgInputGain, high=$highVolAvgInputGain)",
+            highVolAvgInputGain < midVolAvgInputGain - 0.4f
+        )
+        dsp.currentMusicVolumeRatio = 0.65f
+
+        // 3. Dual-Speaker ±2.4 dB Pan Cap (when separation ON) vs ±1.5 dB (when separation OFF / CAR_AUDIO / Dolby)
+        val (phoneSepGainL, phoneSepGainR) = dsp.computeConstantPowerChannelInputGains(
+            baseInputGainDb = -2.2f,
+            lrBalance = 1.0f,
+            flowLrDelta = 1.0f,
+            effectiveTarget = AudioTarget.PHONE_SPEAKER,
+            dolbyActive = false,
+            soundSeparationEnabled = true
+        )
+        val phoneSepPanSpread = kotlin.math.abs(phoneSepGainR - phoneSepGainL)
+        assertTrue("PHONE_SPEAKER with separation ON must allow up to ±2.4 dB pan (spread=$phoneSepPanSpread)", phoneSepPanSpread in 4.0f..4.81f)
+
+        val (phoneNoSepGainL, phoneNoSepGainR) = dsp.computeConstantPowerChannelInputGains(
+            baseInputGainDb = -2.2f,
+            lrBalance = 1.0f,
+            flowLrDelta = 1.0f,
+            effectiveTarget = AudioTarget.PHONE_SPEAKER,
+            dolbyActive = false,
+            soundSeparationEnabled = false
+        )
+        assertTrue("PHONE_SPEAKER with separation OFF must remain capped at ±1.5 dB", kotlin.math.abs(phoneNoSepGainR - phoneNoSepGainL) <= 3.01f)
+
+        // 4. Headphone (BLUETOOTH / WIRED_USB) and CAR_AUDIO separation behavior remains completely unchanged
+        val headphoneBase = phoneBase.copy(soundSeparationMode = SoundSeparationMode.AUTO_AI)
+        val (btOffL, _) = dsp.computeSeparatedChannelPostEq(
+            profile = headphoneBase.copy(soundSeparationEnabled = false),
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            masterX = 0.86f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+        val (btOnL, btOnR) = dsp.computeSeparatedChannelPostEq(
+            profile = headphoneBase,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            masterX = 0.86f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+        assertTrue("BLUETOOTH Band 0 must remain boosted (not sub-cut)", btOnL[0] > btOffL[0])
+        assertEquals("BLUETOOTH Band 1 must remain untouched by phone kick punch", btOffL[1], btOnL[1], 0.02f)
+        assertEquals("BLUETOOTH Band 2 must keep standard -2.0 dB mud carve", -2.0f, btOnL[2] - btOffL[2], 0.05f)
+        assertTrue("BLUETOOTH Band 4 pan must remain unchanged (~6 dB)", (btOnR[4] - btOnL[4]) in 5.2f..6.4f)
+
+        val (wiredOnL, wiredOnR) = dsp.computeSeparatedChannelPostEq(
+            profile = headphoneBase,
+            effectiveTarget = AudioTarget.WIRED_USB,
+            masterX = 0.86f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+        assertTrue("WIRED_USB Band 0 must remain boosted", wiredOnL[0] > 0.5f)
+        assertEquals("WIRED_USB Band 2 must keep standard -2.0 dB mud carve", -2.0f, wiredOnL[2], 0.1f)
+        assertTrue("WIRED_USB Band 4 pan must remain unchanged", (wiredOnR[4] - wiredOnL[4]) in 5.2f..6.4f)
+
+        val (carGainL, carGainR) = dsp.computeConstantPowerChannelInputGains(
+            baseInputGainDb = -2.2f,
+            lrBalance = 1.0f,
+            flowLrDelta = 1.0f,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            dolbyActive = false,
+            isCarAudio = true,
+            soundSeparationEnabled = true
+        )
+        assertTrue("CAR_AUDIO pan cap must remain strictly <= ±1.5 dB", kotlin.math.abs(carGainR - carGainL) <= 3.01f)
+
+        val (btGainL, btGainR) = dsp.computeConstantPowerChannelInputGains(
+            baseInputGainDb = -2.2f,
+            lrBalance = 1.0f,
+            flowLrDelta = 1.0f,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            dolbyActive = false,
+            isCarAudio = false,
+            soundSeparationEnabled = true
+        )
+        assertTrue("Headphone pan cap must remain up to ±3.5 dB", kotlin.math.abs(btGainR - btGainL) in 6.0f..7.01f)
+    }
+
+    @Test
+    fun movieAndMusicSoundSeparation_80To85PercentObjectPositioning_andVocalProtection() {
+        val decoder = InstrumentPositionDecoder()
+        val dsp = HardwareDspController()
+        dsp.simulatedDolbyAtmosOverride = false
+        dsp.dolbySynergyAutoEnabled = false
+
+        var passedChecks = 0
+        var totalChecks = 0
+
+        // Helper to feed 6 consecutive frames so temporal persistence & EMA settle realistically
+        fun runScenario(
+            frames: List<ByteArray>,
+            pkg: String,
+            title: String,
+            mode: SoundSeparationMode
+        ) {
+            decoder.reset()
+            var t = 1_000L
+            for (frame in frames) {
+                decoder.decodeRawFftZeroAlloc(
+                    fft = frame,
+                    samplingRate = 48_000,
+                    nowMs = t,
+                    trackTitle = title,
+                    soundSeparationMode = mode,
+                    masterX = 0.50f,
+                    masterY = 0.50f,
+                    trackPackageName = pkg
+                )
+                t += 55L
+            }
+        }
+
+        // Scenario 1: Movie Dialogue (Netflix) — 420 Hz + 840 Hz formant speech -> Center C + vocal Band-4 protection
+        val dialogueFrame = InstrumentPositionDecoder.buildSyntheticVisualizerFftFrame(
+            primaryFreqHz = 420f,
+            primaryAmplitude = 112,
+            secondaryFreqHz = 840f,
+            secondaryAmplitude = 86,
+            bandSpreadBins = 2,
+            noiseFloorAmplitude = 2
+        )
+        runScenario(
+            frames = List(6) { dialogueFrame },
+            pkg = "com.netflix.mediaclient",
+            title = "Interstellar IMAX",
+            mode = SoundSeparationMode.AUTO_AI
+        )
+        totalChecks += 3
+        if (decoder.isMovieContextActive) passedChecks++
+        val dlgEst = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.LEAD_VOCALS)
+        if (dlgEst.isGateActive && dlgEst.confidence >= 0.80f && dlgEst.primaryNode == SpeakerNode.C && dlgEst.estimatedX in 0.47f..0.53f) passedChecks++
+
+        // Verify Vocal/Dialogue Center Protection stops Band 4 from tearing speech sideways while keeping Band 3 crisp & centered
+        val movieProfile = DeviceProfile.defaultFor(AudioTarget.BLUETOOTH).copy(
+            masterDsp = MasterDspMode.REFERENCE_LINEAR,
+            betaDsp = BetaDspMode.BINAURAL_HRTF_3D,
+            spatializerEnabled = false,
+            msImagerEnabled = false,
+            soundSeparationEnabled = true,
+            soundSeparationMode = SoundSeparationMode.CINEMA_SPATIAL
+        )
+        dsp.updateDecodedInstrumentWeightsZeroAlloc(decoder, aiAccessEnabled = true, soundSeparationEnabled = true)
+        val (dlgL, dlgR) = dsp.computeSeparatedChannelPostEq(
+            profile = movieProfile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            masterX = 0.50f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+        assertTrue("Movie Dialogue must trigger Band-4 vocal center protection (scale=${dsp.lastAppliedVocalProtectionScale})", dsp.lastAppliedVocalProtectionScale < 0.72f)
+        assertEquals("Movie Dialogue Band 3 must be dead-center (L == R)", dlgL[3], dlgR[3], 0.02f)
+        assertTrue("Movie Dialogue Band 3 must receive crisp speech boost (>= +1.6 dB, got ${dlgL[3]})", dlgL[3] >= 1.6f)
+        if (kotlin.math.abs(dlgR[4] - dlgL[4]) < 3.6f && dlgL[3] >= 1.6f) passedChecks++
+
+        // Scenario 2: Movie Explosion / LFE Rumble (Prime Video) — 55 Hz + 100 Hz sub rumble -> SUB
+        val explosionFrame = InstrumentPositionDecoder.buildSyntheticVisualizerFftFrame(
+            primaryFreqHz = 55f,
+            primaryAmplitude = 122,
+            secondaryFreqHz = 100f,
+            secondaryAmplitude = 96,
+            bandSpreadBins = 2,
+            noiseFloorAmplitude = 2
+        )
+        runScenario(
+            frames = List(6) { explosionFrame },
+            pkg = "com.amazon.avod.thirdpartyclient",
+            title = "Dune Part Two",
+            mode = SoundSeparationMode.AUTO_AI
+        )
+        totalChecks += 2
+        val lfeEst = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.KICK_DHOL_SUB)
+        if (decoder.isMovieContextActive) passedChecks++
+        if (lfeEst.isGateActive && lfeEst.confidence >= 0.80f && lfeEst.primaryNode == SpeakerNode.SUB && lfeEst.estimatedX in 0.46f..0.54f) passedChecks++
+
+        // Scenario 3: Movie Action SFX / Gunshot / Footsteps (VLC) — transient mid-band burst 2400 Hz -> FL/FR/L/R
+        val quietFloor = InstrumentPositionDecoder.buildSyntheticVisualizerFftFrame(
+            primaryFreqHz = 200f,
+            primaryAmplitude = 12,
+            noiseFloorAmplitude = 2
+        )
+        val sfxBurst = InstrumentPositionDecoder.buildSyntheticVisualizerFftFrame(
+            primaryFreqHz = 3600f,
+            primaryAmplitude = 120,
+            secondaryFreqHz = 2100f,
+            secondaryAmplitude = 92,
+            bandSpreadBins = 2,
+            noiseFloorAmplitude = 2
+        )
+        runScenario(
+            frames = listOf(quietFloor, sfxBurst, quietFloor, sfxBurst, quietFloor, sfxBurst),
+            pkg = "org.videolan.vlc",
+            title = "John Wick Action Scene",
+            mode = SoundSeparationMode.CINEMA_SPATIAL
+        )
+        totalChecks += 2
+        val sfxEst = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.BANSURI_FLUTE_MELODY)
+        if (sfxEst.isGateActive && sfxEst.confidence >= 0.78f) passedChecks++
+        if (sfxEst.primaryNode in listOf(SpeakerNode.FL, SpeakerNode.FR, SpeakerNode.L, SpeakerNode.R)) passedChecks++
+
+        // Scenario 4: Movie Rain / Wind / Surround Ambience (Disney+ Hotstar) — 8500 + 12500 Hz -> SL / SR
+        val rainFrame = InstrumentPositionDecoder.buildSyntheticVisualizerFftFrame(
+            primaryFreqHz = 8500f,
+            primaryAmplitude = 104,
+            secondaryFreqHz = 12500f,
+            secondaryAmplitude = 90,
+            bandSpreadBins = 8,
+            noiseFloorAmplitude = 2
+        )
+        runScenario(
+            frames = List(6) { rainFrame },
+            pkg = "in.startv.hotstar",
+            title = "Blade Runner Rain Scene",
+            mode = SoundSeparationMode.AUTO_AI
+        )
+        totalChecks += 2
+        val rainEst = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.PERCUSSION_JHANJHAR_AIR)
+        if (decoder.isMovieContextActive) passedChecks++
+        if (rainEst.isGateActive && rainEst.confidence >= 0.78f && rainEst.primaryNode in listOf(SpeakerNode.SL, SpeakerNode.SR)) passedChecks++
+
+        // Scenario 5: Movie Orchestral Score Bed -> LR / RL
+        val scoreFrame = ByteArray(512)
+        val binHz = 48_000f / 512f
+        val kS = (280f / binHz).toInt()
+        val kE = (1150f / binHz).toInt()
+        for (k in kS..kE) {
+            scoreFrame[2 * k] = 88.toByte()
+        }
+        runScenario(
+            frames = List(6) { scoreFrame },
+            pkg = "com.netflix.mediaclient",
+            title = "Oppenheimer Film",
+            mode = SoundSeparationMode.CINEMA_SPATIAL
+        )
+        totalChecks += 1
+        val scoreEst = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.PADS_HARMONIUM_REVERB)
+        if (scoreEst.isGateActive && scoreEst.confidence >= 0.78f && scoreEst.primaryNode in listOf(SpeakerNode.LR, SpeakerNode.RL)) passedChecks++
+
+        // Scenario 6: Dense Action Movie Mix (Dialogue + Explosion + Action SFX + Rain simultaneously)
+        val denseMovieFrame = ByteArray(512)
+        // Sub explosion 60 Hz
+        denseMovieFrame[2 * (60f / binHz).toInt().coerceAtLeast(1)] = 114.toByte()
+        // Dialogue f0=420 Hz + 2f0=840 Hz
+        denseMovieFrame[2 * (420f / binHz).toInt()] = 110.toByte()
+        denseMovieFrame[2 * (840f / binHz).toInt()] = 88.toByte()
+        // Action SFX 3200 Hz
+        denseMovieFrame[2 * (3200f / binHz).toInt()] = 108.toByte()
+        // Rain/sparks 9200 Hz
+        denseMovieFrame[2 * (9200f / binHz).toInt()] = 100.toByte()
+        runScenario(
+            frames = List(7) { denseMovieFrame },
+            pkg = "com.netflix.mediaclient",
+            title = "Avengers Dolby Atmos Movie",
+            mode = SoundSeparationMode.CINEMA_SPATIAL
+        )
+        totalChecks += 3
+        val dDlg = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.LEAD_VOCALS)
+        val dLfe = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.KICK_DHOL_SUB)
+        val dSfx = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.BANSURI_FLUTE_MELODY)
+        val dAtm = decoder.getEstimate(InstrumentPositionDecoder.InstrumentRole.PERCUSSION_JHANJHAR_AIR)
+        if (dDlg.isGateActive && dDlg.primaryNode == SpeakerNode.C) passedChecks++
+        if (dLfe.isGateActive && dLfe.primaryNode == SpeakerNode.SUB) passedChecks++
+        if (dSfx.isGateActive && dAtm.isGateActive) passedChecks++
+
+        // Verify zero-alloc position copy API returns finite 3D coordinates for all 5 objects
+        val outX = FloatArray(5)
+        val outY = FloatArray(5)
+        val outConf = FloatArray(5)
+        val outGate = BooleanArray(5)
+        val outNode = IntArray(5)
+        decoder.copyActiveObjectPositionsInto(outX, outY, outConf, outGate, outNode)
+        assertTrue("Expected at least 3 active objects in dense action movie scene", outGate.count { it } >= 3)
+        for (i in 0 until 5) {
+            assertTrue(outX[i] in 0.08f..0.92f)
+            assertTrue(outY[i] in 0.08f..0.92f)
+        }
+
+        // Verify DSP puts decoded Action SFX & Atmos into independent L/R channels
+        dsp.updateDecodedInstrumentWeightsZeroAlloc(decoder, aiAccessEnabled = true, soundSeparationEnabled = true)
+        val (denseL, denseR) = dsp.computeSeparatedChannelPostEq(
+            profile = movieProfile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            masterX = 0.50f,
+            masterY = 0.50f,
+            dolbySynergyActive = false
+        )
+        assertTrue("Dense movie mix must maintain audible L/R separation on Band 5", kotlin.math.abs(denseR[5] - denseL[5]) >= 2.2f)
+        assertTrue("Dense movie mix must maintain audible L/R separation on Band 6", kotlin.math.abs(denseR[6] - denseL[6]) >= 2.0f)
+
+        val accuracyPct = (passedChecks.toFloat() / totalChecks.toFloat()) * 100f
+        assertTrue(
+            "Expected >= 85% accuracy on Movie + Music sound-object classification & positioning (got $accuracyPct% = $passedChecks/$totalChecks)",
+            accuracyPct >= 85.0f
+        )
+    }
 }
+
 
 

@@ -90,7 +90,8 @@ class DeviceMediaAgent(
         aiPeqEnabled: Boolean = true,
         lockedPeqBands: Set<Int> = emptySet(),
         activeTarget: AudioTarget = AudioTarget.AUTO,
-        forceApply: Boolean = false
+        forceApply: Boolean = false,
+        learnedTasteResidual: com.example.data.StudioStorageRepository.DeviceTasteResidual? = null
     ): AgentDecision {
         val classification = classifyDevice(detected, manualOverrides)
         val match100M = deviceManifold100M.matchOnConnect(
@@ -157,14 +158,20 @@ class DeviceMediaAgent(
             if (effectiveTarget == AudioTarget.PHONE_SPEAKER || classification.category == DeviceCategory100M.PHONE_SPEAKER) {
                 val phoneCal = phoneManifold.lookupCalibration(
                     fft7 = fft7,
-                    trackFlavor = songIqEngine.classifyTrackFlavor(track.displayTitle)
+                    trackFlavor = songIqEngine.classifyTrackFlavor(track.displayTitle),
+                    soundSeparationEnabled = matchedProfile.soundSeparationEnabled
                 )
                 matchedProfile = matchedProfile.copy(
                     phoneManifold5MPresetId = phoneCal.manifoldPresetId,
                     subMonoCutoffHz = phoneCal.subMonoCutoffHz,
                     spatialDeHarshAmount = phoneCal.deHarshAmount,
                     microHaasDelayMs = phoneCal.microHaasDelayMs,
-                    speakerProtection = true
+                    speakerProtection = true,
+                    spatialMode = PhoneSpeakerManifold5M.resolvePhoneSpatialMode(
+                        currentMode = matchedProfile.spatialMode,
+                        aiAccessEnabled = aiAccessEnabled,
+                        userOverrodeSpatial = userOverrodeSpatial
+                    )
                 )
             }
             matchedProfile
@@ -200,12 +207,38 @@ class DeviceMediaAgent(
             )
         }
 
-        val pinnedBase = enrichedBase.copy(
-            bassBoost = if (userPinnedBassBoost) true else enrichedBase.bassBoost,
-            vocalClarity = if (userPinnedVocalClarity) true else enrichedBase.vocalClarity,
-            trebleAir = if (userPinnedTrebleAir) true else enrichedBase.trebleAir,
-            speakerProtection = if (userPinnedSpeakerProtection) true else enrichedBase.speakerProtection,
-            preampDb = enrichedBase.preampDb.coerceIn(-2.0f, 0.0f)
+        val tasteBlendedBase = if (aiAccessEnabled &&
+            !shouldSynthesize &&
+            effectiveSavedPreferred == null &&
+            learnedTasteResidual != null &&
+            learnedTasteResidual.hasLearnedTaste
+        ) {
+            val w = com.example.data.StudioStorageRepository.TASTE_BLEND_WEIGHT
+            val maxD = com.example.data.StudioStorageRepository.TASTE_BAND_DELTA_MAX_DB
+            val maxW = com.example.data.StudioStorageRepository.TASTE_WIDTH_DELTA_MAX
+            val cap = if (dolbySynergyActive) 3.5f else 10.0f
+            val nextBands = List(10) { i ->
+                val baseVal = enrichedBase.bands.getOrElse(i) { 0f }
+                val delta = learnedTasteResidual.bandDeltas.getOrElse(i) { 0f }.coerceIn(-maxD, maxD)
+                (((baseVal + delta * w).coerceIn(-cap, cap)) * 10f).toInt() / 10f
+            }
+            val nextWidth = (enrichedBase.spatialWidth + learnedTasteResidual.spatialWidthDelta.coerceIn(-maxW, maxW) * w)
+                .coerceIn(0.5f, if (dolbySynergyActive) 1.08f else 2.0f)
+            enrichedBase.copy(
+                bands = nextBands,
+                bands15 = com.example.model.EqBandHelper.resample10To15(nextBands),
+                spatialWidth = nextWidth
+            )
+        } else {
+            enrichedBase
+        }
+
+        val pinnedBase = tasteBlendedBase.copy(
+            bassBoost = if (userPinnedBassBoost) true else tasteBlendedBase.bassBoost,
+            vocalClarity = if (userPinnedVocalClarity) true else tasteBlendedBase.vocalClarity,
+            trebleAir = if (userPinnedTrebleAir) true else tasteBlendedBase.trebleAir,
+            speakerProtection = if (userPinnedSpeakerProtection) true else tasteBlendedBase.speakerProtection,
+            preampDb = tasteBlendedBase.preampDb.coerceIn(-2.0f, 0.0f)
         )
 
         val adaptation = if (shouldSynthesize) {
@@ -249,7 +282,8 @@ class DeviceMediaAgent(
                 userPinnedSpeakerProtection = userPinnedSpeakerProtection,
                 dolbySynergyActive = dolbySynergyActive,
                 outputKind = classification.outputKind,
-                deviceCategory100M = classification.category
+                deviceCategory100M = classification.category,
+                learnedTasteResidual = learnedTasteResidual
             )
             // Keep device spatial character (e.g. Speaker XTC Wide on BT speakers, or explicit manual override)
             val anchoredResult = if (!userOverrodeSpatial &&

@@ -62,14 +62,12 @@ class StudioStorageRepository(private val rootDir: File) {
         val soundSeparationEnabled: Boolean = true,
         val soundSeparationMode: SoundSeparationMode = SoundSeparationMode.AUTO_AI,
         val userOverrodeSoundSeparationMode: Boolean = false,
-        val cloudAiEnabled: Boolean = true,
-        val cloudApiKeyOverride: String = "",
         val aiAutoEqEnabled: Boolean = true,
         val autoTuneEnabled: Boolean = true,
         val clippingGuard: Boolean = true,
         val midShiftSensitivity: MidShiftSensitivity = MidShiftSensitivity.AUTO_BEAT,
         val userOverrodeMidShift: Boolean = false,
-        val dolbyAtmosSynergyAuto: Boolean = true,
+        val dolbyAtmosSynergyAuto: Boolean = false,
         val darkTheme: Boolean = true,
         val userOverrodePresets: Boolean = false,
         val userOverrodeMasterDsp: Boolean = false,
@@ -144,6 +142,15 @@ class StudioStorageRepository(private val rootDir: File) {
         val peqBands: List<PeqBand>? = null
     )
 
+    data class DeviceTasteResidual(
+        val bandDeltas: List<Float> = List(10) { 0f },
+        val spatialWidthDelta: Float = 0f,
+        val sampleCount: Int = 0
+    ) {
+        val hasLearnedTaste: Boolean
+            get() = sampleCount > 0 && (bandDeltas.any { abs(it) >= 0.04f } || abs(spatialWidthDelta) >= 0.01f)
+    }
+
     private val canonicalRoot: File = rootDir.canonicalFile.also { if (!it.exists()) it.mkdirs() }
 
     private fun safeChild(fileName: String): File {
@@ -160,6 +167,7 @@ class StudioStorageRepository(private val rootDir: File) {
     private val userPresetsFile get() = safeChild("user_presets.json")
     private val songCacheFile get() = safeChild("song_iq_cache.json")
     private val settingsFile get() = safeChild("app_settings.json")
+    private val tasteResidualsFile get() = safeChild("device_taste_residuals.json")
 
     @Synchronized
     fun loadDeviceMemory(
@@ -258,14 +266,12 @@ class StudioStorageRepository(private val rootDir: File) {
                 soundSeparationEnabled = o.optBoolean("soundSeparationEnabled", true),
                 soundSeparationMode = SoundSeparationMode.fromId(o.optString("soundSeparationMode", SoundSeparationMode.AUTO_AI.id)),
                 userOverrodeSoundSeparationMode = o.optBoolean("userOverrodeSoundSeparationMode", false),
-                cloudAiEnabled = o.optBoolean("cloudAiEnabled", true),
-                cloudApiKeyOverride = o.optString("cloudApiKeyOverride", "").trim().take(256),
                 aiAutoEqEnabled = o.optBoolean("aiAutoEqEnabled", true),
                 autoTuneEnabled = o.optBoolean("autoTuneEnabled", true),
                 clippingGuard = o.optBoolean("clippingGuard", true),
                 midShiftSensitivity = MidShiftSensitivity.fromId(o.optString("midShiftSensitivity", "Auto-Beat")),
                 userOverrodeMidShift = o.optBoolean("userOverrodeMidShift", false),
-                dolbyAtmosSynergyAuto = o.optBoolean("dolbyAtmosSynergyAuto", true),
+                dolbyAtmosSynergyAuto = o.optBoolean("dolbyAtmosSynergyAuto", false),
                 darkTheme = o.optBoolean("darkTheme", true),
                 userOverrodePresets = o.optBoolean("userOverrodePresets", false),
                 userOverrodeMasterDsp = o.optBoolean("userOverrodeMasterDsp", false),
@@ -370,8 +376,6 @@ class StudioStorageRepository(private val rootDir: File) {
             put("soundSeparationEnabled", settings.soundSeparationEnabled)
             put("soundSeparationMode", settings.soundSeparationMode.id)
             put("userOverrodeSoundSeparationMode", settings.userOverrodeSoundSeparationMode)
-            put("cloudAiEnabled", settings.cloudAiEnabled)
-            put("cloudApiKeyOverride", settings.cloudApiKeyOverride.trim().take(256))
             put("aiAutoEqEnabled", settings.aiAutoEqEnabled)
             put("autoTuneEnabled", settings.autoTuneEnabled)
             put("clippingGuard", settings.clippingGuard)
@@ -874,6 +878,92 @@ class StudioStorageRepository(private val rootDir: File) {
         }
     }
 
+    fun loadTasteResiduals(): Map<String, DeviceTasteResidual> {
+        val file = tasteResidualsFile
+        if (!file.exists() || file.length() > MAX_TASTE_RESIDUAL_BYTES) return emptyMap()
+        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return emptyMap()
+        return runCatching {
+            val root = JSONObject(raw)
+            val devicesObj = root.optJSONObject("d") ?: return@runCatching emptyMap()
+            val out = LinkedHashMap<String, DeviceTasteResidual>()
+            val keys = devicesObj.keys()
+            while (keys.hasNext() && out.size < MAX_TASTE_DEVICES) {
+                val devKey = keys.next().trim().take(48)
+                if (devKey.isEmpty()) continue
+                val entry = devicesObj.optJSONObject(devKey) ?: continue
+                val bandsArr = entry.optJSONArray("b")
+                val deltas = List(10) { idx ->
+                    val rawV = bandsArr?.optDouble(idx, 0.0) ?: 0.0
+                    safeFloat(rawV, 0f).coerceIn(-TASTE_BAND_DELTA_MAX_DB, TASTE_BAND_DELTA_MAX_DB)
+                }
+                val widthDelta = safeFloat(entry.optDouble("w", 0.0), 0f)
+                    .coerceIn(-TASTE_WIDTH_DELTA_MAX, TASTE_WIDTH_DELTA_MAX)
+                val count = entry.optInt("n", 0).coerceIn(0, 999)
+                if (count > 0) {
+                    out[devKey] = DeviceTasteResidual(
+                        bandDeltas = deltas,
+                        spatialWidthDelta = widthDelta,
+                        sampleCount = count
+                    )
+                }
+            }
+            out
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveTasteResiduals(residuals: Map<String, DeviceTasteResidual>) {
+        val trimmed = residuals.entries
+            .filter { it.key.isNotBlank() && it.value.sampleCount > 0 }
+            .sortedByDescending { it.value.sampleCount }
+            .take(MAX_TASTE_DEVICES)
+            .toMutableList()
+
+        var json = serializeTasteResidualsCompact(trimmed)
+        while (json.toByteArray(Charsets.UTF_8).size > MAX_TASTE_RESIDUAL_BYTES && trimmed.isNotEmpty()) {
+            trimmed.removeAt(trimmed.lastIndex)
+            json = serializeTasteResidualsCompact(trimmed)
+        }
+        if (json.toByteArray(Charsets.UTF_8).size <= MAX_TASTE_RESIDUAL_BYTES) {
+            writeAtomically(tasteResidualsFile, json)
+        }
+    }
+
+    fun tasteResidualsFileBytes(): Long {
+        val f = tasteResidualsFile
+        return if (f.exists()) f.length() else 0L
+    }
+
+    private fun serializeTasteResidualsCompact(
+        entries: List<Map.Entry<String, DeviceTasteResidual>>
+    ): String {
+        val devicesObj = JSONObject()
+        for ((rawKey, res) in entries) {
+            val cleanKey = rawKey.trim().take(48)
+            if (cleanKey.isEmpty()) continue
+            val bArr = JSONArray()
+            for (i in 0 until 10) {
+                val clamped = res.bandDeltas.getOrElse(i) { 0f }
+                    .let { if (it.isFinite()) it.coerceIn(-TASTE_BAND_DELTA_MAX_DB, TASTE_BAND_DELTA_MAX_DB) else 0f }
+                val rounded = (clamped * 100f).roundToInt() / 100.0
+                bArr.put(rounded)
+            }
+            val safeW = if (res.spatialWidthDelta.isFinite()) {
+                (res.spatialWidthDelta.coerceIn(-TASTE_WIDTH_DELTA_MAX, TASTE_WIDTH_DELTA_MAX) * 100f).roundToInt() / 100.0
+            } else {
+                0.0
+            }
+            devicesObj.put(
+                cleanKey,
+                JSONObject().apply {
+                    put("b", bArr)
+                    put("w", safeW)
+                    put("n", res.sampleCount.coerceIn(1, 999))
+                }
+            )
+        }
+        return JSONObject().apply { put("d", devicesObj) }.toString()
+    }
+
     private fun readTextSafely(file: File): String? {
         if (!file.exists() || file.length() > MAX_JSON_BYTES) return null
         return runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
@@ -891,10 +981,51 @@ class StudioStorageRepository(private val rootDir: File) {
 
     companion object {
         const val MAX_JSON_BYTES = 512 * 1024 // 512 KB strict security cap
+        const val MAX_TASTE_RESIDUAL_BYTES = 8 * 1024 // 8 KB strict cap for per-device learned taste JSON
+        const val MAX_TASTE_DEVICES = 24
+        const val TASTE_BAND_DELTA_MAX_DB = 2.5f
+        const val TASTE_WIDTH_DELTA_MAX = 0.25f
+        const val TASTE_EMA_ALPHA = 0.20f
+        const val TASTE_BLEND_WEIGHT = 0.30f
         const val MAX_USER_PRESETS = 100
         const val MAX_SONG_CACHE_ENTRIES = 200
         const val MAX_PREFERRED_DEVICE_PROFILES = 64
         const val MAX_PER_APP_RULES = 48
+
+        fun updateResidualEma(
+            existing: DeviceTasteResidual?,
+            bandDiffs: List<Float>? = null,
+            spatialWidthDiff: Float? = null,
+            alpha: Float = TASTE_EMA_ALPHA
+        ): DeviceTasteResidual {
+            val safeAlpha = alpha.coerceIn(0.05f, 0.50f)
+            val prevBands = existing?.bandDeltas?.takeIf { it.size == 10 } ?: List(10) { 0f }
+            val nextBands = if (bandDiffs != null && bandDiffs.size == 10) {
+                List(10) { i ->
+                    val prev = prevBands[i]
+                    val diff = bandDiffs[i].let { if (it.isFinite()) it.coerceIn(-4.5f, 4.5f) else 0f }
+                    val updated = (prev * (1f - safeAlpha) + diff * safeAlpha)
+                        .coerceIn(-TASTE_BAND_DELTA_MAX_DB, TASTE_BAND_DELTA_MAX_DB)
+                    (updated * 100f).roundToInt() / 100f
+                }
+            } else {
+                prevBands
+            }
+            val prevWidth = existing?.spatialWidthDelta ?: 0f
+            val nextWidth = if (spatialWidthDiff != null && spatialWidthDiff.isFinite()) {
+                val clampedDiff = spatialWidthDiff.coerceIn(-0.60f, 0.60f)
+                val updated = (prevWidth * (1f - safeAlpha) + clampedDiff * safeAlpha)
+                    .coerceIn(-TASTE_WIDTH_DELTA_MAX, TASTE_WIDTH_DELTA_MAX)
+                (updated * 100f).roundToInt() / 100f
+            } else {
+                prevWidth
+            }
+            return DeviceTasteResidual(
+                bandDeltas = nextBands,
+                spatialWidthDelta = nextWidth,
+                sampleCount = ((existing?.sampleCount ?: 0) + 1).coerceAtMost(999)
+            )
+        }
 
         private val PREAMP_REGEX = Regex("""(?i)^\s*Preamp\s*:\s*([-+]?\d+(?:[.,]\d+)?)\s*(?:dB)?""")
         private val FILTER_REGEX = Regex(

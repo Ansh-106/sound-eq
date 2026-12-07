@@ -34,12 +34,10 @@ import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
@@ -48,8 +46,6 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -83,8 +79,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
@@ -99,9 +93,6 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     state: StudioEqUiState,
     onToggleAiAccess: () -> Unit,
-    onToggleCloudAi: () -> Unit,
-    onSaveCloudApiKey: (String) -> Unit,
-    onClearCloudApiKey: () -> Unit,
     onSetLrBalance: (Float) -> Unit,
     onToggleAiLrBalance: (Boolean) -> Unit,
     onUnlockLrBalance: () -> Unit,
@@ -118,14 +109,12 @@ fun SettingsScreen(
     onTogglePerAppAutoProfiles: () -> Unit = {},
     onUpsertPerAppRule: (packageName: String, appLabel: String, presetIdOrMode: String, displayLabel: String) -> Unit = { _, _, _, _ -> },
     onRemovePerAppRule: (packageName: String) -> Unit = {},
+    onResetLearnedTaste: () -> Unit = {},
     isLandscape: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val studioColors = LocalStudioColors.current
     val profile = state.profile
-    var apiKeyDraft by remember(state.cloudApiKeyOverride) { mutableStateOf(state.cloudApiKeyOverride) }
-    var showApiKey by remember { mutableStateOf(false) }
-    var apiKeyExpanded by remember { mutableStateOf(false) }
     var showBindAppDialog by remember { mutableStateOf(false) }
     var bindPkgInput by remember { mutableStateOf("") }
     var bindLabelInput by remember { mutableStateOf("") }
@@ -282,8 +271,8 @@ fun SettingsScreen(
     )
 
     fun LazyListScope.aiAccessCardItem() {
-        // 0. Master AI Access & Hybrid Cloud AI (Gemini) Control Card
-        item(key = "ai_access_and_cloud_settings") {
+        // 0. Master AI Access & Local Offline 1B/100M AI Control Card
+        item(key = "ai_access_settings") {
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -376,6 +365,51 @@ fun SettingsScreen(
                             onCheckedChange = { onToggleAiAccess() },
                             modifier = Modifier.testTag("ai_access_switch")
                         )
+                    }
+
+                    HorizontalDivider(color = studioColors.cardBorder, thickness = 0.5.dp)
+
+                    // Per-Device Preference Residual Learning + One-Tap Reset
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp)
+                        ) {
+                            Text(
+                                text = "Per-Device Taste Learning",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            val tasteDevice = state.learnedTasteDeviceLabel.ifBlank { state.liveDeviceName }
+                            Text(
+                                text = if (state.learnedTasteSampleCount > 0) {
+                                    "${state.learnedTasteSampleCount} tweaks learned for $tasteDevice (+30% blend)"
+                                } else {
+                                    "Learns subtle EQ & width taste locally for $tasteDevice"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onResetLearnedTaste,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("reset_learned_taste_button")
+                        ) {
+                            Text(
+                                text = "Reset Learned Taste",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
                     }
                 }
             }
@@ -633,7 +667,7 @@ fun SettingsScreen(
                                 Column {
                                     Text(
                                         text = if (state.dolbyAtmosSynergyAuto) {
-                                            "Dolby Atmos Synergy: Auto"
+                                            "Dolby Atmos Synergy: ON"
                                         } else {
                                             "Dolby Atmos Synergy: OFF"
                                         },
@@ -642,8 +676,6 @@ fun SettingsScreen(
                                     Text(
                                         text = if (state.isDolbySynergyActive) {
                                             "Cooperative ±3.5 dB EQ • Mono <140Hz • Anti-double-3D scaling (65%)"
-                                        } else if (state.dolbyAtmosSynergyAuto) {
-                                            "Auto-detects Dolby Atmos / Spatializer & prevents double-3D stacking"
                                         } else {
                                             "Synergy disabled — Full standalone ±12 dB EQ & 3D spatial range"
                                         },
@@ -803,7 +835,7 @@ fun SettingsScreen(
                     PermissionActionRow(
                         icon = Icons.Filled.NotificationsActive,
                         title = "Notification Access (Song IQ)",
-                        subtitle = "Reads active Spotify / YouTube / Music track titles for Dual-AI",
+                        subtitle = "Reads active Spotify / YouTube / Music track titles for Local AI",
                         granted = state.hasNotificationListenerAccess,
                         actionLabel = if (state.hasNotificationListenerAccess) "Active" else "Enable",
                         onClick = onOpenNotificationListenerSettings,

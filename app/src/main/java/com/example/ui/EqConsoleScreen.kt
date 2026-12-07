@@ -311,7 +311,8 @@ fun EqConsoleScreen(
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant,
                             shape = RoundedCornerShape(6.dp),
-                            border = BorderStroke(0.5.dp, studioColors.cardBorder)
+                            border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                            modifier = Modifier.widthIn(max = 148.dp)
                         ) {
                             Text(
                                 text = state.liveDeviceName.ifBlank { state.activeTarget.label },
@@ -1579,9 +1580,15 @@ private fun EqSplineCurveCanvas(
     val linePath = remember { Path() }
     val fillPath = remember { Path() }
     val dashedEffect = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f) }
+    val xsScratch = remember { FloatArray(16) }
+    val ysScratch = remember { FloatArray(16) }
+    val fillGradientColors = remember(accentColor) {
+        listOf(accentColor.copy(alpha = 0.22f), accentColor.copy(alpha = 0.03f))
+    }
+    val fillBrush = remember(fillGradientColors) { Brush.verticalGradient(colors = fillGradientColors) }
 
     Canvas(modifier = modifier) {
-        val count = bands.size.coerceAtLeast(2)
+        val count = bands.size.coerceIn(2, xsScratch.size)
         val w = size.width
         val h = size.height
         val padY = 10.dp.toPx()
@@ -1612,38 +1619,29 @@ private fun EqSplineCurveCanvas(
             pathEffect = dashedEffect
         )
 
-        val xs = FloatArray(count)
-        val ys = FloatArray(count)
         for (i in 0 until count) {
             val g = bands.getOrElse(i) { 0f }.coerceIn(-12f, 12f)
-            xs[i] = colW * (i + 0.5f)
-            ys[i] = midY - (g / 12f) * (usableH * 0.5f)
+            xsScratch[i] = colW * (i + 0.5f)
+            ysScratch[i] = midY - (g / 12f) * (usableH * 0.5f)
         }
 
         linePath.reset()
         fillPath.reset()
-        linePath.moveTo(xs[0], ys[0])
-        fillPath.moveTo(xs[0], midY)
-        fillPath.lineTo(xs[0], ys[0])
+        linePath.moveTo(xsScratch[0], ysScratch[0])
+        fillPath.moveTo(xsScratch[0], midY)
+        fillPath.lineTo(xsScratch[0], ysScratch[0])
 
         for (i in 0 until count - 1) {
-            val midX = (xs[i] + xs[i + 1]) * 0.5f
-            linePath.cubicTo(midX, ys[i], midX, ys[i + 1], xs[i + 1], ys[i + 1])
-            fillPath.cubicTo(midX, ys[i], midX, ys[i + 1], xs[i + 1], ys[i + 1])
+            val midX = (xsScratch[i] + xsScratch[i + 1]) * 0.5f
+            linePath.cubicTo(midX, ysScratch[i], midX, ysScratch[i + 1], xsScratch[i + 1], ysScratch[i + 1])
+            fillPath.cubicTo(midX, ysScratch[i], midX, ysScratch[i + 1], xsScratch[i + 1], ysScratch[i + 1])
         }
-        fillPath.lineTo(xs[count - 1], midY)
+        fillPath.lineTo(xsScratch[count - 1], midY)
         fillPath.close()
 
         drawPath(
             path = fillPath,
-            brush = Brush.verticalGradient(
-                colors = listOf(
-                    accentColor.copy(alpha = 0.22f),
-                    accentColor.copy(alpha = 0.03f)
-                ),
-                startY = padY,
-                endY = h - padY
-            )
+            brush = fillBrush
         )
         drawPath(
             path = linePath,
@@ -1656,12 +1654,12 @@ private fun EqSplineCurveCanvas(
             drawCircle(
                 color = surfaceColor,
                 radius = dotRadius,
-                center = Offset(xs[i], ys[i])
+                center = Offset(xsScratch[i], ysScratch[i])
             )
             drawCircle(
                 color = accentColor,
                 radius = dotRadius,
-                center = Offset(xs[i], ys[i]),
+                center = Offset(xsScratch[i], ysScratch[i]),
                 style = Stroke(width = 1.4.dp.toPx())
             )
         }

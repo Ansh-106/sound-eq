@@ -89,10 +89,11 @@ class PhoneSpeakerManifold5M(private val bankDir: File) : Closeable {
     @Synchronized
     fun lookupCalibration(
         fft7: FloatArray,
-        trackFlavor: String
+        trackFlavor: String,
+        soundSeparationEnabled: Boolean = true
     ): PhoneSpeakerCalibration {
         ensureInitialized()
-        val rdr = reader ?: return fallbackCalibration(trackFlavor)
+        val rdr = reader ?: return fallbackCalibration(trackFlavor, soundSeparationEnabled)
         val t0 = System.nanoTime()
 
         for (i in 0 until 7) {
@@ -172,21 +173,22 @@ class PhoneSpeakerManifold5M(private val bankDir: File) : Closeable {
             trackFlavor == "FPS Esports"
 
         val resolvedMode = when {
+            soundSeparationEnabled -> SpatialRenderMode.CROSSTALK_CANCEL
             isVocalFlavor -> SpatialRenderMode.CROSSTALK_CANCEL
             isWideFlavor || modeFlag == 2 -> SpatialRenderMode.HYBRID_HRTF_XTC
             else -> SpatialRenderMode.CROSSTALK_CANCEL
         }
 
-        val resonanceCut = (resCutRaw + microDelta * 2f).coerceIn(-3.2f, -0.8f)
+        val resonanceCut = (resCutRaw + microDelta * 2f - (if (soundSeparationEnabled) 0.35f else 0f)).coerceIn(-3.2f, -0.8f)
         val upperMidCut = (deHarshDbRaw + microDelta * 2f).coerceIn(-2.6f, -0.6f)
         val deHarshAmt = (deHarshAmtRaw + microDelta).coerceIn(0.62f, 0.92f)
         val subCutoff = subCutoffRaw.coerceIn(128, 140)
         val haasMs = (haasMsRaw + microDelta).coerceIn(0.35f, 1.15f)
-        val safeWidth = (widthRaw + (if (isWideFlavor) 0.04f else -0.02f) + microDelta).coerceIn(1.04f, 1.24f)
+        val safeWidth = (widthRaw + (if (isWideFlavor) 0.04f else -0.02f) + (if (soundSeparationEnabled) 0.04f else 0f) + microDelta).coerceIn(1.04f, 1.24f)
         val safeDepth = (depthRaw + (if (isWideFlavor) 0.04f else -0.02f)).coerceIn(0.24f, 0.44f)
-        val safeRoom = (roomRaw - (if (isVocalFlavor) 0.03f else 0f)).coerceIn(0.12f, 0.24f)
-        val safeMs = (msWidthRaw + microDelta).coerceIn(0.96f, 1.18f)
-        val safeVocal = (vocalFocusRaw + (if (isVocalFlavor) 0.06f else 0f)).coerceIn(0.66f, 0.90f)
+        val safeRoom = (roomRaw - (if (isVocalFlavor || soundSeparationEnabled) 0.03f else 0f)).coerceIn(0.12f, 0.24f)
+        val safeMs = (msWidthRaw + (if (soundSeparationEnabled) 0.04f else 0f) + microDelta).coerceIn(0.96f, 1.18f)
+        val safeVocal = (vocalFocusRaw + (if (isVocalFlavor || soundSeparationEnabled) 0.06f else 0f)).coerceIn(0.66f, 0.90f)
 
         val archName = ARCHETYPES[archIdx].name
         val dtMs = (System.nanoTime() - t0) / 1_000_000.0f
@@ -211,22 +213,25 @@ class PhoneSpeakerManifold5M(private val bankDir: File) : Closeable {
         )
     }
 
-    private fun fallbackCalibration(trackFlavor: String): PhoneSpeakerCalibration {
+    private fun fallbackCalibration(
+        trackFlavor: String,
+        soundSeparationEnabled: Boolean = true
+    ): PhoneSpeakerCalibration {
         val isWide = trackFlavor == "Symphonic 3D" || trackFlavor == "Synth Horizon" || trackFlavor == "Sub-Bass Punch"
         return PhoneSpeakerCalibration(
             manifoldPresetId = 1_048_576,
             profileTitle = "5M Phone-360: Micro-XTC Clean",
-            resonanceCut400To900Db = -1.8f,
+            resonanceCut400To900Db = if (soundSeparationEnabled) -2.4f else -1.8f,
             upperMidDeHarshDb = -1.4f,
             deHarshAmount = 0.76f,
             subMonoCutoffHz = 138,
             microHaasDelayMs = 0.68f,
-            safeSpatialWidth = if (isWide) 1.18f else 1.12f,
+            safeSpatialWidth = if (isWide || soundSeparationEnabled) 1.20f else 1.12f,
             safeSpatialDepth = if (isWide) 0.38f else 0.30f,
-            safeSpatialRoomSize = 0.18f,
-            safeMsImagerWidth = 1.08f,
-            vocalCenterFocus = 0.78f,
-            recommendedSpatialMode = if (isWide) SpatialRenderMode.HYBRID_HRTF_XTC else SpatialRenderMode.CROSSTALK_CANCEL,
+            safeSpatialRoomSize = 0.16f,
+            safeMsImagerWidth = if (soundSeparationEnabled) 1.12f else 1.08f,
+            vocalCenterFocus = if (soundSeparationEnabled) 0.82f else 0.78f,
+            recommendedSpatialMode = if (!soundSeparationEnabled && isWide) SpatialRenderMode.HYBRID_HRTF_XTC else SpatialRenderMode.CROSSTALK_CANCEL,
             clusterId = 0,
             searchTimeMs = 0.1f,
             mappedBytes = mappedBytes
@@ -354,5 +359,21 @@ class PhoneSpeakerManifold5M(private val bankDir: File) : Closeable {
             PhoneSpeakerArchetype("Late-Night Silk Balance", floatArrayOf(0.8f, 0.9f, 0.9f, 0.9f, 0.8f, 0.7f, 0.7f), 1.4f, 1.1f, 0.72f, 132, 0.52f, 1.10f, 0.30f, 0.16f, 1.05f, 0.78f, false),
             PhoneSpeakerArchetype("Esports Crisp Positional", floatArrayOf(0.4f, 0.6f, 0.9f, 1.2f, 1.3f, 1.4f, 1.2f), 2.2f, 1.8f, 0.82f, 136, 0.72f, 1.16f, 0.36f, 0.14f, 1.10f, 0.76f, false)
         )
+
+        /**
+         * Ensures `BINAURAL` (`Binaural HRTF`) automatically switches to `CROSSTALK_CANCEL`
+         * (`Speaker XTC Wide`) on `PHONE_SPEAKER` when AI Access is ON and spatial mode is unlocked.
+         */
+        fun resolvePhoneSpatialMode(
+            currentMode: SpatialRenderMode,
+            aiAccessEnabled: Boolean,
+            userOverrodeSpatial: Boolean = false
+        ): SpatialRenderMode {
+            return if (aiAccessEnabled && !userOverrodeSpatial && currentMode == SpatialRenderMode.BINAURAL) {
+                SpatialRenderMode.CROSSTALK_CANCEL
+            } else {
+                currentMode
+            }
+        }
     }
 }

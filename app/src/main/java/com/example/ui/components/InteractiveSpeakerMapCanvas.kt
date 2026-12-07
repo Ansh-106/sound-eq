@@ -308,6 +308,20 @@ fun InteractiveSpeakerMapCanvas(
             isFakeBoldText = true
         }
     }
+    val objectTagPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = android.graphics.Paint.Align.CENTER
+            isFakeBoldText = true
+        }
+    }
+    // Pre-allocated zero-GC scratch arrays for live decoded sound-object markers (5 roles)
+    val decodedObjX = remember { FloatArray(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.COUNT) }
+    val decodedObjY = remember { FloatArray(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.COUNT) }
+    val decodedObjConf = remember { FloatArray(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.COUNT) }
+    val decodedObjGate = remember { BooleanArray(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.COUNT) }
+    val decodedObjNodeOrd = remember { IntArray(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.COUNT) }
+    val musicObjShortTags = remember { arrayOf("BASS", "VOC", "INST", "AIR", "PAD") }
+    val movieObjShortTags = remember { arrayOf("LFE", "DLG", "SFX", "ATM", "SCR") }
 
     val primaryColor = MaterialTheme.colorScheme.primary
     val primaryContainer = MaterialTheme.colorScheme.primaryContainer
@@ -796,6 +810,49 @@ fun InteractiveSpeakerMapCanvas(
                     radius = 2.2.dp.toPx(),
                     center = focusPt
                 )
+
+                // 6. Live Decoded Sound-Object Position Markers (Music + Movie/Cinema 3D placement)
+                val decoder = StudioAudioRuntime.instrumentDecoder
+                decoder.copyActiveObjectPositionsInto(
+                    outX = decodedObjX,
+                    outY = decodedObjY,
+                    outConf = decodedObjConf,
+                    outGate = decodedObjGate,
+                    outNodeOrd = decodedObjNodeOrd
+                )
+                val tags = if (decoder.isMovieContextActive) movieObjShortTags else musicObjShortTags
+                objectTagPaint.textSize = 7.5.dp.toPx()
+                objectTagPaint.color = onSurfaceColor.toArgbInt()
+                val markerRadius = 4.2.dp.toPx()
+                for (rIdx in 0 until com.example.dsp.InstrumentPositionDecoder.InstrumentRole.COUNT) {
+                    if (!decodedObjGate[rIdx] || decodedObjConf[rIdx] < com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE) {
+                        continue
+                    }
+                    val ox = decodedObjX[rIdx].coerceIn(0.08f, 0.92f) * w
+                    val oy = decodedObjY[rIdx].coerceIn(0.08f, 0.92f) * h
+                    val objPt = Offset(ox, oy)
+                    val markerColor = when (rIdx) {
+                        1 -> emeraldColor // Vocals / Movie Dialogue (Center)
+                        0 -> amberColor   // Sub / Kick / Movie LFE Explosion
+                        else -> primaryColor
+                    }
+                    drawCircle(
+                        color = surfaceColor,
+                        radius = markerRadius + 1.2.dp.toPx(),
+                        center = objPt
+                    )
+                    drawCircle(
+                        color = markerColor,
+                        radius = markerRadius,
+                        center = objPt
+                    )
+                    drawContext.canvas.nativeCanvas.drawText(
+                        tags[rIdx],
+                        ox,
+                        oy - markerRadius - 2.5.dp.toPx(),
+                        objectTagPaint
+                    )
+                }
             }
         }
 

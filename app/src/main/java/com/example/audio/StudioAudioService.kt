@@ -62,13 +62,15 @@ class StudioAudioService : Service() {
     private var lastOrbitTickMs: Long = 0L
     private var isOrbitLoopRunning: Boolean = false
 
+    private var isDeviceCallbackRegistered: Boolean = false
+
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> onScreenStateChanged(false)
                 Intent.ACTION_SCREEN_ON -> onScreenStateChanged(true)
                 AudioManager.ACTION_AUDIO_BECOMING_NOISY,
-                AudioManager.ACTION_HEADSET_PLUG -> refreshDetectedAudioOutput()
+                AudioManager.ACTION_HEADSET_PLUG -> if (!StudioAudioRuntime.isDeviceMonitorActive()) refreshDetectedAudioOutput()
             }
         }
     }
@@ -81,18 +83,24 @@ class StudioAudioService : Service() {
     private val audioEffectSessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
+            if (action == StudioAudioRuntime.ACTION_VOLUME_CHANGED) {
+                StudioAudioRuntime.handleSystemVolumeChanged(applicationContext)
+                return
+            }
             val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, AudioEffect.ERROR)
             if (sessionId <= 0) return
 
             when (action) {
                 AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
                     StudioAudioRuntime.bindAudioSession(sessionId)
+                    telemetryMonitor?.rebindSessionIfNeeded(sessionId)
                     updateNotification(isSleeping = !isScreenInteractive)
                 }
                 AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
                     if (StudioAudioRuntime.activeAudioSessionId.value == sessionId) {
                         // Fall back cleanly to global mix session 0
                         StudioAudioRuntime.bindAudioSession(0)
+                        telemetryMonitor?.rebindSessionIfNeeded(0)
                         updateNotification(isSleeping = !isScreenInteractive)
                     }
                 }
@@ -134,6 +142,7 @@ class StudioAudioService : Service() {
         override fun run() {
             if (!isScreenInteractive) {
                 isOrbitLoopRunning = false
+                StudioAudioRuntime.isOrbitLoopActive = false
                 lastOrbitTickMs = 0L
                 return
             }
@@ -141,9 +150,11 @@ class StudioAudioService : Service() {
             val motion = StudioAudioRuntime.resolveActiveMotionParameters(musicPlaying = musicPlaying)
             if (!motion.shouldMove) {
                 isOrbitLoopRunning = false
+                StudioAudioRuntime.isOrbitLoopActive = false
                 lastOrbitTickMs = 0L
                 return
             }
+            StudioAudioRuntime.isOrbitLoopActive = true
             val now = android.os.SystemClock.uptimeMillis()
             if (now < StudioAudioRuntime.aiTeleportHoldUntilMs) {
                 // Hold crisply at the AI teleport landing vantage point so the jump is clearly heard
@@ -194,8 +205,10 @@ class StudioAudioService : Service() {
         createNotificationChannel()
         registerSystemCallbacks()
         refreshDetectedAudioOutput()
+        StudioAudioRuntime.refreshMusicVolumeRatio(applicationContext)
         StudioAudioRuntime.refreshDolbyAtmosState(applicationContext)
 
+        StudioEqPipeline.setAiAccessEnabled(StudioAudioRuntime.aiAccessEnabled)
         StudioAudioRuntime.applyHardwareProfile(
             profile = StudioAudioRuntime.activeProfileSnapshot,
             effectiveTarget = StudioAudioRuntime.activeEffectiveTarget,
@@ -250,12 +263,16 @@ class StudioAudioService : Service() {
         mainHandler.removeCallbacks(activityPollRunnable)
         mainHandler.removeCallbacks(masterOrbitRunnable)
         isOrbitLoopRunning = false
+        StudioAudioRuntime.isOrbitLoopActive = false
         lastOrbitTickMs = 0L
         telemetryMonitor?.stopAndRelease()
         telemetryMonitor = null
         unregisterSystemCallbacks()
         StudioAudioRuntime.updateServiceRunning(false)
         StudioAudioRuntime.clearLiveMeters()
+        if (!StudioAudioRuntime.isUiForeground.value) {
+            StudioAudioRuntime.releaseHardwareAndBanks()
+        }
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         StudioEqTileService.requestTileUpdate(applicationContext)
     }
@@ -271,6 +288,7 @@ class StudioAudioService : Service() {
         if (!interactive) {
             mainHandler.removeCallbacks(masterOrbitRunnable)
             isOrbitLoopRunning = false
+            StudioAudioRuntime.isOrbitLoopActive = false
             lastOrbitTickMs = 0L
         }
         scheduleOrSuspendPolling()
@@ -278,11 +296,24 @@ class StudioAudioService : Service() {
     }
 
     private fun evaluateTelemetryState(musicActive: Boolean) {
+        val aiTelemetryNeeded = StudioAudioRuntime.aiAccessEnabled &&
+            (StudioAudioRuntime.aiAutoEqActive || StudioAudioRuntime.activeProfileSnapshot.soundSeparationEnabled)
         val needTelemetry = isScreenInteractive && musicActive &&
-            (StudioAudioRuntime.isUiForeground.value || StudioAudioRuntime.aiAutoEqActive)
+            (StudioAudioRuntime.isUiForeground.value || aiTelemetryNeeded)
 
         if (needTelemetry) {
-            telemetryMonitor?.startIfPermitted()
+            val started = telemetryMonitor?.startIfPermitted() ?: false
+            if (!started && StudioAudioRuntime.activeProfileSnapshot.soundSeparationEnabled && !StudioAudioRuntime.activeBypass) {
+                StudioAudioRuntime.instrumentDecoder.applyGenreFallbackWhenSilentZeroAlloc(
+                    soundSeparationMode = StudioAudioRuntime.activeProfileSnapshot.effectiveSoundSeparationMode,
+                    masterX = StudioAudioRuntime.liveMasterX,
+                    masterY = StudioAudioRuntime.liveMasterY
+                )
+                StudioEqPipeline.dispatchSynchronizedFlowTick(
+                    masterX = StudioAudioRuntime.liveMasterX,
+                    masterY = StudioAudioRuntime.liveMasterY
+                )
+            }
         } else {
             telemetryMonitor?.stopAndRelease()
         }
@@ -291,11 +322,13 @@ class StudioAudioService : Service() {
             StudioAudioRuntime.resolveActiveMotionParameters(musicPlaying = musicActive).shouldMove
         if (shouldRunOrbit && !isOrbitLoopRunning) {
             isOrbitLoopRunning = true
+            StudioAudioRuntime.isOrbitLoopActive = true
             lastOrbitTickMs = 0L
             mainHandler.removeCallbacks(masterOrbitRunnable)
             mainHandler.post(masterOrbitRunnable)
         } else if (!shouldRunOrbit && isOrbitLoopRunning) {
             isOrbitLoopRunning = false
+            StudioAudioRuntime.isOrbitLoopActive = false
             lastOrbitTickMs = 0L
             mainHandler.removeCallbacks(masterOrbitRunnable)
         }
@@ -306,6 +339,7 @@ class StudioAudioService : Service() {
         if (!isScreenInteractive) {
             mainHandler.removeCallbacks(masterOrbitRunnable)
             isOrbitLoopRunning = false
+            StudioAudioRuntime.isOrbitLoopActive = false
             lastOrbitTickMs = 0L
             telemetryMonitor?.stopAndRelease()
             return
@@ -334,6 +368,7 @@ class StudioAudioService : Service() {
             val sessionFilter = IntentFilter().apply {
                 addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
                 addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
+                addAction(StudioAudioRuntime.ACTION_VOLUME_CHANGED)
             }
             // Third-party media players broadcast open/close audio effect sessions across processes
             ContextCompat.registerReceiver(
@@ -345,7 +380,10 @@ class StudioAudioService : Service() {
             isSessionReceiverRegistered = true
         }
 
-        audioManager?.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+        if (!StudioAudioRuntime.isDeviceMonitorActive()) {
+            audioManager?.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+            isDeviceCallbackRegistered = true
+        }
         audioManager?.registerAudioPlaybackCallback(audioPlaybackCallback, mainHandler)
     }
 
@@ -358,7 +396,10 @@ class StudioAudioService : Service() {
             runCatching { unregisterReceiver(audioEffectSessionReceiver) }
             isSessionReceiverRegistered = false
         }
-        runCatching { audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback) }
+        if (isDeviceCallbackRegistered) {
+            runCatching { audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback) }
+            isDeviceCallbackRegistered = false
+        }
         runCatching { audioManager?.unregisterAudioPlaybackCallback(audioPlaybackCallback) }
     }
 

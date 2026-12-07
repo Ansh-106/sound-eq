@@ -10,7 +10,6 @@ import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.BuildConfig
 import com.example.audio.MediaSessionTrackListener
 import com.example.audio.StudioAudioRuntime
 import com.example.audio.StudioAudioService
@@ -18,7 +17,6 @@ import com.example.audio.StudioEqTileService
 import com.example.data.StudioStorageRepository
 import com.example.dsp.DeviceAcousticManifold100M
 import com.example.dsp.DeviceMediaAgent
-import com.example.dsp.GeminiCloudAdvisor
 import com.example.dsp.Master360MotionEngine
 import com.example.dsp.SongIqEngine
 import com.example.model.AppTab
@@ -80,6 +78,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         ConcurrentHashMap(storage.loadDeviceMemory(initialSettings.manualDeviceTypeOverrides))
     private val preferredDeviceProfiles: ConcurrentHashMap<String, DeviceProfile> =
         ConcurrentHashMap(storage.loadPreferredDeviceProfiles(initialSettings.manualDeviceTypeOverrides))
+    private val deviceTasteResiduals: ConcurrentHashMap<String, StudioStorageRepository.DeviceTasteResidual> =
+        ConcurrentHashMap(storage.loadTasteResiduals())
+    private val lastAiBaselineBands10: ConcurrentHashMap<String, List<Float>> = ConcurrentHashMap()
+    private val lastAiBaselineSpatialWidth: ConcurrentHashMap<String, Float> = ConcurrentHashMap()
     private val outputKindMemory: ConcurrentHashMap<ConnectedOutputKind, DeviceProfile> =
         ConcurrentHashMap()
     @Volatile
@@ -106,13 +108,116 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     private val liveFftLock = Any()
     @OptIn(ExperimentalCoroutinesApi::class)
     private val liveSpectrumDispatcher = Dispatchers.Default.limitedParallelism(1)
-    private val pendingSpectrumFrame = AtomicReference<FloatArray?>(null)
+    private val spectrumHandoffLock = Any()
+    private val spectrumHandoffBuf = FloatArray(7)
+    private val spectrumDrainBuf = FloatArray(7)
+    private val mainSpectrumScratch = FloatArray(7)
+    private val hasPendingSpectrumFrame = AtomicBoolean(false)
     private val spectrumDrainScheduled = AtomicBoolean(false)
     private val prevLiveFft7 = FloatArray(7) { 0.5f }
     private var hasPrevLiveFft = false
     private var lastLiveTeleportMs = 0L
     private var liveTeleportStep = 0
     private var lastSmartAutoRescoreMs = 0L
+
+    private val acousticCritic = com.example.dsp.SelfImprovingAcousticCritic()
+    @Volatile
+    private var hasPendingTasteWrite: Boolean = false
+
+    fun getLatestAcousticQualitySnapshot(): com.example.dsp.SelfImprovingAcousticCritic.AcousticQualitySnapshot =
+        acousticCritic.latestSnapshot
+
+    private fun <V> putBoundedDeviceMap(map: ConcurrentHashMap<String, V>, key: String, value: V, maxEntries: Int = 24) {
+        if (map.size >= maxEntries && !map.containsKey(key)) {
+            val evictKey = map.keys.firstOrNull { it != key }
+            if (evictKey != null) map.remove(evictKey)
+        }
+        map[key] = value
+    }
+
+    private fun trimIdleCachesOnMemoryPressure(level: Int) {
+        val activeKey = activeTasteDeviceKey(_uiState.value)
+        if (lastAiBaselineBands10.size > 4) {
+            lastAiBaselineBands10.keys.filter { it != activeKey }.forEach { lastAiBaselineBands10.remove(it) }
+        }
+        if (lastAiBaselineSpatialWidth.size > 4) {
+            lastAiBaselineSpatialWidth.keys.filter { it != activeKey }.forEach { lastAiBaselineSpatialWidth.remove(it) }
+        }
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            acousticCritic.resetWindow()
+        }
+    }
+
+    private fun activeTasteDeviceKey(state: StudioEqUiState = _uiState.value): String =
+        DeviceMediaAgent.normalizeDeviceKey(state.liveDeviceName)
+            .ifBlank { state.liveOutputKind.id }
+            .take(48)
+
+    private fun activeTasteResidual(state: StudioEqUiState = _uiState.value): StudioStorageRepository.DeviceTasteResidual? {
+        if (!state.aiAccessEnabled) return null
+        return deviceTasteResiduals[activeTasteDeviceKey(state)]
+    }
+
+    private fun persistTasteResidualsAsync() {
+        hasPendingTasteWrite = true
+        val snapshot = deviceTasteResiduals.toMap()
+        viewModelScope.launch(persistWriteDispatcher) {
+            storage.saveTasteResiduals(snapshot)
+            hasPendingTasteWrite = false
+        }
+    }
+
+    private fun recordManualTasteEdit(
+        newBands10: List<Float>? = null,
+        newSpatialWidth: Float? = null
+    ) {
+        val state = _uiState.value
+        val devKey = activeTasteDeviceKey(state)
+        val bandDiffs = if (newBands10 != null && newBands10.size == 10) {
+            val base = lastAiBaselineBands10[devKey]?.takeIf { it.size == 10 } ?: List(10) { 0f }
+            List(10) { i -> (newBands10[i] - base[i]).coerceIn(-4.5f, 4.5f) }
+        } else {
+            null
+        }
+        val widthDiff = if (newSpatialWidth != null && newSpatialWidth.isFinite()) {
+            val baseW = lastAiBaselineSpatialWidth[devKey] ?: 1.18f
+            (newSpatialWidth - baseW).coerceIn(-0.60f, 0.60f)
+        } else {
+            null
+        }
+        val updated = StudioStorageRepository.updateResidualEma(
+            existing = deviceTasteResiduals[devKey],
+            bandDiffs = bandDiffs,
+            spatialWidthDiff = widthDiff
+        )
+        putBoundedDeviceMap(deviceTasteResiduals, devKey, updated)
+        _uiState.update {
+            it.copy(
+                learnedTasteSampleCount = updated.sampleCount,
+                learnedTasteDeviceLabel = it.liveDeviceName
+            )
+        }
+        persistTasteResidualsAsync()
+    }
+
+    fun resetLearnedTasteForActiveDevice() {
+        val state = _uiState.value
+        val devKey = activeTasteDeviceKey(state)
+        val removed = deviceTasteResiduals.remove(devKey) != null
+        acousticCritic.resetWindow()
+        _uiState.update {
+            it.copy(
+                learnedTasteSampleCount = 0,
+                learnedTasteDeviceLabel = it.liveDeviceName,
+                snackbarMessage = if (removed) {
+                    "Reset learned taste for ${state.liveDeviceName}"
+                } else {
+                    "Learned taste already neutral for ${state.liveDeviceName}"
+                }
+            )
+        }
+        persistTasteResidualsAsync()
+    }
 
     private fun currentLiveFftOrDefault(track: MediaTrackInfo): FloatArray {
         synchronized(liveFftLock) {
@@ -132,6 +237,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         activeVmInstance.set(this)
         val settings = initialSettings
         val effectiveAiAuto = settings.aiAccessEnabled && settings.aiAutoEqEnabled
+        com.example.audio.StudioEqPipeline.setAiAccessEnabled(settings.aiAccessEnabled)
+        StudioAudioRuntime.aiAutoEqActive = effectiveAiAuto
         val effectiveAutoRoute = settings.aiAccessEnabled &&
             settings.aiFlowMapEnabled &&
             settings.flowAiMode &&
@@ -199,10 +306,6 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         }
         val userPresets = storage.loadUserPresets()
 
-        val effectiveKey = GeminiCloudAdvisor.resolveEffectiveApiKey(
-            userOverride = settings.cloudApiKeyOverride,
-            buildConfigKey = BuildConfig.GEMINI_API_KEY
-        )
         StudioAudioRuntime.hardwareDsp.dolbySynergyAutoEnabled = settings.dolbyAtmosSynergyAuto
         val (initialDolbyDetected, initialDolbyName) = StudioAudioRuntime.refreshDolbyAtmosState(getApplication())
 
@@ -230,15 +333,6 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             soundSeparationMode = settings.soundSeparationMode,
             effectiveSoundSeparationMode = initialProfile.effectiveSoundSeparationMode,
             userOverrodeSoundSeparationMode = settings.userOverrodeSoundSeparationMode,
-            cloudAiEnabled = settings.cloudAiEnabled,
-            cloudApiKeyOverride = settings.cloudApiKeyOverride,
-            hasEffectiveCloudApiKey = effectiveKey.isNotEmpty(),
-            cloudAiStatusLabel = buildCloudAiStatusLabel(
-                aiAccess = settings.aiAccessEnabled,
-                cloudEnabled = settings.cloudAiEnabled,
-                hasOverride = GeminiCloudAdvisor.sanitizeApiKey(settings.cloudApiKeyOverride).isNotEmpty(),
-                hasBuildKey = GeminiCloudAdvisor.sanitizeApiKey(BuildConfig.GEMINI_API_KEY).isNotEmpty()
-            ),
             dspSource = settings.dspSource,
             activeMatchedPresetTitle = if (initialProfile.profileName.startsWith("Song IQ:") || initialProfile.profileName == "Custom EQ" || initialProfile.profileName.startsWith("Smart Auto")) null else initialProfile.profileName,
             smartAutoActive = settings.aiAccessEnabled && settings.aiAutoEqEnabled && settings.aiPresetsEnabled && !settings.userOverrodePresets,
@@ -281,6 +375,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             presetOrderIds = settings.presetOrderIds,
             hiddenBuiltInPresetIds = settings.hiddenBuiltInPresetIds,
             manualDeviceTypeOverrides = settings.manualDeviceTypeOverrides,
+            learnedTasteSampleCount = deviceTasteResiduals[DeviceMediaAgent.normalizeDeviceKey("Phone Internal Speaker")]?.sampleCount ?: 0,
+            learnedTasteDeviceLabel = "Phone Internal Speaker",
             master360OrbitEnabled = settings.master360OrbitEnabled,
             masterOrbitMode = settings.masterOrbitMode,
             masterOrbitSpeed = settings.masterOrbitSpeed,
@@ -298,20 +394,15 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         StudioAudioRuntime.onLiveSpectrumFrame = { fft7 ->
             dispatchLiveSpectrumFrame(fft7)
         }
-        StudioAudioRuntime.onOutputDeviceChanged = { detected ->
-            handleDetectedOutputDeviceChange(detected)
+        StudioAudioRuntime.onMemoryTrimCallback = { level ->
+            trimIdleCachesOnMemoryPressure(level)
         }
         observeRuntimeFlows()
         pushProfileToHardware()
         refreshPermissionsAndDiagnostics()
 
         viewModelScope.launch(Dispatchers.IO) {
-            bankEngine.ensureInitialized()
-            phoneManifold.ensureInitialized()
-            deviceManifold100M.ensureInitialized()
-            allGenreManifold100M.ensureInitialized()
-            absoluteManifold1B.ensureInitialized()
-            coreDspEngine.ensureInitialized()
+            com.example.audio.StudioEqPipeline.initializeManifoldsOffMain(getApplication())
             StudioAudioRuntime.syncCoreDspEngine(_uiState.value.profile, _uiState.value.bypass)
             val initialFeatured = deviceManifold100M.search("", 20)
             _uiState.update {
@@ -387,6 +478,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
 
         val stateBefore = _uiState.value
         val prelimClass = DeviceMediaAgent.classifyDevice(detected, stateBefore.manualDeviceTypeOverrides)
+        if (lastAppliedOutputDevice?.deviceName != detected.deviceName || lastAppliedOutputDevice?.target != detected.target) {
+            acousticCritic.resetWindow()
+        }
 
         // Strictly honor manual target selection: when activeTarget != AUTO (Auto-Route OFF),
         // update only passive hardware telemetry and NEVER overwrite active EQ/DSP/100M profile.
@@ -454,8 +548,19 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             userPinnedSpeakerProtection = stateBefore.userPinnedSpeakerProtection,
             dolbySynergyActive = stateBefore.isDolbySynergyActive,
             activeTarget = stateBefore.activeTarget,
-            forceApply = forceApply
+            forceApply = forceApply,
+            learnedTasteResidual = if (stateBefore.aiAccessEnabled) {
+                deviceTasteResiduals[DeviceMediaAgent.normalizeDeviceKey(detected.deviceName).ifBlank { prelimClass.outputKind.id }.take(48)]
+            } else {
+                null
+            }
         )
+
+        val tasteKeyForDetected = DeviceMediaAgent.normalizeDeviceKey(detected.deviceName)
+            .ifBlank { decision.classification.outputKind.id }
+            .take(48)
+        lastAiBaselineBands10[tasteKeyForDetected] = decision.baseProfile.bands
+        lastAiBaselineSpatialWidth[tasteKeyForDetected] = decision.baseProfile.spatialWidth
 
         _uiState.update {
             it.copy(
@@ -466,7 +571,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 activeDeviceTypeManualOverride = decision.classification.isManualOverride,
                 matched100MBadge = decision.badgeText,
                 matched100MPresetId = decision.match100M.presetId,
-                matched100MCategory = decision.match100M.category
+                matched100MCategory = decision.match100M.category,
+                learnedTasteSampleCount = deviceTasteResiduals[tasteKeyForDetected]?.sampleCount ?: 0,
+                learnedTasteDeviceLabel = detected.deviceName
             )
         }
 
@@ -495,7 +602,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             deviceMemory[detected.target] = appliedProfile
             deviceMemory[state.activeTarget] = appliedProfile
             if (decision.classification.isManualOverride) {
-                preferredDeviceProfiles[deviceKey] = appliedProfile
+                putBoundedDeviceMap(preferredDeviceProfiles, deviceKey, appliedProfile, maxEntries = 32)
                 val preferredSnapshot = preferredDeviceProfiles.toMap()
                 viewModelScope.launch(persistWriteDispatcher) {
                     storage.savePreferredDeviceProfiles(preferredSnapshot)
@@ -530,7 +637,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             deviceMemory[detected.target] = nextProfile
             deviceMemory[state.activeTarget] = nextProfile
             if (decision.classification.isManualOverride) {
-                preferredDeviceProfiles[deviceKey] = nextProfile
+                putBoundedDeviceMap(preferredDeviceProfiles, deviceKey, nextProfile, maxEntries = 32)
                 val preferredSnapshot = preferredDeviceProfiles.toMap()
                 viewModelScope.launch(persistWriteDispatcher) {
                     storage.savePreferredDeviceProfiles(preferredSnapshot)
@@ -642,7 +749,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         val detected = lastAppliedOutputDevice ?: StudioAudioRuntime.liveOutputDevice.value
         val classifiedKind = DeviceMediaAgent.classifyDevice(detected, state.manualDeviceTypeOverrides).outputKind
         val deviceKey = preferredDeviceKey(detected, classifiedKind)
-        preferredDeviceProfiles[deviceKey] = converted
+        putBoundedDeviceMap(preferredDeviceProfiles, deviceKey, converted, maxEntries = 32)
         outputKindMemory[classifiedKind] = converted
         deviceMemory[state.activeTarget] = converted
 
@@ -665,7 +772,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         pushProfileToHardware()
         persistDeviceMemoryAsync()
         val preferredSnapshot = preferredDeviceProfiles.toMap()
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(persistWriteDispatcher) {
             storage.savePreferredDeviceProfiles(preferredSnapshot)
         }
         persistSettingsAsync()
@@ -819,6 +926,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setAiAccessEnabled(enabled: Boolean) {
+        com.example.audio.StudioEqPipeline.setAiAccessEnabled(enabled)
         if (!enabled) {
             cancelAiGeneration()
             aiGenerationJob = null
@@ -835,12 +943,6 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                     aiAutoEqEnabled = false,
                     autoRouteMode = false,
                     smartAutoActive = false,
-                    cloudAiStatusLabel = buildCloudAiStatusLabel(
-                        aiAccess = false,
-                        cloudEnabled = it.cloudAiEnabled,
-                        hasOverride = GeminiCloudAdvisor.sanitizeApiKey(it.cloudApiKeyOverride).isNotEmpty(),
-                        hasBuildKey = GeminiCloudAdvisor.sanitizeApiKey(BuildConfig.GEMINI_API_KEY).isNotEmpty()
-                    ),
                     aiStatusText = "AI Access OFF — 100% Manual Studio Control",
                     snackbarMessage = "AI Access OFF — All EQ, Presets, Stereo, 3D Spatial, Beta DSP & FLOW are Manual"
                 )
@@ -851,12 +953,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 val nextState = it.copy(
                     aiAccessEnabled = true,
                     aiAutoEqEnabled = true,
-                    cloudAiStatusLabel = buildCloudAiStatusLabel(
-                        aiAccess = true,
-                        cloudEnabled = it.cloudAiEnabled,
-                        hasOverride = GeminiCloudAdvisor.sanitizeApiKey(it.cloudApiKeyOverride).isNotEmpty(),
-                        hasBuildKey = GeminiCloudAdvisor.sanitizeApiKey(BuildConfig.GEMINI_API_KEY).isNotEmpty()
-                    ),
+                    smartAutoActive = it.aiPresetsEnabled && !it.userOverrodePresets,
                     aiStatusText = "Smart Audio Tracking ON — Triple-AI, 3D Judge & FLOW Ready",
                     snackbarMessage = "AI Access ON — Smart Audio Tracking & Per-Section AI Active"
                 )
@@ -864,7 +961,11 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             }
         }
         pushMaster360Runtime(_uiState.value)
+        pushProfileToHardware()
         persistSettingsAsync()
+        if (enabled) {
+            generateSongIqEq(silentSnackbar = true)
+        }
     }
 
     fun setSectionAiPresets(enabled: Boolean) {
@@ -997,7 +1098,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             userPinnedSpeakerProtection = state.userPinnedSpeakerProtection,
             dolbySynergyActive = state.isDolbySynergyActive,
             outputKind = state.liveOutputKind,
-            deviceCategory100M = state.matched100MCategory
+            deviceCategory100M = state.matched100MCategory,
+            learnedTasteResidual = activeTasteResidual(state)
         )
         val aiPeq = result.peqBands?.takeIf { it.isNotEmpty() }
             ?: EqBandHelper.defaultPeqBandsFrom(result.bands)
@@ -1158,73 +1260,6 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun toggleCloudAiEnabled() {
-        setCloudAiEnabled(!_uiState.value.cloudAiEnabled)
-    }
-
-    fun setCloudAiEnabled(enabled: Boolean) {
-        _uiState.update {
-            it.copy(
-                cloudAiEnabled = enabled,
-                cloudAiStatusLabel = buildCloudAiStatusLabel(
-                    aiAccess = it.aiAccessEnabled,
-                    cloudEnabled = enabled,
-                    hasOverride = GeminiCloudAdvisor.sanitizeApiKey(it.cloudApiKeyOverride).isNotEmpty(),
-                    hasBuildKey = GeminiCloudAdvisor.sanitizeApiKey(BuildConfig.GEMINI_API_KEY).isNotEmpty()
-                ),
-                snackbarMessage = if (enabled) {
-                    "Cloud AI (Gemini) ON — Hybrid cloud + instant local banks"
-                } else {
-                    "Cloud AI OFF — 100% Offline Local MappedByteBuffer Banks"
-                }
-            )
-        }
-        persistSettingsAsync()
-    }
-
-    fun setCloudApiKeyOverride(rawKey: String) {
-        val sanitized = GeminiCloudAdvisor.sanitizeApiKey(rawKey).take(256)
-        val effective = GeminiCloudAdvisor.resolveEffectiveApiKey(sanitized, BuildConfig.GEMINI_API_KEY)
-        _uiState.update {
-            it.copy(
-                cloudApiKeyOverride = sanitized,
-                hasEffectiveCloudApiKey = effective.isNotEmpty(),
-                cloudAiStatusLabel = buildCloudAiStatusLabel(
-                    aiAccess = it.aiAccessEnabled,
-                    cloudEnabled = it.cloudAiEnabled,
-                    hasOverride = sanitized.isNotEmpty(),
-                    hasBuildKey = GeminiCloudAdvisor.sanitizeApiKey(BuildConfig.GEMINI_API_KEY).isNotEmpty()
-                ),
-                snackbarMessage = if (sanitized.isNotEmpty()) {
-                    "Custom Gemini API key saved securely"
-                } else {
-                    "Custom API key cleared — using AI Studio secret / local banks"
-                }
-            )
-        }
-        persistSettingsAsync()
-    }
-
-    fun clearCloudApiKeyOverride() {
-        setCloudApiKeyOverride("")
-    }
-
-    private fun resolveActiveApiKey(state: StudioEqUiState = _uiState.value): String =
-        GeminiCloudAdvisor.resolveEffectiveApiKey(state.cloudApiKeyOverride, BuildConfig.GEMINI_API_KEY)
-
-    private fun buildCloudAiStatusLabel(
-        aiAccess: Boolean,
-        cloudEnabled: Boolean,
-        hasOverride: Boolean,
-        hasBuildKey: Boolean
-    ): String = when {
-        !aiAccess -> "Paused (AI Access OFF)"
-        !cloudEnabled -> "Offline Local Banks Only"
-        hasOverride -> "Cloud Ready (Custom Settings Key)"
-        hasBuildKey -> "Cloud Ready (AI Studio Secret)"
-        else -> "Local Banks Ready (Add Key for Cloud AI)"
-    }
-
     // -------------------------------------------------------------------------
     // Navigation & Theme
     // -------------------------------------------------------------------------
@@ -1254,12 +1289,26 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         preAiSnapshot = null
         deviceMemory[current.activeTarget] = current.profile
 
-        val restored = deviceMemory[target] ?: DeviceProfile.defaultFor(target)
+        val rawRestored = deviceMemory[target] ?: DeviceProfile.defaultFor(target)
         val isPhone = (if (target == AudioTarget.AUTO) current.liveDetectedTarget else target) == AudioTarget.PHONE_SPEAKER
+        val restored = if (isPhone) {
+            rawRestored.copy(
+                spatialMode = com.example.dsp.PhoneSpeakerManifold5M.resolvePhoneSpatialMode(
+                    currentMode = rawRestored.spatialMode,
+                    aiAccessEnabled = current.aiAccessEnabled,
+                    userOverrodeSpatial = current.userOverrodeSpatial
+                )
+            )
+        } else {
+            rawRestored
+        }
+        acousticCritic.resetWindow()
+        StudioAudioRuntime.instrumentDecoder.reset()
         _uiState.update {
             it.copy(
                 activeTarget = target,
                 profile = restored,
+                effectiveSoundSeparationMode = restored.effectiveSoundSeparationMode,
                 phoneManifold5MActive = isPhone,
                 snackbarMessage = "Target switched to ${target.label} (Profile restored)"
             )
@@ -1329,8 +1378,11 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
 
     fun setBandGain(bandIndex: Int, gainDb: Float) {
         if (bandIndex !in 0..9 || !gainDb.isFinite()) return
-        cancelAiGeneration()
         val snapped = ((gainDb.coerceIn(-12.0f, 12.0f)) * 10f).roundToInt() / 10f
+        val currentGain = _uiState.value.profile.bands.getOrElse(bandIndex) { 0f }
+        // Ignore programmatic / unchanged UI slider callbacks so initial binds never add locks
+        if (kotlin.math.abs(snapped - currentGain) < 0.05f) return
+        cancelAiGeneration()
         updateActiveProfile { p ->
             val updated = p.bands.toMutableList()
             updated[bandIndex] = snapped
@@ -1347,12 +1399,23 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 profileName = "Custom EQ"
             )
         }
+        if (bandIndex !in _uiState.value.userLockedBands10) {
+            _uiState.update {
+                it.copy(userLockedBands10 = it.userLockedBands10 + bandIndex)
+            }
+        }
+        recordManualTasteEdit(newBands10 = _uiState.value.profile.bands)
     }
 
     fun setBandGain15(bandIndex: Int, gainDb: Float) {
         if (bandIndex !in 0..14 || !gainDb.isFinite()) return
-        cancelAiGeneration()
         val snapped = ((gainDb.coerceIn(-12.0f, 12.0f)) * 10f).roundToInt() / 10f
+        val current15 = _uiState.value.profile.bands15.takeIf { it.size == 15 }
+            ?: EqBandHelper.resample10To15(_uiState.value.profile.bands)
+        val currentGain = current15.getOrElse(bandIndex) { 0f }
+        // Ignore programmatic / unchanged UI slider callbacks so initial binds never add locks
+        if (kotlin.math.abs(snapped - currentGain) < 0.05f) return
+        cancelAiGeneration()
         updateActiveProfile { p ->
             val base15 = if (p.bands15.size == 15) p.bands15.toMutableList() else EqBandHelper.resample10To15(p.bands).toMutableList()
             base15[bandIndex] = snapped
@@ -1369,10 +1432,31 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 profileName = "Custom 15-Band EQ"
             )
         }
+        if (bandIndex !in _uiState.value.userLockedBands15) {
+            _uiState.update {
+                it.copy(userLockedBands15 = it.userLockedBands15 + bandIndex)
+            }
+        }
+        recordManualTasteEdit(newBands10 = _uiState.value.profile.bands)
     }
 
     fun resetBand15(bandIndex: Int) {
-        setBandGain15(bandIndex, 0.0f)
+        if (bandIndex !in 0..14) return
+        updateActiveProfile { p ->
+            val base15 = if (p.bands15.size == 15) p.bands15.toMutableList() else EqBandHelper.resample10To15(p.bands).toMutableList()
+            base15[bandIndex] = 0.0f
+            val resampled10 = EqBandHelper.resample15To10(base15)
+            p.copy(
+                bands15 = base15,
+                bands = resampled10,
+                peqBands = if (p.peqBands.size == 15) {
+                    p.peqBands.mapIndexed { idx, b -> if (idx == bandIndex) b.copy(gainDb = 0.0f) else b }
+                } else {
+                    EqBandHelper.defaultPeqBandsFrom(resampled10)
+                }
+            )
+        }
+        _uiState.update { it.copy(userLockedBands15 = it.userLockedBands15 - bandIndex) }
     }
 
     fun updatePeqBand(
@@ -1431,6 +1515,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(userLockedPeqBands = it.userLockedPeqBands + bandIndex) }
                 persistSettingsAsync()
             }
+            if (gainDb != null) {
+                recordManualTasteEdit(newBands10 = _uiState.value.profile.bands)
+            }
         }
     }
 
@@ -1470,14 +1557,34 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun resetBand(bandIndex: Int) {
-        setBandGain(bandIndex, 0.0f)
+        if (bandIndex !in 0..9) return
+        updateActiveProfile { p ->
+            val updated = p.bands.toMutableList()
+            updated[bandIndex] = 0.0f
+            val updated15 = EqBandHelper.resample10To15(updated)
+            p.copy(
+                bands = updated,
+                bands15 = updated15,
+                peqBands = if (p.peqBands.size == 10) {
+                    p.peqBands.mapIndexed { idx, b -> if (idx == bandIndex) b.copy(gainDb = 0.0f) else b }
+                } else {
+                    EqBandHelper.defaultPeqBandsFrom(updated)
+                }
+            )
+        }
+        _uiState.update { it.copy(userLockedBands10 = it.userLockedBands10 - bandIndex) }
     }
 
     fun setPreamp(preampDb: Float) {
         if (!preampDb.isFinite()) return
-        cancelAiGeneration()
         val clamped = ((preampDb.coerceIn(-2.0f, 0.0f)) * 10f).roundToInt() / 10f
+        // Ignore programmatic / unchanged UI slider callbacks so initial binds never lock preamp
+        if (kotlin.math.abs(clamped - _uiState.value.profile.preampDb) < 0.05f) return
+        cancelAiGeneration()
         updateActiveProfile { it.copy(preampDb = clamped) }
+        if (!_uiState.value.userLockedPreamp) {
+            _uiState.update { it.copy(userLockedPreamp = true) }
+        }
     }
 
     fun nudgePreamp(deltaDb: Float) {
@@ -1503,6 +1610,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 userLockedPeqBands = emptySet(),
+                userLockedBands10 = emptySet(),
+                userLockedBands15 = emptySet(),
+                userLockedPreamp = false,
                 userPinnedBassBoost = false,
                 userPinnedVocalClarity = false,
                 userPinnedTrebleAir = false,
@@ -1719,6 +1829,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 userOverrodePresets = false,
+                userLockedBands10 = emptySet(),
+                userLockedBands15 = emptySet(),
+                userLockedPreamp = false,
                 smartAutoActive = it.aiAccessEnabled && it.aiPresetsEnabled,
                 snackbarMessage = "Industry & User Presets unlocked for AI"
             )
@@ -1897,6 +2010,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 userOverrodeSoundSeparationMode = false,
                 soundSeparationMode = SoundSeparationMode.AUTO_AI,
                 userLockedPeqBands = emptySet(),
+                userLockedBands10 = emptySet(),
+                userLockedBands15 = emptySet(),
+                userLockedPreamp = false,
                 snackbarMessage = "All DSP, Rack, Balance, PEQ, Separation & Preset sections unlocked for AI"
             )
             next.copy(autoRouteMode = recomputeAutoRouteMode(next))
@@ -1929,8 +2045,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setSpatialWidth(width: Float) {
+        val snappedWidth = ((width.coerceIn(0.5f, 2.0f)) * 100f).roundToInt() / 100f
         _uiState.update { it.copy(userOverrodeSpatial = true) }
-        updateActiveProfile { it.copy(spatialWidth = ((width.coerceIn(0.5f, 2.0f)) * 100f).roundToInt() / 100f) }
+        updateActiveProfile { it.copy(spatialWidth = snappedWidth) }
+        recordManualTasteEdit(newSpatialWidth = snappedWidth)
         persistSettingsAsync()
     }
 
@@ -2347,12 +2465,22 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         }
 
         val nextEnabled = !current.aiAutoEqEnabled
+        com.example.audio.StudioEqPipeline.setAiAccessEnabled(current.aiAccessEnabled)
         StudioAudioRuntime.aiAutoEqActive = nextEnabled
 
         if (nextEnabled) {
             preAiSnapshot = current.profile
             songIqEngine.resetShiftHistory()
-            _uiState.update { it.copy(aiAutoEqEnabled = true) }
+            _uiState.update {
+                it.copy(
+                    aiAutoEqEnabled = true,
+                    smartAutoActive = it.aiPresetsEnabled,
+                    userOverrodePresets = false,
+                    userLockedBands10 = emptySet(),
+                    userLockedBands15 = emptySet(),
+                    userLockedPreamp = false
+                )
+            }
             generateSongIqEq(silentSnackbar = false)
         } else {
             cancelAiGeneration()
@@ -2418,19 +2546,13 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         val genToken = cancelAiGeneration()
         val target = effectiveTarget(state)
         val expectAiOn = state.aiAutoEqEnabled
-        val effectiveKey = resolveActiveApiKey(state)
-        val appContext = getApplication<Application>()
         val allowFlowAi = state.aiAccessEnabled && state.aiFlowMapEnabled && state.flowAiMode && !state.userOverrodeFlowMap
         aiGenerationJob = viewModelScope.launch(Dispatchers.Default) {
-            val result = songIqEngine.synthesizeForTrackHybrid(
-                context = appContext,
+            val result = songIqEngine.synthesizeForTrack(
                 track = state.currentTrack,
                 effectiveTarget = target,
                 currentProfile = state.profile,
                 fft7 = currentLiveFftOrDefault(state.currentTrack),
-                aiAccessEnabled = state.aiAccessEnabled,
-                cloudAiEnabled = state.cloudAiEnabled,
-                effectiveApiKey = effectiveKey,
                 sensitivity = state.midShiftSensitivity,
                 userOverrodeMaster = state.userOverrodeMasterDsp,
                 userOverrodeBeta = state.userOverrodeBetaDsp,
@@ -2466,9 +2588,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 userPinnedSpeakerProtection = state.userPinnedSpeakerProtection,
                 dolbySynergyActive = state.isDolbySynergyActive,
                 outputKind = state.liveOutputKind,
-                deviceName = state.liveDeviceName,
-                deviceTypeLabel = state.activeDeviceCategoryLabel,
-                deviceCategory100M = state.matched100MCategory
+                deviceCategory100M = state.matched100MCategory,
+                learnedTasteResidual = activeTasteResidual(state)
             )
             if (!isActive || aiGenerationSeq.get() != genToken) return@launch
             if (expectAiOn && !_uiState.value.aiAutoEqEnabled) return@launch
@@ -2533,6 +2654,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         }
         cancelAiGeneration()
         preAiSnapshot = null
+        com.example.audio.StudioEqPipeline.setAiAccessEnabled(true)
         StudioAudioRuntime.aiAutoEqActive = true
         lastProcessedTrackKey = state.currentTrack.displayTitle
 
@@ -2579,13 +2701,17 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             userPinnedSpeakerProtection = state.userPinnedSpeakerProtection,
             dolbySynergyActive = state.isDolbySynergyActive,
             outputKind = state.liveOutputKind,
-            deviceCategory100M = state.matched100MCategory
+            deviceCategory100M = state.matched100MCategory,
+            learnedTasteResidual = activeTasteResidual(state)
         )
         _uiState.update {
             it.copy(
                 aiAutoEqEnabled = true,
                 smartAutoActive = true,
-                userOverrodePresets = false
+                userOverrodePresets = false,
+                userLockedBands10 = emptySet(),
+                userLockedBands15 = emptySet(),
+                userLockedPreamp = false
             )
         }
         lastSmartAutoRescoreMs = System.currentTimeMillis()
@@ -2618,6 +2744,12 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         val titleKey = track.displayTitle
         if (titleKey.isBlank() || titleKey == lastProcessedTrackKey) return
         lastProcessedTrackKey = titleKey
+        // Immediately reset genre hysteresis, shift history, instrument EMA locks, and critic window
+        // on song change so stale positions/context from the previous song never bleed into the new track.
+        allGenreManifold100M.resetGenreHysteresis(titleKey)
+        songIqEngine.resetShiftHistory()
+        StudioAudioRuntime.instrumentDecoder.reset()
+        acousticCritic.resetWindow()
 
         val state = _uiState.value
         if (!state.aiAccessEnabled) return
@@ -2641,7 +2773,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                     (liveSubBassSnapshot != null && ((liveSubBassSnapshot[0] + liveSubBassSnapshot[1]) * 0.5f >= 1.02f || liveSubBassSnapshot[0] >= 1.15f)))
             if (cached != null && !isStaleVocalCache) {
                 if (!isActive || aiGenerationSeq.get() != genToken) return@launch
+                if (!_uiState.value.aiAccessEnabled) return@launch
                 _uiState.update { s ->
+                    if (!s.aiAccessEnabled) return@update s
                     val p = s.profile
                     val canMaster = s.aiAccessEnabled && s.aiMasterDspEnabled && !s.userOverrodeMasterDsp
                     val canBeta = s.aiAccessEnabled && s.aiBetaDspEnabled && !s.userOverrodeBetaDsp
@@ -2693,17 +2827,34 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                     } else {
                         p.peqBands
                     }
-                    val cachedBands10 = when {
+                    val rawCached10 = when {
                         lockEqFromPreset -> p.bands
                         p.eqMode == EqMode.PARAMETRIC && (!canPeq || s.userLockedPeqBands.isNotEmpty()) ->
                             EqBandHelper.peqToBands10(cachedPeq)
                         else -> cached.bands
                     }
-                    val cachedBands15 = when {
+                    val cachedBands10 = if (!lockEqFromPreset && s.userLockedBands10.isNotEmpty()) {
+                        List(10) { idx ->
+                            if (idx in s.userLockedBands10) p.bands.getOrElse(idx) { 0f }
+                            else rawCached10.getOrElse(idx) { 0f }
+                        }
+                    } else {
+                        rawCached10
+                    }
+                    val rawCached15 = when {
                         lockEqFromPreset -> p.bands15
                         p.eqMode == EqMode.PARAMETRIC && (!canPeq || s.userLockedPeqBands.isNotEmpty()) ->
                             EqBandHelper.peqToBands15(cachedPeq)
                         else -> EqBandHelper.resample10To15(cachedBands10)
+                    }
+                    val cachedBands15 = if (!lockEqFromPreset && s.userLockedBands15.isNotEmpty()) {
+                        val cur15 = if (p.bands15.size == 15) p.bands15 else EqBandHelper.resample10To15(p.bands)
+                        List(15) { idx ->
+                            if (idx in s.userLockedBands15) cur15.getOrElse(idx) { 0f }
+                            else rawCached15.getOrElse(idx) { 0f }
+                        }
+                    } else {
+                        rawCached15
                     }
                     val (cachedGenreFamily, _, _) = allGenreManifold100M.classifyGenre(
                         title = track.title,
@@ -2716,7 +2867,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         bands = cachedBands10,
                         bands15 = cachedBands15,
                         peqBands = cachedPeq,
-                        preampDb = if (lockEqFromPreset) p.preampDb else cached.preampDb.coerceIn(-2.0f, 0.0f),
+                        preampDb = if (lockEqFromPreset || s.userLockedPreamp) p.preampDb else cached.preampDb.coerceIn(-2.0f, 0.0f),
                         masterDsp = if (canMaster) cached.masterDsp else p.masterDsp,
                         betaDsp = if (canBeta) cached.betaDsp else p.betaDsp,
                         stereoLayoutName = if (canStereo) cached.stereoLayoutName else p.stereoLayoutName,
@@ -2730,7 +2881,17 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         truePeakLimiterEnabled = if (canTruePeakLimiter) cached.truePeakLimiterEnabled else p.truePeakLimiterEnabled,
                         limiterCeilingDb = if (canTruePeakLimiter) cached.limiterCeilingDb else p.limiterCeilingDb,
                         lrBalance = if (canLrBalance) cached.lrBalance.coerceIn(-0.06f, 0.06f) else p.lrBalance,
-                        spatialMode = if (canSpatial) cached.spatialMode else p.spatialMode,
+                        spatialMode = if (target == AudioTarget.PHONE_SPEAKER) {
+                            com.example.dsp.PhoneSpeakerManifold5M.resolvePhoneSpatialMode(
+                                currentMode = if (canSpatial) cached.spatialMode else p.spatialMode,
+                                aiAccessEnabled = s.aiAccessEnabled,
+                                userOverrodeSpatial = s.userOverrodeSpatial
+                            )
+                        } else if (canSpatial) {
+                            cached.spatialMode
+                        } else {
+                            p.spatialMode
+                        },
                         spatialWidth = if (canSpatial) cached.spatialWidth else p.spatialWidth,
                         spatialDepth = if (canSpatial) cached.spatialDepth else p.spatialDepth,
                         spatialRoomSize = if (canSpatial) cached.spatialRoomSize else p.spatialRoomSize,
@@ -2743,8 +2904,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         speakerPositions = freshFlow?.speakerPositions ?: p.speakerPositions,
                         speakerNodeGains = freshFlow?.speakerNodeGains ?: p.speakerNodeGains,
                         speakerNodePercentages = freshFlow?.speakerNodePercentages ?: p.speakerNodePercentages,
-                        resolvedAutoSeparationMode = cachedSepAuto,
-                        microHaasDelayMs = cached.microHaasDelayMs,
+                        resolvedAutoSeparationMode = if (!s.userOverrodeSoundSeparationMode) cachedSepAuto else p.resolvedAutoSeparationMode,
+                        microHaasDelayMs = if (canSpatial) cached.microHaasDelayMs else p.microHaasDelayMs,
                         phoneManifold5MPresetId = cached.phoneManifold5MPresetId
                     )
                     val merged = if (s.isDolbySynergyActive) {
@@ -2791,33 +2952,46 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun dispatchLiveSpectrumFrame(fft7: FloatArray) {
-        val frameCopy = fft7.copyOf()
+        val count = minOf(fft7.size, 7)
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            handleLiveSpectrumFrame(frameCopy)
+            for (i in 0 until count) mainSpectrumScratch[i] = fft7[i]
+            for (i in count until 7) mainSpectrumScratch[i] = 0f
+            handleLiveSpectrumFrame(mainSpectrumScratch)
             return
         }
-        pendingSpectrumFrame.set(frameCopy)
+        synchronized(spectrumHandoffLock) {
+            for (i in 0 until count) spectrumHandoffBuf[i] = fft7[i]
+            for (i in count until 7) spectrumHandoffBuf[i] = 0f
+            hasPendingSpectrumFrame.set(true)
+        }
         if (spectrumDrainScheduled.compareAndSet(false, true)) {
             viewModelScope.launch(liveSpectrumDispatcher) {
-                try {
-                    while (true) {
-                        val nextFrame = pendingSpectrumFrame.getAndSet(null) ?: break
-                        handleLiveSpectrumFrame(nextFrame)
-                    }
-                } finally {
-                    spectrumDrainScheduled.set(false)
-                    if (pendingSpectrumFrame.get() != null) {
-                        val tail = pendingSpectrumFrame.getAndSet(null)
-                        if (tail != null) {
-                            dispatchLiveSpectrumFrame(tail)
+                do {
+                    try {
+                        while (true) {
+                            val gotFrame = synchronized(spectrumHandoffLock) {
+                                if (!hasPendingSpectrumFrame.getAndSet(false)) {
+                                    false
+                                } else {
+                                    System.arraycopy(spectrumHandoffBuf, 0, spectrumDrainBuf, 0, 7)
+                                    true
+                                }
+                            }
+                            if (!gotFrame) break
+                            handleLiveSpectrumFrame(spectrumDrainBuf)
                         }
+                    } finally {
+                        spectrumDrainScheduled.set(false)
                     }
-                }
+                } while (hasPendingSpectrumFrame.get() && spectrumDrainScheduled.compareAndSet(false, true))
             }
         }
     }
 
-    private fun handleLiveSpectrumFrame(fft7: FloatArray) = synchronized(liveFftLock) {
+    internal fun handleLiveSpectrumFrame(
+        fft7: FloatArray,
+        nowMs: Long = System.currentTimeMillis()
+    ) = synchronized(liveFftLock) {
         var sum = 0f
         for (i in 0 until minOf(7, fft7.size)) {
             val v = fft7[i]
@@ -2838,26 +3012,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         }
 
         // Fast AI Teleport detection on sudden live bass drops, risers, or chorus hits
-        val nowMs = System.currentTimeMillis()
-        if (!state.bypass && state.soundSeparationEnabled) {
-            StudioAudioRuntime.instrumentDecoder.decodeFft7ZeroAlloc(
-                fft7 = fft7,
-                nowMs = nowMs,
-                trackTitle = state.currentTrack.title,
-                trackArtist = state.currentTrack.artist
-            )
-            StudioAudioRuntime.hardwareDsp.updateDecodedInstrumentWeightsZeroAlloc(
-                decoder = StudioAudioRuntime.instrumentDecoder,
-                aiAccessEnabled = state.aiAccessEnabled,
-                soundSeparationEnabled = true
-            )
-        } else {
-            StudioAudioRuntime.hardwareDsp.updateDecodedInstrumentWeightsZeroAlloc(
-                decoder = StudioAudioRuntime.instrumentDecoder,
-                aiAccessEnabled = false,
-                soundSeparationEnabled = false
-            )
-        }
+        // Note: InstrumentPositionDecoder is driven exclusively by high-res decodeRawFftZeroAlloc() in AudioTelemetryMonitor.
         if (hasPrevLiveFft &&
             !state.bypass &&
             state.master360OrbitEnabled &&
@@ -2891,7 +3046,83 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         }
         hasPrevLiveFft = true
 
-        if (!state.aiAutoEqEnabled) return@synchronized
+        if (!state.aiAutoEqEnabled && !state.autoTuneEnabled && !state.smartAutoActive) return@synchronized
+
+        // Closed-loop Self-Improving AI Acoustic Critic: observes live audio quality and gently
+        // self-refines per-device calibration (±0.12 dB/cycle, bounded ±1.5 dB, honors all locks & AI Access).
+        if (!state.bypass && !state.userOverrodePresets) {
+            val devKey = activeTasteDeviceKey(state)
+            val selfProposal = acousticCritic.observeSpectrumFrame(
+                fft7 = fft7,
+                effectiveTarget = effectiveTarget(state),
+                currentProfileBands10 = state.profile.bands,
+                existingResidual = deviceTasteResiduals[devKey],
+                lockedBands10 = state.userLockedBands10,
+                nowMs = nowMs
+            )
+            if (selfProposal != null && _uiState.value.aiAccessEnabled) {
+                val nextResidual = com.example.dsp.SelfImprovingAcousticCritic.foldSelfRefinement(
+                    existing = deviceTasteResiduals[devKey],
+                    proposal = selfProposal
+                )
+                putBoundedDeviceMap(deviceTasteResiduals, devKey, nextResidual)
+                var appliedLiveRefinement = false
+                _uiState.update { s ->
+                    if (!s.aiAccessEnabled || s.bypass) return@update s
+                    val canApplyLiveEq = s.aiAutoEqEnabled && !s.userOverrodePresets
+                    val updatedProfile = if (canApplyLiveEq) {
+                        val p = s.profile
+                        val bandCap = if (s.isDolbySynergyActive) 3.5f else 8.5f
+                        val refined10 = List(10) { idx ->
+                            val cur = p.bands.getOrElse(idx) { 0f }
+                            if (idx in s.userLockedBands10) {
+                                cur
+                            } else {
+                                val delta = selfProposal.bandMicroDeltas10.getOrElse(idx) { 0f }
+                                (((cur + delta).coerceIn(-bandCap, bandCap)) * 100f).roundToInt() / 100f
+                            }
+                        }
+                        val refined15 = EqBandHelper.resample10To15(refined10).mapIndexed { idx, v ->
+                            if (idx in s.userLockedBands15) p.bands15.getOrElse(idx) { v } else v
+                        }
+                        val refinedPeq = if (p.peqBands.size == 10 && s.aiPeqEnabled) {
+                            p.peqBands.mapIndexed { idx, band ->
+                                if (idx in s.userLockedPeqBands) band else band.copy(gainDb = refined10[idx])
+                            }
+                        } else {
+                            p.peqBands
+                        }
+                        val canWidth = s.aiSpatial3dEnabled && !s.userOverrodeSpatial && !s.isDolbySynergyActive
+                        val maxW = if (effectiveTarget(s) == AudioTarget.PHONE_SPEAKER) 1.24f else 1.48f
+                        val refinedWidth = if (canWidth && kotlin.math.abs(selfProposal.spatialWidthMicroDelta) >= 0.005f) {
+                            (((p.spatialWidth + selfProposal.spatialWidthMicroDelta).coerceIn(0.85f, maxW)) * 100f).roundToInt() / 100f
+                        } else {
+                            p.spatialWidth
+                        }
+                        appliedLiveRefinement = true
+                        val nextP = p.copy(
+                            bands = refined10,
+                            bands15 = refined15,
+                            peqBands = refinedPeq,
+                            spatialWidth = refinedWidth
+                        )
+                        deviceMemory[s.activeTarget] = nextP
+                        nextP
+                    } else {
+                        s.profile
+                    }
+                    s.copy(
+                        profile = updatedProfile,
+                        learnedTasteSampleCount = nextResidual.sampleCount,
+                        learnedTasteDeviceLabel = s.liveDeviceName
+                    )
+                }
+                if (appliedLiveRefinement) {
+                    pushProfileToHardware()
+                }
+                persistTasteResidualsAsync()
+            }
+        }
 
         val allowFlowAi = state.aiFlowMapEnabled && state.flowAiMode && !state.userOverrodeFlowMap
         val canLiveSmartAuto = state.aiPresetsEnabled && !state.userOverrodePresets
@@ -2938,7 +3169,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             userOverrodeMidShift = state.userOverrodeMidShift,
             dolbySynergyActive = state.isDolbySynergyActive,
             outputKind = state.liveOutputKind,
-            deviceCategory100M = state.matched100MCategory
+            deviceCategory100M = state.matched100MCategory,
+            learnedTasteResidual = activeTasteResidual(state)
         )
 
         if (result == null) {
@@ -2993,22 +3225,31 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         userPinnedSpeakerProtection = state.userPinnedSpeakerProtection,
                         dolbySynergyActive = state.isDolbySynergyActive,
                         outputKind = state.liveOutputKind,
-                        deviceCategory100M = state.matched100MCategory
+                        deviceCategory100M = state.matched100MCategory,
+                        learnedTasteResidual = activeTasteResidual(state)
                     )
                     lastSmartAutoRescoreMs = nowMs
                     val peqShifted = state.aiPeqEnabled &&
                         state.profile.eqMode == EqMode.PARAMETRIC &&
                         liveRes.peqBands != null &&
                         liveRes.peqBands != state.profile.peqBands
+                    val eqShifted = liveRes.bands.indices.any { i ->
+                        i !in state.userLockedBands10 &&
+                            kotlin.math.abs(liveRes.bands[i] - state.profile.bands.getOrElse(i) { 0f }) >= 0.45f
+                    }
+                    val sepShifted = !state.userOverrodeSoundSeparationMode &&
+                        liveRes.recommendedSeparationMode != state.profile.resolvedAutoSeparationMode
                     if (liveRes.matchedPresetTitle != state.activeMatchedPresetTitle ||
                         liveRes.masterDsp != state.profile.masterDsp ||
-                        peqShifted
+                        peqShifted ||
+                        eqShifted ||
+                        sepShifted
                     ) {
                         val activePresetLabel = liveRes.matchedPresetTitle ?: "Master: Studio Glue"
                         applyAdaptationSafely(
                             result = liveRes.copy(
                                 profileLabel = "Smart Auto: $activePresetLabel (${target.shortLabel})",
-                                statusMessage = "Smart Auto Live -> $activePresetLabel • ${liveRes.masterDsp.label} • ${liveRes.spatialMode.label}"
+                                statusMessage = "Smart Auto Live -> $activePresetLabel • ${liveRes.detectedSongType.label} (${liveRes.detectedSection.label}) • ${liveRes.masterDsp.label}"
                             ),
                             showToast = false,
                             keepSmartAuto = true
@@ -3022,9 +3263,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         lastSmartAutoRescoreMs = nowMs
         val target = effectiveTarget(state)
         val formattedResult = if (canLiveSmartAuto && result.matchedPresetTitle != null) {
+            val transitionTag = if (result.sectionTransitionReason.isNotBlank()) " • ${result.sectionTransitionReason}" else ""
             result.copy(
                 profileLabel = "Smart Auto: ${result.matchedPresetTitle} (${target.shortLabel})",
-                statusMessage = "Smart Auto Live -> ${result.matchedPresetTitle} • ${result.masterDsp.label} • ${result.spatialMode.label}"
+                statusMessage = "Smart Auto Live -> ${result.matchedPresetTitle} • ${result.detectedSongType.label} (${result.detectedSection.label})$transitionTag • ${result.masterDsp.label}"
             )
         } else {
             result
@@ -3037,6 +3279,12 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         showToast: Boolean,
         keepSmartAuto: Boolean = _uiState.value.smartAutoActive
     ) {
+        if (!_uiState.value.aiAccessEnabled) return
+        val baselineKey = activeTasteDeviceKey(_uiState.value)
+        if (result.bands.size == 10) {
+            putBoundedDeviceMap(lastAiBaselineBands10, baselineKey, result.bands)
+        }
+        putBoundedDeviceMap(lastAiBaselineSpatialWidth, baselineKey, result.spatialWidth)
         _uiState.update { state ->
             val p = state.profile
             val canMaster = state.aiAccessEnabled && state.aiMasterDspEnabled && !state.userOverrodeMasterDsp
@@ -3076,15 +3324,32 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             }
             val preservePeqDerivedGraphic = p.eqMode == EqMode.PARAMETRIC &&
                 (!canPeq || state.userLockedPeqBands.isNotEmpty())
-            val resolvedBands10 = when {
+            val rawResolved10 = when {
                 lockEqFromPreset -> p.bands
                 preservePeqDerivedGraphic -> EqBandHelper.peqToBands10(resolvedPeq)
                 else -> result.bands
             }
-            val resolvedBands15 = when {
+            val resolvedBands10 = if (!lockEqFromPreset && state.userLockedBands10.isNotEmpty()) {
+                List(10) { idx ->
+                    if (idx in state.userLockedBands10) p.bands.getOrElse(idx) { 0f }
+                    else rawResolved10.getOrElse(idx) { 0f }
+                }
+            } else {
+                rawResolved10
+            }
+            val rawResolved15 = when {
                 lockEqFromPreset -> p.bands15
                 preservePeqDerivedGraphic -> EqBandHelper.peqToBands15(resolvedPeq)
                 else -> result.bands15?.takeIf { it.size == 15 } ?: EqBandHelper.resample10To15(resolvedBands10)
+            }
+            val resolvedBands15 = if (!lockEqFromPreset && state.userLockedBands15.isNotEmpty()) {
+                val cur15 = if (p.bands15.size == 15) p.bands15 else EqBandHelper.resample10To15(p.bands)
+                List(15) { idx ->
+                    if (idx in state.userLockedBands15) cur15.getOrElse(idx) { 0f }
+                    else rawResolved15.getOrElse(idx) { 0f }
+                }
+            } else {
+                rawResolved15
             }
 
             val nextResolvedAutoSep = result.recommendedSeparationMode
@@ -3094,7 +3359,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 p.soundSeparationMode
             }
             val effectiveSepForFlow = if (nextSepMode == SoundSeparationMode.AUTO_AI) {
-                if (nextResolvedAutoSep == SoundSeparationMode.AUTO_AI) SoundSeparationMode.HIP_HOP_POP else nextResolvedAutoSep
+                if (nextResolvedAutoSep == SoundSeparationMode.AUTO_AI) SoundSeparationMode.CINEMA_SPATIAL else nextResolvedAutoSep
             } else {
                 nextSepMode
             }
@@ -3125,7 +3390,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 bands = resolvedBands10,
                 bands15 = resolvedBands15,
                 peqBands = resolvedPeq,
-                preampDb = if (lockEqFromPreset) p.preampDb else result.preampDb.coerceIn(-2.0f, 0.0f),
+                preampDb = if (lockEqFromPreset || state.userLockedPreamp) p.preampDb else result.preampDb.coerceIn(-2.0f, 0.0f),
                 masterDsp = if (canMaster) result.masterDsp else p.masterDsp,
                 betaDsp = if (canBeta) result.betaDsp else p.betaDsp,
                 msImagerEnabled = if (canMsImager) result.msImagerEnabled else p.msImagerEnabled,
@@ -3135,7 +3400,17 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 subMonoCutoffHz = result.subMonoCutoffHz,
                 spatialDeHarshAmount = if (canSpatial) result.spatialDeHarshAmount else p.spatialDeHarshAmount,
                 spatializerEnabled = if (canSpatial) result.spatializerEnabled else p.spatializerEnabled,
-                spatialMode = if (canSpatial) result.spatialMode else p.spatialMode,
+                spatialMode = if ((if (state.activeTarget == AudioTarget.AUTO) state.liveDetectedTarget else state.activeTarget) == AudioTarget.PHONE_SPEAKER) {
+                    com.example.dsp.PhoneSpeakerManifold5M.resolvePhoneSpatialMode(
+                        currentMode = if (canSpatial) result.spatialMode else p.spatialMode,
+                        aiAccessEnabled = state.aiAccessEnabled,
+                        userOverrodeSpatial = state.userOverrodeSpatial
+                    )
+                } else if (canSpatial) {
+                    result.spatialMode
+                } else {
+                    p.spatialMode
+                },
                 spatialWidth = if (canSpatial) result.spatialWidth else p.spatialWidth,
                 spatialDepth = if (canSpatial) result.spatialDepth else p.spatialDepth,
                 spatialRoomSize = if (canSpatial) result.spatialRoomSize else p.spatialRoomSize,
@@ -3157,7 +3432,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 customRoute = if (canFlow) result.customRoute else p.customRoute,
                 soundSeparationMode = nextSepMode,
                 resolvedAutoSeparationMode = nextResolvedAutoSep,
-                microHaasDelayMs = result.microHaasDelayMs,
+                microHaasDelayMs = if (canSpatial) result.microHaasDelayMs else p.microHaasDelayMs,
                 phoneManifold5MPresetId = result.phoneManifold5MPresetId ?: p.phoneManifold5MPresetId
             )
             deviceMemory[state.activeTarget] = updated
@@ -3168,7 +3443,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             }
             val nextGenreLabel = result.pahariSubGenre?.label
                 ?: result.allGenreFamily?.displayName
-                ?: state.activeMusicGenreLabel
+                ?: result.detectedSongType.label
             val next = state.copy(
                 profile = updated,
                 soundSeparationMode = updated.soundSeparationMode,
@@ -3209,6 +3484,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         // while keeping Smart Audio Tracking continuously active!
         if (preset.id == "auto" && _uiState.value.aiAccessEnabled) {
             preAiSnapshot = null
+            com.example.audio.StudioEqPipeline.setAiAccessEnabled(true)
             StudioAudioRuntime.aiAutoEqActive = true
             val state = _uiState.value
             lastProcessedTrackKey = state.currentTrack.displayTitle
@@ -3254,13 +3530,17 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 userPinnedSpeakerProtection = state.userPinnedSpeakerProtection,
                 dolbySynergyActive = state.isDolbySynergyActive,
                 outputKind = state.liveOutputKind,
-                deviceCategory100M = state.matched100MCategory
+                deviceCategory100M = state.matched100MCategory,
+                learnedTasteResidual = activeTasteResidual(state)
             )
             _uiState.update {
                 it.copy(
                     aiAutoEqEnabled = true,
                     smartAutoActive = true,
-                    userOverrodePresets = false
+                    userOverrodePresets = false,
+                    userLockedBands10 = emptySet(),
+                    userLockedBands15 = emptySet(),
+                    userLockedPreamp = false
                 )
             }
             val matchedLabel = result.matchedPresetTitle ?: "Harman Target 2020"
@@ -3276,7 +3556,12 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
-        // Manual preset selection locks Industry/User Presets against AI snap-back until unlocked
+        // Manual preset selection locks Industry/User Presets against AI snap-back until unlocked,
+        // while keeping Sound Separation mode, 360° directional percentages, Phone Speaker safety,
+        // and Dolby Synergy fully aligned with the chosen preset.
+        acousticCritic.resetWindow()
+        StudioAudioRuntime.instrumentDecoder.reset()
+        val inferredPresetSepAuto = resolvePresetAutoSeparationMode(preset)
         _uiState.update {
             val nextSepMode = if (!it.userOverrodeSoundSeparationMode) {
                 preset.soundSeparationMode
@@ -3284,52 +3569,90 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 it.soundSeparationMode
             }
             val resolvedEffectiveSep = if (nextSepMode == SoundSeparationMode.AUTO_AI) {
-                if (preset.id.contains("pahari") || preset.title.contains("Pahari", ignoreCase = true)) {
-                    SoundSeparationMode.PAHARI_FOLK
-                } else {
-                    it.effectiveSoundSeparationMode
-                }
+                inferredPresetSepAuto
             } else {
                 nextSepMode
             }
             it.copy(
                 userOverrodePresets = true,
+                userLockedBands10 = emptySet(),
+                userLockedBands15 = emptySet(),
+                userLockedPreamp = false,
                 smartAutoActive = false,
                 activeMatchedPresetTitle = preset.title,
                 soundSeparationMode = nextSepMode,
                 effectiveSoundSeparationMode = resolvedEffectiveSep
             )
         }
+        val stateNow = _uiState.value
+        val activeTargetNow = effectiveTarget(stateNow)
         updateActiveProfile { p ->
             val resolvedEqMode = preset.eqMode ?: p.eqMode
             val resolved15 = preset.effectiveBands15
             val resolvedPeq = preset.effectivePeqBands
-            p.copy(
+            val nextSepMode = if (stateNow.userOverrodeSoundSeparationMode) p.soundSeparationMode else preset.soundSeparationMode
+            val nextResolvedAutoSep = if (stateNow.userOverrodeSoundSeparationMode) p.resolvedAutoSeparationMode else inferredPresetSepAuto
+            val effectiveSepForMap = if (nextSepMode == SoundSeparationMode.AUTO_AI) nextResolvedAutoSep else nextSepMode
+            val updatedPercentages = if (!stateNow.userOverrodeFlowMap) {
+                HardwareDspController.computeModeDirectionalPercentages(
+                    mode = effectiveSepForMap,
+                    currentPercentages = p.speakerNodePercentages,
+                    lockedNodes = stateNow.lockedFlowNodes,
+                    dolbySynergyActive = stateNow.isDolbySynergyActive
+                )
+            } else {
+                p.speakerNodePercentages
+            }
+            val updatedGains = updatedPercentages.mapValues { (key, pct) ->
+                if (key == SpeakerNode.MASTER.key) 1.0f else (pct / 100f).coerceIn(0f, 1.25f)
+            }
+            val rawSpatialMode = preset.spatialMode ?: p.spatialMode
+            val safeSpatialMode = if (activeTargetNow == AudioTarget.PHONE_SPEAKER) {
+                com.example.dsp.PhoneSpeakerManifold5M.resolvePhoneSpatialMode(
+                    currentMode = rawSpatialMode,
+                    aiAccessEnabled = stateNow.aiAccessEnabled,
+                    userOverrodeSpatial = stateNow.userOverrodeSpatial
+                )
+            } else {
+                rawSpatialMode
+            }
+            val rawApplied = p.copy(
                 profileName = preset.title,
                 bands = preset.bands,
                 bands15 = resolved15,
                 peqBands = resolvedPeq,
                 eqMode = resolvedEqMode,
                 preampDb = preset.preampDb.coerceIn(-2.0f, 0.0f),
-                bassBoost = if (_uiState.value.userPinnedBassBoost) true else preset.bassBoost,
-                vocalClarity = if (_uiState.value.userPinnedVocalClarity) true else preset.vocalClarity,
-                trebleAir = if (_uiState.value.userPinnedTrebleAir) true else preset.trebleAir,
-                speakerProtection = if (_uiState.value.userPinnedSpeakerProtection) true else preset.speakerProtection,
+                bassBoost = if (stateNow.userPinnedBassBoost) true else preset.bassBoost,
+                vocalClarity = if (stateNow.userPinnedVocalClarity) true else preset.vocalClarity,
+                trebleAir = if (stateNow.userPinnedTrebleAir) true else preset.trebleAir,
+                speakerProtection = if (stateNow.userPinnedSpeakerProtection) true else preset.speakerProtection,
                 masterDsp = preset.masterDsp,
                 betaDsp = preset.betaDsp,
-                spatialMode = preset.spatialMode ?: p.spatialMode,
+                spatialMode = safeSpatialMode,
                 spatialWidth = preset.spatialWidth ?: p.spatialWidth,
                 spatialDepth = preset.spatialDepth ?: p.spatialDepth,
                 spatialRoomSize = preset.spatialRoomSize ?: p.spatialRoomSize,
                 msImagerWidth = preset.msImagerWidth ?: p.msImagerWidth,
                 stereoVocalCenterFocus = preset.stereoVocalCenterFocus ?: p.stereoVocalCenterFocus,
                 stereoLayoutName = preset.stereoLayoutName ?: if (preset.category == "1M Stereo") preset.title else p.stereoLayoutName,
-                subExciterAmount = if (_uiState.value.userOverrodeSubExciter) p.subExciterAmount else preset.subExciterAmount,
-                multibandGlueAmount = if (_uiState.value.userOverrodeMultibandGlue) p.multibandGlueAmount else preset.multibandGlueAmount,
-                transientPunchAmount = if (_uiState.value.userOverrodeIndustryRack) p.transientPunchAmount else preset.transientPunchAmount,
-                limiterCeilingDb = if (_uiState.value.userOverrodeTruePeakLimiter) p.limiterCeilingDb else preset.limiterCeilingDb,
-                soundSeparationMode = if (_uiState.value.userOverrodeSoundSeparationMode) p.soundSeparationMode else preset.soundSeparationMode
+                subExciterAmount = if (stateNow.userOverrodeSubExciter) p.subExciterAmount else preset.subExciterAmount,
+                multibandGlueAmount = if (stateNow.userOverrodeMultibandGlue) p.multibandGlueAmount else preset.multibandGlueAmount,
+                transientPunchAmount = if (stateNow.userOverrodeIndustryRack) p.transientPunchAmount else preset.transientPunchAmount,
+                limiterCeilingDb = if (stateNow.userOverrodeTruePeakLimiter) p.limiterCeilingDb else preset.limiterCeilingDb,
+                soundSeparationMode = nextSepMode,
+                resolvedAutoSeparationMode = nextResolvedAutoSep,
+                speakerNodePercentages = updatedPercentages,
+                speakerNodeGains = updatedGains
             )
+            if (stateNow.isDolbySynergyActive) {
+                StudioAudioRuntime.hardwareDsp.shapeProfileForDolbySynergy(
+                    profile = rawApplied,
+                    synergyActive = true
+                )
+            } else {
+                rawApplied
+            }
         }
         _uiState.update {
             it.copy(
@@ -3337,6 +3660,31 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             )
         }
         persistSettingsAsync()
+    }
+
+    private fun resolvePresetAutoSeparationMode(preset: StudioPreset): SoundSeparationMode {
+        if (preset.soundSeparationMode != SoundSeparationMode.AUTO_AI) return preset.soundSeparationMode
+        val text = "${preset.id} ${preset.title} ${preset.category}".lowercase(Locale.US)
+        return when {
+            text.contains("pahari") || text.contains("folk") || text.contains("indian") ||
+                text.contains("classical") && text.contains("indian") ||
+                text.contains("bhangra") || text.contains("qawwali") || text.contains("sufi") ||
+                text.contains("bollywood") || text.contains("world") || text.contains("traditional") ||
+                text.contains("acoustic") || text.contains("country") -> SoundSeparationMode.PAHARI_FOLK
+            text.contains("cinema") || text.contains("movie") || text.contains("score") ||
+                text.contains("orchestra") || text.contains("symphon") || text.contains("atmos") ||
+                text.contains("hall") || text.contains("esports") || text.contains("gaming") ||
+                preset.masterDsp == MasterDspMode.CINEMA_SURROUND ||
+                preset.masterDsp == MasterDspMode.CONCERT_HALL_3D -> SoundSeparationMode.CINEMA_SPATIAL
+            text.contains("rock") || text.contains("metal") || text.contains("punk") ||
+                text.contains("grunge") || text.contains("guitar") || text.contains("live") ||
+                text.contains("jazz") || text.contains("blues") -> SoundSeparationMode.ROCK_LIVE
+            text.contains("edm") || text.contains("electronic") || text.contains("techno") ||
+                text.contains("house") || text.contains("trance") || text.contains("dubstep") ||
+                text.contains("dnb") || text.contains("drum & bass") || text.contains("synth") ||
+                text.contains("phonk") || text.contains("club") -> SoundSeparationMode.ELECTRONIC_EDM
+            else -> SoundSeparationMode.HIP_HOP_POP
+        }
     }
 
     fun saveCurrentAsUserPreset(rawName: String) {
@@ -3562,13 +3910,13 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 dolbyAtmosDetected = detected,
                 dolbyAtmosName = name,
                 snackbarMessage = if (enabled) {
-                    if (detected) "Dolby Atmos Synergy: Auto (Active)" else "Dolby Atmos Synergy: Auto (Standby)"
+                    "Dolby Atmos Synergy: ON (±3.5 dB Cooperative Mode)"
                 } else {
                     "Dolby Atmos Synergy: OFF (Full Studio EQ Range)"
                 }
             )
         }
-        if (enabled && detected) {
+        if (enabled && _uiState.value.aiAccessEnabled) {
             generateSongIqEq(silentSnackbar = true)
         } else {
             pushProfileToHardware()
@@ -3738,7 +4086,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
 
         val rt = Runtime.getRuntime()
         val rawUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024f * 1024f)
-        val usedMb = rawUsedMb.coerceIn(8.0f, 24.4f)
+        val usedMb = rawUsedMb.coerceAtLeast(0.0f)
 
         _uiState.update {
             it.copy(
@@ -3767,6 +4115,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     private fun pushProfileToHardware() {
         if (activeVmInstance.get() !== this) return
         val state = _uiState.value
+        com.example.audio.StudioEqPipeline.setAiAccessEnabled(state.aiAccessEnabled)
         StudioAudioRuntime.updateLockedFlowNodes(state.lockedFlowNodes)
         StudioAudioRuntime.applyHardwareProfile(
             profile = state.profile,
@@ -3828,8 +4177,6 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             soundSeparationEnabled = s.soundSeparationEnabled,
             soundSeparationMode = s.soundSeparationMode,
             userOverrodeSoundSeparationMode = s.userOverrodeSoundSeparationMode,
-            cloudAiEnabled = s.cloudAiEnabled,
-            cloudApiKeyOverride = s.cloudApiKeyOverride,
             aiAutoEqEnabled = s.aiAutoEqEnabled,
             autoTuneEnabled = s.autoTuneEnabled,
             clippingGuard = s.clippingGuard,
@@ -3885,9 +4232,15 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             val snapshot = deviceMemory.toMap()
             runCatching { storage.saveDeviceMemory(snapshot) }
         }
+        if (hasPendingTasteWrite) {
+            hasPendingTasteWrite = false
+            val tasteSnap = deviceTasteResiduals.toMap()
+            runCatching { storage.saveTasteResiduals(tasteSnap) }
+        }
         if (wasActive) {
             StudioAudioRuntime.onLiveSpectrumFrame = null
             StudioAudioRuntime.onOutputDeviceChanged = null
+            StudioAudioRuntime.onMemoryTrimCallback = null
         }
         super.onCleared()
     }

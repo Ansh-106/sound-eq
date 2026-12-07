@@ -85,7 +85,7 @@ class HardwareDspController {
         private set
 
     @Volatile
-    var dolbySynergyAutoEnabled: Boolean = true
+    var dolbySynergyAutoEnabled: Boolean = false
 
     @Volatile
     var simulatedDolbyAtmosOverride: Boolean? = null
@@ -154,6 +154,34 @@ class HardwareDspController {
         private set
 
     @Volatile
+    var postEqPerChannelWriteCount: Int = 0
+        private set
+
+    @Volatile
+    var postEqAllChannelsWriteCount: Int = 0
+        private set
+
+    @Volatile
+    var isCarAudioRoute: Boolean = false
+
+    @Volatile
+    var isBluetoothEarbudsRoute: Boolean = false
+
+    @Volatile
+    var currentMusicVolumeRatio: Float = 0.60f
+
+    @Volatile
+    var lastAppliedLimiterCeilingDb: Float = -0.5f
+        private set
+
+    @Volatile
+    var lastAppliedSpatialMode: SpatialRenderMode = SpatialRenderMode.BINAURAL
+        private set
+
+    internal var postEqChannelWriteHook: ((channelIndex: Int, gains: FloatArray) -> Unit)? = null
+    internal var postEqAllChannelsWriteHook: ((gains: FloatArray) -> Unit)? = null
+
+    @Volatile
     var decodedVocalCenterWeight: Float = 0f
         private set
 
@@ -177,16 +205,40 @@ class HardwareDspController {
     var decodedPadsHarmoniumWeight: Float = 0f
         private set
 
+    @Volatile
+    var decodedPolyphonicDensity: Float = 0f
+        private set
+
+    @Volatile
+    var decodedPercussionPanBiasLr: Float = 0f
+        private set
+
+    @Volatile
+    var decodedPadsPanBiasLr: Float = 0f
+        private set
+
+    @Volatile
+    var decodedMovieContextActive: Boolean = false
+        private set
+
+    @Volatile
+    var lastAppliedForegroundMarginScale: Float = 1.0f
+        private set
+
+    @Volatile
+    var lastAppliedVocalProtectionScale: Float = 1.0f
+        private set
+
     private val scratchNodeWeights = FloatArray(SpeakerNode.entries.size) { 1.0f }
     private val scratchPreCutoffs = FloatArray(15)
     private val scratchPreGains = FloatArray(15)
     private val scratchPreGainsLeft = FloatArray(15)
     private val scratchPreGainsRight = FloatArray(15)
-    private val scratchPostGains = FloatArray(6)
-    private val scratchPostGainsLeft = FloatArray(6)
-    private val scratchPostGainsRight = FloatArray(6)
-    private val lastSlewedPostEqLeft = FloatArray(6)
-    private val lastSlewedPostEqRight = FloatArray(6)
+    private val scratchPostGains = FloatArray(POST_EQ_BAND_COUNT)
+    private val scratchPostGainsLeft = FloatArray(POST_EQ_BAND_COUNT)
+    private val scratchPostGainsRight = FloatArray(POST_EQ_BAND_COUNT)
+    private val lastSlewedPostEqLeft = FloatArray(POST_EQ_BAND_COUNT)
+    private val lastSlewedPostEqRight = FloatArray(POST_EQ_BAND_COUNT)
     private var hasSlewedPostEqState: Boolean = false
 
     val lastAppliedPostEqLeft: FloatArray
@@ -201,8 +253,14 @@ class HardwareDspController {
     val lastAppliedPreEqRight: FloatArray
         get() = scratchPreGainsRight.copyOf(attachedPreEqBandCount.coerceIn(10, 15))
 
+    /**
+     * Dolby Atmos Synergy clamping (`±3.5 dB`, `cueScale`, reduced `maxPanDb`) is ONLY active when
+     * the user explicitly turns `Dolby Atmos Synergy` ON in PRO settings (and not explicitly
+     * overridden to `false` in tests). Passive OEM firmware presence of a Dolby/Dirac library
+     * in `AudioEffect.queryEffects()` NEVER forces Dolby throttling ON.
+     */
     val isDolbySynergyActive: Boolean
-        get() = dolbySynergyAutoEnabled && (simulatedDolbyAtmosOverride ?: lastDetectedDolbyAtmos)
+        get() = dolbySynergyAutoEnabled && (simulatedDolbyAtmosOverride ?: true)
 
     var onControlStatusChanged: ((hasControl: Boolean) -> Unit)? = null
 
@@ -216,7 +274,10 @@ class HardwareDspController {
         }
 
     /**
-     * Non-intrusive detection of active Dolby Atmos / OEM DAP effects and Android 13+ Spatializer.
+     * Non-intrusive check for active Android 13+ Spatializer or test override.
+     * Deliberately does NOT treat passive OEM firmware presence of `dolby|atmos|dap|dirac`
+     * descriptors in `AudioEffect.queryEffects()` as active Dolby Atmos, preventing false-positive
+     * throttling on phones that ship Dolby libraries in firmware while Dolby is turned OFF.
      */
     @Synchronized
     fun detectDolbyAtmosOrSpatializer(context: Context? = null): Pair<Boolean, String> {
@@ -240,23 +301,7 @@ class HardwareDspController {
             }
         }
 
-        val effectMatch = runCatching {
-            val descriptors = AudioEffect.queryEffects() ?: emptyArray()
-            val regex = Regex("dolby|atmos|dap|dirac", RegexOption.IGNORE_CASE)
-            descriptors.firstOrNull { d ->
-                val name = d?.name.orEmpty()
-                val impl = d?.implementor.orEmpty()
-                regex.containsMatchIn(name) || regex.containsMatchIn(impl)
-            }
-        }.getOrNull()
-
-        if (effectMatch != null) {
-            val descName = effectMatch.name?.takeIf { it.isNotBlank() } ?: "Dolby Atmos DAP"
-            lastDetectedDolbyAtmos = true
-            lastDetectedDolbyDescriptor = descName
-            return true to descName
-        }
-
+        // Do NOT auto-trigger Dolby throttling from passive AudioEffect.queryEffects() firmware entries.
         lastDetectedDolbyAtmos = false
         lastDetectedDolbyDescriptor = "None"
         return false to "None"
@@ -351,7 +396,7 @@ class HardwareDspController {
             }
             // Vendor HAL rejected DynamicsProcessing -> seamlessly fall back to native legacy stack!
             vendorHalFallbackOccurred = true
-            Log.i(TAG, "Falling back to native Equalizer+BassBoost+Virtualizer+LoudnessEnhancer")
+            runCatching { Log.i(TAG, "Falling back to native Equalizer+BassBoost+Virtualizer+LoudnessEnhancer") }
         }
 
         val legacyOk = attachLegacyEffects(safeSession)
@@ -370,8 +415,8 @@ class HardwareDspController {
                 safeBands,
                 true,    // 4-Band Multiband Compressor (Sub 20-160Hz, Low-Mid 160-600Hz, Vocal 600-3.5kHz, Air 3.5-16kHz)
                 4,
-                true,    // 6-Band De-Harshed Independent L/R 360° Post-EQ
-                6,
+                true,    // 8-Band Independent L/R 360° & Sound Separation Post-EQ (120..20000 Hz)
+                POST_EQ_BAND_COUNT,
                 true     // True-Peak Limiter (-0.5 dBTP)
             ).build()
 
@@ -384,7 +429,7 @@ class HardwareDspController {
             isAttached = true
             true
         } catch (t: Throwable) {
-            Log.w(TAG, "DynamicsProcessing attach unavailable on session $audioSessionId: ${t.message}")
+            runCatching { Log.w(TAG, "DynamicsProcessing attach unavailable on session $audioSessionId: ${t.message}") }
             isAttached = false
             false
         }
@@ -412,7 +457,7 @@ class HardwareDspController {
             isAttached = true
             true
         } catch (t: Throwable) {
-            Log.w(TAG, "Legacy audio effect stack unavailable on session $audioSessionId: ${t.message}")
+            runCatching { Log.w(TAG, "Legacy audio effect stack unavailable on session $audioSessionId: ${t.message}") }
             release()
             false
         }
@@ -457,6 +502,10 @@ class HardwareDspController {
             decodedBansuriPanBiasLr = 0f
             decodedPercussionAirWeight = 0f
             decodedPadsHarmoniumWeight = 0f
+            decodedPolyphonicDensity = 0f
+            decodedPercussionPanBiasLr = 0f
+            decodedPadsPanBiasLr = 0f
+            decodedMovieContextActive = false
             return
         }
         decodedVocalCenterWeight = decoder.liveVocalCenterWeight.coerceIn(0f, 1f)
@@ -465,6 +514,35 @@ class HardwareDspController {
         decodedBansuriPanBiasLr = decoder.liveBansuriPanBiasLr.coerceIn(-1f, 1f)
         decodedPercussionAirWeight = decoder.livePercussionAirWeight.coerceIn(0f, 1f)
         decodedPadsHarmoniumWeight = decoder.livePadsHarmoniumWeight.coerceIn(0f, 1f)
+        decodedPolyphonicDensity = decoder.livePolyphonicDensity.coerceIn(0f, 1f)
+        decodedPercussionPanBiasLr = decoder.livePercussionPanBiasLr.coerceIn(-1f, 1f)
+        decodedPadsPanBiasLr = decoder.livePadsPanBiasLr.coerceIn(-1f, 1f)
+        decodedMovieContextActive = decoder.isMovieContextActive
+    }
+
+    @Synchronized
+    internal fun setDecodedDenseMixStateForTest(
+        polyphonicDensity: Float,
+        melodyWeight: Float = decodedBansuriMelodyWeight,
+        percussionWeight: Float = decodedPercussionAirWeight,
+        padsWeight: Float = decodedPadsHarmoniumWeight,
+        vocalWeight: Float = decodedVocalCenterWeight,
+        kickWeight: Float = decodedKickDholSubWeight,
+        melodyPanBiasLr: Float = decodedBansuriPanBiasLr,
+        percussionPanBiasLr: Float = decodedPercussionPanBiasLr,
+        padsPanBiasLr: Float = decodedPadsPanBiasLr,
+        movieContextActive: Boolean = decodedMovieContextActive
+    ) {
+        decodedPolyphonicDensity = polyphonicDensity.coerceIn(0f, 1f)
+        decodedBansuriMelodyWeight = melodyWeight.coerceIn(0f, 1f)
+        decodedPercussionAirWeight = percussionWeight.coerceIn(0f, 1f)
+        decodedPadsHarmoniumWeight = padsWeight.coerceIn(0f, 1f)
+        decodedVocalCenterWeight = vocalWeight.coerceIn(0f, 1f)
+        decodedKickDholSubWeight = kickWeight.coerceIn(0f, 1f)
+        decodedBansuriPanBiasLr = melodyPanBiasLr.coerceIn(-1f, 1f)
+        decodedPercussionPanBiasLr = percussionPanBiasLr.coerceIn(-1f, 1f)
+        decodedPadsPanBiasLr = padsPanBiasLr.coerceIn(-1f, 1f)
+        decodedMovieContextActive = movieContextActive
     }
 
     @Synchronized
@@ -529,6 +607,7 @@ class HardwareDspController {
         )
         applyMultiBandSoundSeparationZeroAlloc(
             profile = effectiveProfile,
+            effectiveTarget = effectiveTarget,
             bandCount = safeBands,
             weights = scratchNodeWeights,
             dolbySynergyActive = isDolbySynergyActive,
@@ -543,16 +622,31 @@ class HardwareDspController {
         lastAppliedFlowLrDelta = previewFlowLr
         lastAppliedSubWeight = scratchNodeWeights[SpeakerNode.SUB.ordinal]
         lastAppliedFrontRearBias = computeFrontRearBiasFromWeights(scratchNodeWeights)
+        val previewPreamp = computeSafePreLimiterHeadroomDb(
+            rawPreampDb = effectiveProfile.preampDb,
+            profile = effectiveProfile,
+            effectiveTarget = effectiveTarget,
+            clippingGuard = clippingGuard,
+            bandCount = safeBands
+        )
         val (previewInL, previewInR) = computeConstantPowerChannelInputGains(
-            baseInputGainDb = sanitizeFloat(effectiveProfile.preampDb, -1.0f).coerceIn(-6.0f, 0.0f),
+            baseInputGainDb = previewPreamp,
             lrBalance = sanitizeFloat(effectiveProfile.lrBalance, 0f),
             flowLrDelta = previewFlowLr,
             effectiveTarget = effectiveTarget,
             dolbyActive = isDolbySynergyActive,
-            soundSeparationEnabled = effectiveProfile.soundSeparationEnabled
+            soundSeparationEnabled = effectiveProfile.soundSeparationEnabled,
+            isCarAudio = isCarAudioRoute
         )
         lastAppliedLeftInputGainDb = previewInL
         lastAppliedRightInputGainDb = previewInR
+        lastAppliedSpatialMode = resolveEffectiveSpatialMode(
+            profile = effectiveProfile,
+            effectiveTarget = effectiveTarget
+        )
+        if (!bypass) {
+            recordPostEqPerChannelDispatch()
+        }
 
         if (!isAttached) return
         inPlaceUpdateCount++
@@ -743,6 +837,13 @@ class HardwareDspController {
             } else if (spatialActive && fc in 3500f..5000f && gain > 2.2f) {
                 gain -= deHarsh * 0.75f
             }
+            // Volume-Aware Fletcher-Munson Loudness Contour Layer (0 KB overhead)
+            val isMicroDriver = isPhoneSpeaker || (effectiveTarget == AudioTarget.BLUETOOTH && isBluetoothEarbudsRoute)
+            gain += computeFletcherMunsonOffsetDb(
+                freqHz = fc,
+                volumeRatio = currentMusicVolumeRatio,
+                isMicroDriver = isMicroDriver
+            )
             outGains[i] = gain.coerceIn(-gainCap, gainCap)
         }
     }
@@ -752,16 +853,31 @@ class HardwareDspController {
         effectiveTarget: AudioTarget,
         clippingGuard: Boolean
     ): Float {
-        val preEqBands = buildEffectivePreEqBands(profile, effectiveTarget)
-        val postGains = computePostEqContour(profile, effectiveTarget)
-        var effectivePreamp = sanitizeFloat(profile.preampDb, -1.0f).coerceIn(-6.0f, 0.0f)
-        if (clippingGuard) {
-            var maxBoost = preEqBands.maxOfOrNull { it.second } ?: 0f
-            if (profile.bassBoost) maxBoost = max(maxBoost, 5.0f)
-            if (profile.vocalClarity) maxBoost = max(maxBoost, 3.0f)
-            if (maxBoost + effectivePreamp > 0f) {
-                effectivePreamp = (-maxBoost * 0.42f).coerceIn(-6.0f, 0.0f)
+        val shaped = shapeProfileForDolbySynergy(profile, isDolbySynergyActive)
+        val bandCount = desiredPreEqBandCount(shaped).coerceIn(10, 15)
+        val preEqBands = buildEffectivePreEqBands(shaped, effectiveTarget, bandCount)
+        val effectivePreamp = computeSafePreLimiterHeadroomDb(
+            rawPreampDb = shaped.preampDb,
+            profile = shaped,
+            effectiveTarget = effectiveTarget,
+            clippingGuard = clippingGuard,
+            bandCount = bandCount
+        )
+        // Use true active Post-EQ average (including Sound Separation L/R average) so A/B Bypass matches Active DSP
+        val postAvg = if (shaped.soundSeparationEnabled) {
+            val (postL, postR) = computeSeparatedChannelPostEq(
+                profile = shaped,
+                effectiveTarget = effectiveTarget,
+                dolbySynergyActive = isDolbySynergyActive
+            )
+            var sum = 0f
+            for (i in 0 until minOf(postL.size, postR.size)) {
+                sum += (postL[i] + postR[i]) * 0.5f
             }
+            if (postL.isNotEmpty()) sum / postL.size else 0f
+        } else {
+            val postGains = computePostEqContour(shaped, effectiveTarget)
+            if (postGains.isNotEmpty()) postGains.average().toFloat() else 0f
         }
         // Perceptual mid-weighted average across active Pre-EQ + Post-EQ + MBC gain
         var preWeightedSum = 0f
@@ -776,12 +892,11 @@ class HardwareDspController {
             preWeightTotal += w
         }
         val preAvg = if (preWeightTotal > 0f) preWeightedSum / preWeightTotal else 0f
-        val postAvg = if (postGains.isNotEmpty()) postGains.average().toFloat() else 0f
-        val mbcLift = if (profile.multibandGlueEnabled && profile.multibandGlueAmount > 0.01f) {
-            when (profile.masterDsp) {
+        val mbcLift = if (shaped.multibandGlueEnabled && shaped.multibandGlueAmount > 0.01f) {
+            when (shaped.masterDsp) {
                 MasterDspMode.LATE_NIGHT_LOUDNESS -> 1.8f
                 MasterDspMode.CLUB_PUNCH -> 0.8f
-                else -> sanitizeFloat(profile.multibandGlueAmount, 0.5f) * 0.6f
+                else -> sanitizeFloat(shaped.multibandGlueAmount, 0.5f) * 0.6f
             }
         } else 0f
         val netPerceivedDb = effectivePreamp + (preAvg * 0.55f) + (postAvg * 0.45f) + mbcLift
@@ -818,11 +933,14 @@ class HardwareDspController {
         }
         dp.setMbcAllChannelsTo(mbcOff)
 
-        val postFreqs = floatArrayOf(60f, 180f, 800f, 2500f, 6500f, 14000f)
-        val flatPost = DynamicsProcessing.Eq(true, true, 6)
-        for (i in 0 until 6) {
+        val postFreqs = POST_EQ_CUTOFFS_HZ
+        val flatPost = DynamicsProcessing.Eq(true, true, POST_EQ_BAND_COUNT)
+        for (i in 0 until POST_EQ_BAND_COUNT) {
             flatPost.setBand(i, DynamicsProcessing.EqBand(true, postFreqs[i], 0f))
         }
+        // Only used during explicit bypass; never called when Sound Separation or [FLOW] is active
+        postEqAllChannelsWriteCount++
+        postEqAllChannelsWriteHook?.invoke(FloatArray(POST_EQ_BAND_COUNT))
         dp.setPostEqAllChannelsTo(flatPost)
 
         val safetyLimiter = DynamicsProcessing.Limiter(true, true, 0, 1.0f, 42.0f, 10.0f, -0.2f, 0.0f)
@@ -855,18 +973,15 @@ class HardwareDspController {
             outGains = scratchPreGains
         )
 
-        var effectivePreamp = sanitizeFloat(profile.preampDb, -1.0f).coerceIn(-6.0f, 0.0f)
-        if (clippingGuard) {
-            var maxBoost = 0f
-            for (i in 0 until bandCount) {
-                if (scratchPreGains[i] > maxBoost) maxBoost = scratchPreGains[i]
-            }
-            if (profile.bassBoost) maxBoost = max(maxBoost, 5.0f)
-            if (profile.vocalClarity) maxBoost = max(maxBoost, 3.0f)
-            if (maxBoost + effectivePreamp > 0f) {
-                effectivePreamp = (-maxBoost * 0.42f).coerceIn(-6.0f, 0.0f)
-            }
-        }
+        val effectivePreamp = computeSafePreLimiterHeadroomDb(
+            rawPreampDb = profile.preampDb,
+            profile = profile,
+            effectiveTarget = effectiveTarget,
+            clippingGuard = clippingGuard,
+            bandCount = bandCount
+        )
+        val volRatio = sanitizeFloat(currentMusicVolumeRatio, 0.60f).coerceIn(0f, 1f)
+        val isMicroDriver = isPhoneSpeaker || (effectiveTarget == AudioTarget.BLUETOOTH && isBluetoothEarbudsRoute)
 
         val flowLrDelta = computeFlowLrDeltaFromWeights(scratchNodeWeights)
         lastAppliedFlowLrDelta = flowLrDelta
@@ -879,10 +994,14 @@ class HardwareDspController {
             flowLrDelta = flowLrDelta,
             effectiveTarget = effectiveTarget,
             dolbyActive = isDolbySynergyActive,
-            soundSeparationEnabled = profile.soundSeparationEnabled
+            soundSeparationEnabled = profile.soundSeparationEnabled,
+            isCarAudio = isCarAudioRoute
         )
         lastAppliedLeftInputGainDb = leftInputGainDb
         lastAppliedRightInputGainDb = rightInputGainDb
+        if (!dp.enabled) {
+            dp.enabled = true
+        }
         dp.setInputGainbyChannel(0, leftInputGainDb)
         dp.setInputGainbyChannel(1, rightInputGainDb)
 
@@ -898,6 +1017,7 @@ class HardwareDspController {
         )
         applyMultiBandSoundSeparationZeroAlloc(
             profile = profile,
+            effectiveTarget = effectiveTarget,
             bandCount = bandCount,
             weights = scratchNodeWeights,
             dolbySynergyActive = isDolbySynergyActive,
@@ -909,22 +1029,14 @@ class HardwareDspController {
             applySlew = false
         )
 
-        if (profile.soundSeparationEnabled) {
-            val preEqL = DynamicsProcessing.Eq(true, true, bandCount)
-            val preEqR = DynamicsProcessing.Eq(true, true, bandCount)
-            for (i in 0 until bandCount) {
-                preEqL.setBand(i, DynamicsProcessing.EqBand(true, scratchPreCutoffs[i], scratchPreGainsLeft[i]))
-                preEqR.setBand(i, DynamicsProcessing.EqBand(true, scratchPreCutoffs[i], scratchPreGainsRight[i]))
-            }
-            dp.setPreEqByChannelIndex(0, preEqL)
-            dp.setPreEqByChannelIndex(1, preEqR)
-        } else {
-            val preEq = DynamicsProcessing.Eq(true, true, bandCount)
-            for (i in 0 until bandCount) {
-                preEq.setBand(i, DynamicsProcessing.EqBand(true, scratchPreCutoffs[i], scratchPreGainsLeft[i]))
-            }
-            dp.setPreEqAllChannelsTo(preEq)
+        // Keep Pre-EQ strictly symmetric for the user's 10/15-Band/PEQ tone curve so the
+        // 4-band MBC & Limiter never compress away L/R Sound Separation. All L/R separation
+        // happens post-MBC in independent Post-EQ channels (0 = Left, 1 = Right).
+        val preEq = DynamicsProcessing.Eq(true, true, bandCount)
+        for (i in 0 until bandCount) {
+            preEq.setBand(i, DynamicsProcessing.EqBand(true, scratchPreCutoffs[i], scratchPreGainsLeft[i]))
         }
+        dp.setPreEqAllChannelsTo(preEq)
 
         // 4-Band Multiband Compressor (MBC) Separation:
         // Band 0 (20–160 Hz): 12 ms attack / 90 ms release / 2.2:1 ratio (tight sub-bass)
@@ -992,22 +1104,22 @@ class HardwareDspController {
         dp.setMbcAllChannelsTo(mbc)
 
         // Independent Left (ch 0) & Right (ch 1) Post-EQ always applied for real L/R spatial imaging
-        val postEqL = DynamicsProcessing.Eq(true, true, 6)
-        val postEqR = DynamicsProcessing.Eq(true, true, 6)
-        for (i in 0 until 6) {
-            postEqL.setBand(i, DynamicsProcessing.EqBand(true, POST_EQ_CUTOFFS_HZ[i], scratchPostGainsLeft[i]))
-            postEqR.setBand(i, DynamicsProcessing.EqBand(true, POST_EQ_CUTOFFS_HZ[i], scratchPostGainsRight[i]))
-        }
-        dp.setPostEqByChannelIndex(0, postEqL)
-        dp.setPostEqByChannelIndex(1, postEqR)
+        // NEVER call setPostEqAllChannelsTo when active — it flattens L/R Sound Separation.
+        dispatchIndependentPostEqToHardware(dp)
 
-        // True-Peak Limiter guardrail: tighten ceiling slightly when wide 360° + exciter are active
+        // True-Peak Limiter guardrail: tighten ceiling slightly when wide 360° + exciter or high-volume (> 85%) are active
         val rawCeiling = sanitizeFloat(profile.limiterCeilingDb, -0.5f).coerceIn(-2.0f, -0.1f)
-        val safeCeiling = if (spatialActive && (profile.trebleAir || profile.subExciterEnabled)) {
+        var safeCeiling = if (spatialActive && (profile.trebleAir || profile.subExciterEnabled)) {
             min(rawCeiling, -0.5f)
         } else {
             rawCeiling
         }
+        if (volRatio > 0.85f) {
+            val highFactor = ((volRatio - 0.85f) / 0.15f).coerceIn(0f, 1f)
+            val highCeiling = if (isMicroDriver) -0.5f - 0.6f * highFactor else -0.5f - 0.35f * highFactor
+            safeCeiling = min(safeCeiling, highCeiling).coerceIn(-2.0f, -0.1f)
+        }
+        lastAppliedLimiterCeilingDb = safeCeiling
         val limiter = DynamicsProcessing.Limiter(
             true,
             profile.truePeakLimiterEnabled,
@@ -1022,9 +1134,15 @@ class HardwareDspController {
     }
 
     /**
-     * Computes the 6-band Post-EQ contour (60 Hz, 180 Hz, 800 Hz, 2.5 kHz, 6.5 kHz, 14 kHz)
-     * with 360° phase-coherent sub-bass anchoring (< 140 Hz), device-aware Haas/reflection
-     * clamping, and upper-mid/sibilance de-harshing (2.5–6.5 kHz).
+     * Computes the 8-band Post-EQ contour with true Android upper-edge cutoffs:
+     * - Band 0 (`120 Hz` -> `0–120 Hz`): Sub / Kick / Dhol (centered, mono-tight)
+     * - Band 1 (`220 Hz` -> `120–220 Hz`): Warm Bass Body (centered, untouched by mud carve)
+     * - Band 2 (`360 Hz` -> `220–360 Hz`): Mud Carve Pocket (`-2.0 dB` when Sound Separation is ON)
+     * - Band 3 (`1100 Hz` -> `360–1100 Hz`): Vocal Core (dead-center `L == R`)
+     * - Band 4 (`2800 Hz` -> `1100–2800 Hz`): Lead Melody / Instruments
+     * - Band 5 (`5500 Hz` -> `2800–5500 Hz`): Upper Melody / Flute / Guitar / Synth
+     * - Band 6 (`10000 Hz` -> `5500–10000 Hz`): Percussion / Hi-Hats / Jhanjhar
+     * - Band 7 (`20000 Hz` -> `10000–20000 Hz`): Upper Air & Shimmer
      */
     internal fun computePostEqContour(
         profile: DeviceProfile,
@@ -1063,48 +1181,48 @@ class HardwareDspController {
         val deHarsh = sanitizeFloat(profile.spatialDeHarshAmount, 0.60f).coerceIn(0f, 1f)
         val vocalFocus = sanitizeFloat(profile.stereoVocalCenterFocus, 0.68f).coerceIn(0f, 1f)
 
-        // 1. Master DSP contour
+        // 1. Master DSP contour mapped across the 8 upper-edge bands
         when (profile.masterDsp) {
             MasterDspMode.STUDIO_GLUE -> {
-                outGains[0] += 0.65f; outGains[1] += 0.35f; outGains[3] += 0.45f; outGains[5] += 0.45f
+                outGains[0] += 0.65f; outGains[1] += 0.35f; outGains[4] += 0.40f; outGains[5] += 0.25f; outGains[7] += 0.45f
             }
             MasterDspMode.CLUB_PUNCH -> {
-                outGains[0] += 2.0f; outGains[1] += 0.9f; outGains[2] -= 0.5f; outGains[4] += 0.55f
+                outGains[0] += 2.0f; outGains[1] += 0.9f; outGains[2] -= 0.4f; outGains[3] -= 0.35f; outGains[6] += 0.55f
             }
             MasterDspMode.CONCERT_HALL_3D -> {
-                outGains[0] += 0.65f; outGains[2] += 0.35f; outGains[3] += 0.55f; outGains[4] += 0.65f; outGains[5] += 1.15f
+                outGains[0] += 0.65f; outGains[3] += 0.35f; outGains[4] += 0.50f; outGains[5] += 0.45f; outGains[6] += 0.65f; outGains[7] += 1.15f
             }
             MasterDspMode.VOCAL_CLARITY -> {
-                outGains[1] -= 1.15f; outGains[2] += 0.95f; outGains[3] += 1.55f; outGains[4] += 0.45f
+                outGains[2] -= 1.05f; outGains[3] += 0.95f; outGains[4] += 1.40f; outGains[5] += 0.55f; outGains[6] += 0.35f
             }
             MasterDspMode.REFERENCE_LINEAR -> Unit
             MasterDspMode.CINEMA_SURROUND -> {
-                outGains[0] += 1.85f; outGains[1] -= 0.45f; outGains[3] += 1.05f; outGains[5] += 0.95f
+                outGains[0] += 1.85f; outGains[2] -= 0.45f; outGains[4] += 0.95f; outGains[5] += 0.45f; outGains[7] += 0.95f
             }
             MasterDspMode.LATE_NIGHT_LOUDNESS -> {
-                outGains[0] += 1.60f; outGains[3] += 0.95f; outGains[4] += 0.85f; outGains[5] += 1.40f
+                outGains[0] += 1.60f; outGains[1] += 0.45f; outGains[4] += 0.85f; outGains[5] += 0.65f; outGains[6] += 0.85f; outGains[7] += 1.40f
             }
         }
 
         // 2. Beta DSP contour (de-harshed so 360 Micro-Haas & Vocal Air never sound metallic)
         when (profile.betaDsp) {
             BetaDspMode.BINAURAL_HRTF_3D -> {
-                outGains[0] += 0.25f; outGains[2] += 0.30f; outGains[3] += 0.35f; outGains[5] += 0.55f
+                outGains[0] += 0.25f; outGains[3] += 0.30f; outGains[4] += 0.30f; outGains[7] += 0.55f
             }
             BetaDspMode.ANALOG_TUBE_WARMTH -> {
-                outGains[0] += 0.45f; outGains[1] += 0.95f; outGains[2] += 0.55f; outGains[4] -= 0.35f; outGains[5] -= 0.30f
+                outGains[0] += 0.45f; outGains[1] += 0.95f; outGains[2] += 0.35f; outGains[3] += 0.45f; outGains[6] -= 0.35f; outGains[7] -= 0.30f
             }
             BetaDspMode.VOCAL_AIR_EXCITER -> {
-                outGains[2] += 0.45f; outGains[3] += 0.55f; outGains[4] += 0.45f; outGains[5] += 1.45f
+                outGains[3] += 0.45f; outGains[4] += 0.50f; outGains[5] += 0.45f; outGains[6] += 0.45f; outGains[7] += 1.45f
             }
             BetaDspMode.DYNAMIC_PHASE_BASS -> {
-                outGains[0] += 1.65f; outGains[1] += 0.75f; outGains[2] -= 0.25f
+                outGains[0] += 1.65f; outGains[1] += 0.80f; outGains[2] -= 0.25f
             }
             BetaDspMode.MICRO_HAAS_360 -> {
-                outGains[0] += 0.40f; outGains[1] -= 0.30f; outGains[2] += 0.55f; outGains[4] += 0.30f; outGains[5] += 0.95f
+                outGains[0] += 0.40f; outGains[2] -= 0.30f; outGains[3] += 0.50f; outGains[6] += 0.30f; outGains[7] += 0.95f
             }
             BetaDspMode.ADAPTIVE_TRANSIENT_PUNCH -> {
-                outGains[0] += 0.85f; outGains[3] += 0.75f; outGains[4] += 0.80f
+                outGains[0] += 0.85f; outGains[4] += 0.70f; outGains[5] += 0.55f; outGains[6] += 0.80f
             }
         }
 
@@ -1130,50 +1248,56 @@ class HardwareDspController {
             val microHaasFactor = (sanitizeFloat(profile.microHaasDelayMs, 0.68f).coerceIn(0.35f, 1.15f) / 1.15f)
 
             val wideDelta = ((effectiveWidth - 1.0f) * (0.65f + surroundAlloc * 0.45f)).coerceIn(0f, 0.55f)
-            // Keep sub-bass (60 Hz) mono-anchored (<140 Hz) weighted by live SUB proximity
+            // Keep sub-bass (0–120 Hz) mono-anchored weighted by live SUB proximity
             outGains[0] += wideDelta * 0.50f + (subAlloc - 0.68f) * (if (isPhoneSpeaker) 0.90f else 1.35f) * synergyScale
-            // Clean 180 Hz low-mid reflection build-up
-            outGains[1] -= effectiveRoom * 0.65f
-            // Anchor vocal center body at 800 Hz
-            outGains[2] += (vocalFocus - 0.5f).coerceIn(0f, 0.45f) * 0.75f + effectiveDepth * 0.25f
-            if (isPhoneSpeaker) {
-                outGains[2] -= 0.95f + (microHaasFactor * 0.25f)
+            // Clean 220–360 Hz low-mid reflection build-up without touching warm bass body (120–220 Hz)
+            outGains[2] -= effectiveRoom * 0.65f
+            // Anchor vocal core (360–1100 Hz)
+            outGains[3] += (vocalFocus - 0.5f).coerceIn(0f, 0.45f) * 0.75f + effectiveDepth * 0.25f
+            if (isPhoneSpeaker && !profile.soundSeparationEnabled) {
+                outGains[3] -= 0.95f + (microHaasFactor * 0.25f)
             }
 
+            val resolvedSpatialMode = resolveEffectiveSpatialMode(profile, effectiveTarget)
             when {
-                profile.spatialMode == SpatialRenderMode.HYBRID_HRTF_XTC -> {
-                    outGains[3] -= deHarsh * (if (isPhoneSpeaker) 0.58f else 0.36f)
-                    outGains[4] += (wideDelta * 0.28f) - (deHarsh * (if (isPhoneSpeaker) 0.72f else 0.50f))
-                    outGains[5] += wideDelta * (if (isPhoneSpeaker) 0.62f else 0.82f)
+                resolvedSpatialMode == SpatialRenderMode.HYBRID_HRTF_XTC -> {
+                    outGains[4] -= deHarsh * (if (isPhoneSpeaker) 0.52f else 0.32f)
+                    outGains[5] -= deHarsh * (if (isPhoneSpeaker) 0.58f else 0.36f)
+                    outGains[6] += (wideDelta * 0.28f) - (deHarsh * (if (isPhoneSpeaker) 0.72f else 0.50f))
+                    outGains[7] += wideDelta * (if (isPhoneSpeaker) 0.62f else 0.82f)
                 }
-                profile.spatialMode == SpatialRenderMode.CROSSTALK_CANCEL || isPhoneSpeaker -> {
-                    outGains[3] -= deHarsh * (if (isPhoneSpeaker) 0.60f else 0.40f)
-                    outGains[4] -= deHarsh * (if (isPhoneSpeaker) 0.75f else 0.55f)
-                    outGains[5] += wideDelta * 0.52f
+                resolvedSpatialMode == SpatialRenderMode.CROSSTALK_CANCEL || isPhoneSpeaker -> {
+                    outGains[4] -= deHarsh * (if (isPhoneSpeaker) 0.55f else 0.36f)
+                    outGains[5] -= deHarsh * (if (isPhoneSpeaker) 0.60f else 0.40f)
+                    outGains[6] -= deHarsh * (if (isPhoneSpeaker) 0.75f else 0.55f)
+                    outGains[7] += wideDelta * 0.52f
                 }
                 else -> {
-                    outGains[3] -= deHarsh * 0.25f
-                    outGains[4] += (wideDelta * 0.45f) - (deHarsh * 0.45f)
-                    outGains[5] += wideDelta * 0.75f
+                    outGains[4] -= deHarsh * 0.22f
+                    outGains[5] -= deHarsh * 0.28f
+                    outGains[6] += (wideDelta * 0.45f) - (deHarsh * 0.45f)
+                    outGains[7] += wideDelta * 0.75f
                 }
             }
         } else {
             outGains[0] += (subAlloc - 0.68f) * (if (isPhoneSpeaker) 0.75f else 1.10f) * synergyScale
         }
 
-        // Front (FL/C/FR) vs Rear (BL/BR) depth shaping on Post-EQ presence/air vs warm surround depth
+        // Front (FL/C/FR) vs Rear (BL/BR) depth shaping on Post-EQ presence/air vs warm surround body
         if (abs(frontRearBias) > 0.01f) {
             if (frontRearBias > 0f) {
                 outGains[1] -= frontRearBias * 0.45f * synergyScale
-                outGains[3] += frontRearBias * 0.85f * synergyScale
-                outGains[4] += frontRearBias * 0.42f * synergyScale
-                outGains[5] += frontRearBias * 0.95f * synergyScale
+                outGains[4] += frontRearBias * 0.85f * synergyScale
+                outGains[5] += frontRearBias * 0.75f * synergyScale
+                outGains[6] += frontRearBias * 0.50f * synergyScale
+                outGains[7] += frontRearBias * 0.95f * synergyScale
             } else {
                 val rearPull = -frontRearBias
                 outGains[1] += rearPull * 1.15f * synergyScale
-                outGains[3] -= rearPull * 0.90f * synergyScale
-                outGains[4] -= rearPull * 1.05f * synergyScale
-                outGains[5] -= rearPull * 0.80f * synergyScale
+                outGains[4] -= rearPull * 0.90f * synergyScale
+                outGains[5] -= rearPull * 1.00f * synergyScale
+                outGains[6] -= rearPull * 1.05f * synergyScale
+                outGains[7] -= rearPull * 0.85f * synergyScale
             }
         }
 
@@ -1182,17 +1306,21 @@ class HardwareDspController {
             val msDelta = (sanitizeFloat(profile.msImagerWidth, 1.0f).coerceIn(0.6f, maxMs) - 1.0f)
                 .coerceIn(-0.4f, 0.5f)
             outGains[0] += msDelta * 0.30f
-            outGains[3] += msDelta * 0.28f
-            outGains[5] += msDelta * 0.45f
+            outGains[4] += msDelta * 0.25f
+            outGains[5] += msDelta * 0.22f
+            outGains[7] += msDelta * 0.45f
         }
 
-        // 4. Upper-mid / sibilance guardrail: prevent stacked 2.5 kHz / 6.5 kHz harshness
+        // 4. Upper-mid / sibilance guardrail: prevent stacked 2.8–10 kHz harshness
         val maxUpperMid = 2.2f - (deHarsh * 0.65f)
-        if (outGains[3] > maxUpperMid) {
-            outGains[3] = maxUpperMid + (outGains[3] - maxUpperMid) * 0.25f
+        if (outGains[4] > maxUpperMid) {
+            outGains[4] = maxUpperMid + (outGains[4] - maxUpperMid) * 0.25f
         }
-        if (outGains[4] > maxUpperMid - 0.2f) {
-            outGains[4] = (maxUpperMid - 0.2f) + (outGains[4] - (maxUpperMid - 0.2f)) * 0.20f
+        if (outGains[5] > maxUpperMid - 0.1f) {
+            outGains[5] = (maxUpperMid - 0.1f) + (outGains[5] - (maxUpperMid - 0.1f)) * 0.22f
+        }
+        if (outGains[6] > maxUpperMid - 0.2f) {
+            outGains[6] = (maxUpperMid - 0.2f) + (outGains[6] - (maxUpperMid - 0.2f)) * 0.20f
         }
 
         for (i in outGains.indices) {
@@ -1371,13 +1499,20 @@ class HardwareDspController {
         clippingGuard: Boolean
     ) {
         if (bypass) return
+        val prevMasterX = liveMasterX
+        val prevMasterY = liveMasterY
         val safeX = if (masterX.isFinite()) masterX.coerceIn(0.08f, 0.92f) else 0.50f
         val safeY = if (masterY.isFinite()) masterY.coerceIn(0.08f, 0.92f) else 0.50f
+        val jumpDist = kotlin.math.hypot(safeX - prevMasterX, safeY - prevMasterY)
         liveMasterX = safeX
         liveMasterY = safeY
 
+        val dolbyActive = isDolbySynergyActive
+        val effectiveProfile = shapeProfileForDolbySynergy(profile, dolbyActive)
+        val bandCount = attachedPreEqBandCount.coerceIn(10, 15)
+
         Master360MotionEngine.fillLiveProximityWeightsZeroAlloc(
-            profile = profile,
+            profile = effectiveProfile,
             masterX = safeX,
             masterY = safeY,
             lockedNodes = activeLockedFlowNodes,
@@ -1390,17 +1525,15 @@ class HardwareDspController {
         lastAppliedSubWeight = subWeight
         lastAppliedFrontRearBias = frontRearBias
 
-        val anchor = profile.speakerPositions[SpeakerNode.MASTER.key]
+        val anchor = effectiveProfile.speakerPositions[SpeakerNode.MASTER.key]
         val cues = Master360MotionEngine.computeSurroundCues(
             masterX = safeX,
             masterY = safeY,
             anchor = anchor ?: SpeakerCoordinate(0.50f, 0.50f)
         )
-        val dolbyActive = isDolbySynergyActive
-        val bandCount = attachedPreEqBandCount.coerceIn(10, 15)
 
         fillEffectivePreEqIntoScratch(
-            profile = profile,
+            profile = effectiveProfile,
             effectiveTarget = effectiveTarget,
             safeCount = bandCount,
             weights = scratchNodeWeights,
@@ -1409,22 +1542,130 @@ class HardwareDspController {
             outGains = scratchPreGains
         )
         fillPostEqContourIntoScratch(
-            profile = profile,
+            profile = effectiveProfile,
             effectiveTarget = effectiveTarget,
             weights = scratchNodeWeights,
             dolbySynergyActive = dolbyActive,
             outGains = scratchPostGains
         )
+        // Slew smoothly on small continuous 12.5 Hz motion ticks; snap cleanly on large drags/teleports
+        val shouldSlew = jumpDist < 0.14f
         applyMultiBandSoundSeparationZeroAlloc(
-            profile = profile,
+            profile = effectiveProfile,
+            effectiveTarget = effectiveTarget,
             bandCount = bandCount,
             weights = scratchNodeWeights,
             dolbySynergyActive = dolbyActive,
             cues = cues,
-            applySlew = true
+            applySlew = shouldSlew
         )
 
-        var effectivePreamp = sanitizeFloat(profile.preampDb, -1.0f).coerceIn(-6.0f, 0.0f)
+        val effectivePreamp = computeSafePreLimiterHeadroomDb(
+            rawPreampDb = effectiveProfile.preampDb,
+            profile = effectiveProfile,
+            effectiveTarget = effectiveTarget,
+            clippingGuard = clippingGuard,
+            bandCount = bandCount
+        )
+
+        val combinedFlowLr = (flowLrDelta + cues.lrPanOffset * 0.55f).coerceIn(-1.0f, 1.0f)
+        val (leftInDb, rightInDb) = computeConstantPowerChannelInputGains(
+            baseInputGainDb = effectivePreamp,
+            lrBalance = sanitizeFloat(effectiveProfile.lrBalance, 0f),
+            flowLrDelta = combinedFlowLr,
+            effectiveTarget = effectiveTarget,
+            dolbyActive = dolbyActive,
+            soundSeparationEnabled = effectiveProfile.soundSeparationEnabled,
+            isCarAudio = isCarAudioRoute
+        )
+        lastAppliedLeftInputGainDb = leftInDb
+        lastAppliedRightInputGainDb = rightInDb
+        lastAppliedSpatialMode = resolveEffectiveSpatialMode(effectiveProfile, effectiveTarget)
+        recordPostEqPerChannelDispatch()
+
+        val dp = dynamicsProcessing ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+
+        try {
+            if (!dp.enabled) {
+                dp.enabled = true
+            }
+            dp.setInputGainbyChannel(0, leftInDb)
+            dp.setInputGainbyChannel(1, rightInDb)
+
+            // Keep Pre-EQ strictly symmetric for the user's tone curve; NEVER split L/R in Pre-EQ.
+            val preEq = DynamicsProcessing.Eq(true, true, bandCount)
+            for (i in 0 until bandCount) {
+                preEq.setBand(i, DynamicsProcessing.EqBand(true, scratchPreCutoffs[i], scratchPreGainsLeft[i]))
+            }
+            dp.setPreEqAllChannelsTo(preEq)
+
+            // Always apply independent Left (ch 0) & Right (ch 1) Post-EQ after the 4-band MBC
+            // so Sound Separation & 360° imaging are never compressed back together.
+            dispatchIndependentPostEqToHardware(dp)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Master 360° live surround update skipped: ${t.message}")
+        }
+    }
+
+    private fun recordPostEqPerChannelDispatch() {
+        postEqPerChannelWriteCount += 2
+        postEqChannelWriteHook?.let { hook ->
+            hook.invoke(0, scratchPostGainsLeft.copyOf())
+            hook.invoke(1, scratchPostGainsRight.copyOf())
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.P)
+    private fun dispatchIndependentPostEqToHardware(dp: DynamicsProcessing) {
+        if (!dp.enabled) {
+            dp.enabled = true
+        }
+        val postEqL = DynamicsProcessing.Eq(true, true, POST_EQ_BAND_COUNT)
+        val postEqR = DynamicsProcessing.Eq(true, true, POST_EQ_BAND_COUNT)
+        for (i in 0 until POST_EQ_BAND_COUNT) {
+            postEqL.setBand(i, DynamicsProcessing.EqBand(true, POST_EQ_CUTOFFS_HZ[i], scratchPostGainsLeft[i]))
+            postEqR.setBand(i, DynamicsProcessing.EqBand(true, POST_EQ_CUTOFFS_HZ[i], scratchPostGainsRight[i]))
+        }
+        dp.setPostEqByChannelIndex(0, postEqL)
+        dp.setPostEqByChannelIndex(1, postEqR)
+    }
+
+    /**
+     * Resolves the effective spatial render mode for hardware DSP:
+     * Automatically switches `BINAURAL` (`Binaural HRTF`) to `CROSSTALK_CANCEL` (`Speaker XTC Wide`)
+     * on `PHONE_SPEAKER` whenever AI Access is ON.
+     */
+    internal fun resolveEffectiveSpatialMode(
+        profile: DeviceProfile,
+        effectiveTarget: AudioTarget,
+        aiAccessEnabled: Boolean = com.example.audio.StudioAudioRuntime.aiAccessEnabled
+    ): SpatialRenderMode {
+        return if (effectiveTarget == AudioTarget.PHONE_SPEAKER &&
+            aiAccessEnabled &&
+            profile.spatialMode == SpatialRenderMode.BINAURAL
+        ) {
+            SpatialRenderMode.CROSSTALK_CANCEL
+        } else {
+            profile.spatialMode
+        }
+    }
+
+    /**
+     * Computes pre-limiter input headroom (dB) before channel panning:
+     * - Reserves `-2.2 dB` when Sound Separation is ON so `±3.0..±3.8 dB` Post-EQ L/R peaks never slam
+     *   the `10:1` True-Peak Limiter (`linkGroup = 0`) and collapse stereo contrast.
+     * - Tightens headroom automatically above `85%` system volume (especially on micro-drivers).
+     */
+    internal fun computeSafePreLimiterHeadroomDb(
+        rawPreampDb: Float,
+        profile: DeviceProfile,
+        effectiveTarget: AudioTarget,
+        clippingGuard: Boolean,
+        bandCount: Int = attachedPreEqBandCount.coerceIn(10, 15)
+    ): Float {
+        val isPhoneSpeaker = effectiveTarget == AudioTarget.PHONE_SPEAKER
+        var effectivePreamp = sanitizeFloat(rawPreampDb, -1.0f).coerceIn(-6.0f, 0.0f)
         if (clippingGuard) {
             var maxBoost = 0f
             for (i in 0 until bandCount) {
@@ -1432,66 +1673,40 @@ class HardwareDspController {
             }
             if (profile.bassBoost) maxBoost = max(maxBoost, 5.0f)
             if (profile.vocalClarity) maxBoost = max(maxBoost, 3.0f)
+            if (profile.trebleAir) maxBoost = max(maxBoost, 3.0f)
+            if (profile.masterDsp == MasterDspMode.CLUB_PUNCH && profile.bassBoost && profile.subExciterEnabled) {
+                maxBoost = max(maxBoost, 6.2f)
+            }
             if (maxBoost + effectivePreamp > 0f) {
                 effectivePreamp = (-maxBoost * 0.42f).coerceIn(-6.0f, 0.0f)
             }
         }
-
-        val combinedFlowLr = (flowLrDelta + cues.lrPanOffset * 0.35f).coerceIn(-1.0f, 1.0f)
-        val (leftInDb, rightInDb) = computeConstantPowerChannelInputGains(
-            baseInputGainDb = effectivePreamp,
-            lrBalance = sanitizeFloat(profile.lrBalance, 0f),
-            flowLrDelta = combinedFlowLr,
-            effectiveTarget = effectiveTarget,
-            dolbyActive = dolbyActive,
-            soundSeparationEnabled = profile.soundSeparationEnabled
-        )
-        lastAppliedLeftInputGainDb = leftInDb
-        lastAppliedRightInputGainDb = rightInDb
-
-        val dp = dynamicsProcessing ?: return
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
-
-        try {
-            dp.setInputGainbyChannel(0, leftInDb)
-            dp.setInputGainbyChannel(1, rightInDb)
-
-            if (profile.soundSeparationEnabled) {
-                val preEqL = DynamicsProcessing.Eq(true, true, bandCount)
-                val preEqR = DynamicsProcessing.Eq(true, true, bandCount)
-                for (i in 0 until bandCount) {
-                    preEqL.setBand(i, DynamicsProcessing.EqBand(true, scratchPreCutoffs[i], scratchPreGainsLeft[i]))
-                    preEqR.setBand(i, DynamicsProcessing.EqBand(true, scratchPreCutoffs[i], scratchPreGainsRight[i]))
-                }
-                dp.setPreEqByChannelIndex(0, preEqL)
-                dp.setPreEqByChannelIndex(1, preEqR)
-            } else {
-                val preEq = DynamicsProcessing.Eq(true, true, bandCount)
-                for (i in 0 until bandCount) {
-                    preEq.setBand(i, DynamicsProcessing.EqBand(true, scratchPreCutoffs[i], scratchPreGainsLeft[i]))
-                }
-                dp.setPreEqAllChannelsTo(preEq)
-            }
-
-            // Always apply independent Left (ch 0) & Right (ch 1) Post-EQ for real 360° L/R imaging
-            val postEqL = DynamicsProcessing.Eq(true, true, 6)
-            val postEqR = DynamicsProcessing.Eq(true, true, 6)
-            for (i in 0 until 6) {
-                postEqL.setBand(i, DynamicsProcessing.EqBand(true, POST_EQ_CUTOFFS_HZ[i], scratchPostGainsLeft[i]))
-                postEqR.setBand(i, DynamicsProcessing.EqBand(true, POST_EQ_CUTOFFS_HZ[i], scratchPostGainsRight[i]))
-            }
-            dp.setPostEqByChannelIndex(0, postEqL)
-            dp.setPostEqByChannelIndex(1, postEqR)
-        } catch (t: Throwable) {
-            Log.w(TAG, "Master 360° live surround update skipped: ${t.message}")
+        if (profile.soundSeparationEnabled && effectivePreamp > SOUND_SEPARATION_HEADROOM_DB) {
+            effectivePreamp = SOUND_SEPARATION_HEADROOM_DB
         }
+        val volRatio = sanitizeFloat(currentMusicVolumeRatio, 0.60f).coerceIn(0f, 1f)
+        val isMicroDriver = isPhoneSpeaker || (effectiveTarget == AudioTarget.BLUETOOTH && isBluetoothEarbudsRoute)
+        if (volRatio > 0.85f) {
+            val highFactor = ((volRatio - 0.85f) / 0.15f).coerceIn(0f, 1f)
+            val highVolPreampCap = when {
+                profile.soundSeparationEnabled && isMicroDriver -> SOUND_SEPARATION_HEADROOM_DB - 1.0f * highFactor
+                profile.soundSeparationEnabled -> SOUND_SEPARATION_HEADROOM_DB - 0.6f * highFactor
+                isMicroDriver -> -1.2f - 0.8f * highFactor
+                else -> -1.0f - 0.5f * highFactor
+            }
+            if (effectivePreamp > highVolPreampCap) {
+                effectivePreamp = highVolPreampCap.coerceIn(-6.0f, 0.0f)
+            }
+        }
+        return effectivePreamp
     }
 
     /**
      * Constant-power Left (`ch 0`) and Right (`ch 1`) input gain panning across `setInputGainbyChannel`.
      * - Prevents perceived volume drops when `MASTER` moves off-center.
-     * - Caps pan spread at `±1.2 dB` on `PHONE_SPEAKER` and up to `±2.8 dB` on Headphones/BT/Wired.
-     * - Scales conservatively when Dolby Atmos Synergy is active.
+     * - Allows up to `±3.5 dB` constant-power panning on Headphones/BT/Wired, `±2.4 dB` on
+     *   `PHONE_SPEAKER` when `soundSeparationEnabled == true` (`±1.5 dB` when OFF), and `±1.5 dB`
+     *   cap on `CAR_AUDIO` and under Dolby Atmos Synergy.
      */
     internal fun computeConstantPowerChannelInputGains(
         baseInputGainDb: Float,
@@ -1499,38 +1714,40 @@ class HardwareDspController {
         flowLrDelta: Float,
         effectiveTarget: AudioTarget,
         dolbyActive: Boolean,
-        soundSeparationEnabled: Boolean = true
+        soundSeparationEnabled: Boolean = true,
+        isCarAudio: Boolean = isCarAudioRoute
     ): Pair<Float, Float> {
         val maxPanDb = when {
-            effectiveTarget == AudioTarget.PHONE_SPEAKER -> 1.2f
-            dolbyActive -> 1.5f
-            else -> 2.8f
+            isCarAudio || dolbyActive -> 1.5f
+            effectiveTarget == AudioTarget.PHONE_SPEAKER -> if (soundSeparationEnabled) 2.4f else 1.5f
+            else -> 3.5f
         }
-        val sepScale = if (soundSeparationEnabled) 0.72f else 1.0f
-        val panNorm = (sanitizeFloat(lrBalance, 0f) * 0.75f + sanitizeFloat(flowLrDelta, 0f) * sepScale)
+        val flowWeight = if (soundSeparationEnabled) 1.0f else 0.90f
+        val panNorm = (sanitizeFloat(lrBalance, 0f) * 0.85f + sanitizeFloat(flowLrDelta, 0f) * flowWeight)
             .coerceIn(-1.0f, 1.0f)
-        // Constant-power law: boost closer ear slightly while attenuating opposite ear symmetrically
-        // so total RMS energy (L^2 + R^2) remains constant with zero perceived volume dip.
+        // Constant-power law: boost closer ear while attenuating opposite ear symmetrically
+        // so total RMS energy (L^2 + R^2) stays constant with zero volume dip.
         val halfOffsetDb = panNorm * maxPanDb
-        val energyCompDb = -0.18f * abs(panNorm) * (maxPanDb / 2.8f)
-        val leftDb = (baseInputGainDb - halfOffsetDb + energyCompDb).coerceIn(-9.0f, 0.0f)
-        val rightDb = (baseInputGainDb + halfOffsetDb + energyCompDb).coerceIn(-9.0f, 0.0f)
+        val energyCompDb = -0.18f * abs(panNorm) * (maxPanDb / 3.5f)
+        val leftDb = (baseInputGainDb - halfOffsetDb + energyCompDb).coerceIn(-9.0f, 2.0f)
+        val rightDb = (baseInputGainDb + halfOffsetDb + energyCompDb).coerceIn(-9.0f, 2.0f)
         return leftDb to rightDb
     }
 
     /**
      * Zero-allocation 4-zone Multi-Band Sound Separation + True Front/Rear Pinna Positioning across
-     * independent Left (`ch 0`) and Right (`ch 1`) Post-EQ & Pre-EQ channels:
-     * 1. **Vocals (`C` — Center, `300 Hz – 1.0 kHz` core):** Strictly symmetric (`L == R`) so singing stays rock-solid center.
-     * 2. **Dhol / Bass (`SUB`, `BL`, `BR`, `20 – 160 Hz`):** Symmetric phase-coherent sub-bass proximity (`+0.0 to +2.4 dB`)
-     *    + studio-grade subtractive mud-pocket carving (`-1.5 to -2.2 dB` at `240–340 Hz`) when Sound Separation is ON.
-     * 3. **Instruments / Melody (`FL`, `FR`, `L`, `R`, `1.0 – 5.5 kHz`):** Complementary asymmetric L/R Post-EQ panning (`±1.5 to ±2.8 dB`).
-     * 4. **Percussion / Shimmer / Air (`SL`, `SR`, `7 – 16 kHz`):** Wide air dispersion (`±1.2 dB` scaled by `SL`/`SR`).
-     * 5. **Front vs. Rear Pinna Shadowing:** Front (`C`/`FL`/`FR`) lifts `2.5–4.5 kHz` (`+1.5 dB`) & `8–12 kHz` (`+1.0 dB`);
-     *    Rear (`BL`/`BR`) applies `-2.2 dB` roll-off above `6.5 kHz`, `-1.5 dB` notch at `3.2 kHz`, and `+1.0 dB` warm body at `180–280 Hz`.
+     * independent Left (`ch 0`) and Right (`ch 1`) **Post-EQ** channels ONLY (after 4-band MBC):
+     * 1. **Mud Carve (Both Channels, `220–320 Hz`):** `-2.2 dB` so bass and vocals separate cleanly.
+     * 2. **Vocals (`C` — `350 Hz–3.0 kHz`):** Centered equally on L & R (`+1.8 dB` presence, `L == R`).
+     * 3. **Bass / Dhol (`SUB` — `35–140 Hz`):** Centered mono-tight (`+2.2 dB`, `L == R`; high-pass cut `> 75 Hz` on `PHONE_SPEAKER`).
+     * 4. **Melody / Flute / Synths (`INST` — `1.0–5.5 kHz`):** Strong complementary L/R Post-EQ contrast
+     *    (`+3.0 dB` active side, `-3.0 dB` opposite side; clamped to `±3.5 dB` only when Dolby Atmos Synergy is ON).
+     * 5. **Percussion / Hi-Hats / Jhanjhar (`AIR` — `6.5–16 kHz`):** Opposite complementary L/R tilt
+     *    (`+2.4 dB` / `-2.0 dB`) so percussion opens wide outside the center vocals.
      */
     private fun applyMultiBandSoundSeparationZeroAlloc(
         profile: DeviceProfile,
+        effectiveTarget: AudioTarget = AudioTarget.BLUETOOTH,
         bandCount: Int,
         weights: FloatArray,
         dolbySynergyActive: Boolean,
@@ -1540,33 +1757,43 @@ class HardwareDspController {
         val preCap = if (dolbySynergyActive) 3.5f else 12.0f
         val postCap = if (dolbySynergyActive) 3.5f else 6.0f
         val cueScale = if (dolbySynergyActive) 0.58f else 1.0f
+        val isPhoneSpeaker = effectiveTarget == AudioTarget.PHONE_SPEAKER
 
         val frontRearBias = computeFrontRearBiasFromWeights(weights)
         val frontPull = frontRearBias.coerceAtLeast(0f) / 0.75f
         val rearPull = (-frontRearBias).coerceAtLeast(0f) / 0.75f
         val subWeight = weights[SpeakerNode.SUB.ordinal].coerceIn(0f, 1.35f)
-        val subProximityDb = ((subWeight - 0.55f).coerceIn(0f, 0.80f) / 0.80f * 2.4f) * cueScale
+        val subProximityDb = ((subWeight - 0.55f).coerceIn(0f, 0.80f) / 0.80f * 1.4f) * cueScale
 
-        // Studio-grade subtractive mud-pocket carving (-1.5 to -2.2 dB at 240–340 Hz) when Sound Separation is ON
+        val isDenseMix = profile.soundSeparationEnabled && decodedPolyphonicDensity > DENSE_MIX_DENSITY_THRESHOLD
+
+        // Mud Carve Pocket (Band 2: 220–360 Hz ONLY — NEVER Band 0 or Band 1):
+        // - PHONE_SPEAKER: deep box-resonance mud carve (-3.2 dB normal, -3.6 dB when polyphonicDensity > 0.65f)
+        // - Headphones/BT/Wired/Car: -2.0 dB normal, deepened to -2.6 dB when polyphonicDensity > 0.65f
+        val baseMudDb = if (isPhoneSpeaker) {
+            if (isDenseMix) -3.60f else -3.20f
+        } else {
+            if (isDenseMix) -2.60f else -2.00f
+        }
         val mudCarveDb = if (profile.soundSeparationEnabled) {
-            val sepIntensity = profile.effectiveSoundSeparationMode.vocalScale.coerceIn(0.85f, 1.30f)
-            val rawCarve = -(1.55f + (sepIntensity - 0.85f) * 1.44f).coerceIn(1.50f, 2.20f)
-            rawCarve * (if (dolbySynergyActive) 0.75f else 1.0f)
+            baseMudDb * (if (dolbySynergyActive) 0.75f else 1.0f)
         } else {
             0f
         }
         lastAppliedMudCarveDb = mudCarveDb
 
-        // Base 6-band Post-EQ contour (60 Hz, 260 Hz, 800 Hz, 2500 Hz, 6500 Hz, 14000 Hz)
+        // Base 8-band Post-EQ contour (120, 220, 360, 1100, 2800, 5500, 10000, 20000 Hz upper edges)
         // with true Front vs Rear psychoacoustic pinna shadowing & SUB proximity
-        for (i in 0 until 6) {
+        for (i in 0 until POST_EQ_BAND_COUNT) {
             val pinnaDelta = when (i) {
-                0 -> subProximityDb
-                1 -> (rearPull * 1.05f + (cues?.rearWarmthDb ?: 0f) * 0.45f) * cueScale + mudCarveDb
-                2 -> 0f
-                3 -> (frontPull * 1.50f - rearPull * 1.50f + (cues?.rearPinnaShadeDb ?: 0f) * 0.35f) * cueScale
-                4 -> (frontPull * 0.90f - rearPull * 2.20f + (cues?.rearPinnaShadeDb ?: 0f) * 0.50f) * cueScale
-                5 -> (frontPull * 1.05f - rearPull * 2.20f + (cues?.frontAirBoostDb ?: 0f) * 0.40f) * cueScale
+                0 -> if (isPhoneSpeaker && profile.soundSeparationEnabled) 0f else subProximityDb // 0–120 Hz Sub/Kick/Dhol
+                1 -> (rearPull * 1.05f + (cues?.rearWarmthDb ?: 0f) * 0.45f) * cueScale // 120–220 Hz Warm Bass Body / Phone Kick Punch
+                2 -> mudCarveDb // 220–360 Hz Mud Carve Pocket (L == R)
+                3 -> 0f // 360–1100 Hz Vocal Core (centered L == R)
+                4 -> (frontPull * 1.45f - rearPull * 1.45f + (cues?.rearPinnaShadeDb ?: 0f) * 0.35f) * cueScale // 1100–2800 Hz Lead Melody
+                5 -> (frontPull * 1.35f - rearPull * 1.75f + (cues?.rearPinnaShadeDb ?: 0f) * 0.42f) * cueScale // 2800–5500 Hz Upper Melody
+                6 -> (frontPull * 1.15f - rearPull * 2.15f + (cues?.rearPinnaShadeDb ?: 0f) * 0.50f) * cueScale // 5500–10000 Hz Percussion / Hi-Hats
+                7 -> (frontPull * 1.10f - rearPull * 2.20f + (cues?.frontAirBoostDb ?: 0f) * 0.40f) * cueScale // 10000–20000 Hz Upper Air & Shimmer
                 else -> 0f
             }
             val basePost = (scratchPostGains[i] + pinnaDelta).coerceIn(-postCap, postCap)
@@ -1575,6 +1802,7 @@ class HardwareDspController {
             scratchPostGainsRight[i] = basePost
         }
 
+        // Keep Pre-EQ strictly symmetric across L and R so the 4-band MBC never collapses separation
         for (i in 0 until bandCount) {
             val basePre = scratchPreGains[i].coerceIn(-preCap, preCap)
             scratchPreGainsLeft[i] = basePre
@@ -1597,55 +1825,199 @@ class HardwareDspController {
             lastAppliedBassSubAnchorDb = 0f
             lastAppliedInstLrPanDb = 0f
             lastAppliedAirSurroundDb = 0f
+            lastAppliedForegroundMarginScale = 1.0f
             val baseMs = sanitizeFloat(profile.msImagerWidth, 1.0f)
             lastAppliedEffectiveMsWidth = if (dolbySynergyActive) baseMs.coerceIn(0.60f, 1.08f) else baseMs.coerceIn(0.60f, 1.60f)
-            // Even when Sound Separation is OFF, still apply gentle L/R Post-EQ panning when MASTER is off-center
+            // Even when Sound Separation is OFF, still apply gentle same-direction L/R Post-EQ panning on Bands 4–5
             val rawLr = (((wFR + wR) - (wFL + wL)) * 0.5f).coerceIn(-0.85f, 0.85f)
-            val gentlePan = (rawLr * 1.35f * cueScale).coerceIn(-1.45f, 1.45f)
-            scratchPostGainsLeft[3] = (scratchPostGainsLeft[3] - gentlePan).coerceIn(-postCap, postCap)
-            scratchPostGainsRight[3] = (scratchPostGainsRight[3] + gentlePan).coerceIn(-postCap, postCap)
-            scratchPostGainsLeft[4] = (scratchPostGainsLeft[4] - gentlePan * 0.80f).coerceIn(-postCap, postCap)
-            scratchPostGainsRight[4] = (scratchPostGainsRight[4] + gentlePan * 0.80f).coerceIn(-postCap, postCap)
+            val gentlePan = (rawLr * 1.65f * cueScale).coerceIn(-1.65f, 1.65f)
+            scratchPostGainsLeft[4] = (scratchPostGainsLeft[4] - gentlePan).coerceIn(-postCap, postCap)
+            scratchPostGainsRight[4] = (scratchPostGainsRight[4] + gentlePan).coerceIn(-postCap, postCap)
+            scratchPostGainsLeft[5] = (scratchPostGainsLeft[5] - gentlePan * 0.85f).coerceIn(-postCap, postCap)
+            scratchPostGainsRight[5] = (scratchPostGainsRight[5] + gentlePan * 0.85f).coerceIn(-postCap, postCap)
             if (applySlew) slewPostEqZeroAlloc(postCap) else snapshotSlewedPostEqZeroAlloc()
             return
         }
 
         val locked = activeLockedFlowNodes
-        val vocalDecodedLift = if (!locked.contains(SpeakerNode.C.key)) decodedVocalCenterWeight * 0.45f else 0f
-        val kickDecodedLift = if (!locked.contains(SpeakerNode.SUB.key)) decodedKickDholSubWeight * 0.52f else 0f
+        val sepMode = profile.effectiveSoundSeparationMode
+        val vocalDecodedLift = if (!locked.contains(SpeakerNode.C.key)) decodedVocalCenterWeight * 0.25f else 0f
+        val kickDecodedLift = if (!locked.contains(SpeakerNode.SUB.key)) decodedKickDholSubWeight * 0.40f else 0f
         val instDecodedPan = if (!locked.contains(SpeakerNode.FL.key) && !locked.contains(SpeakerNode.FR.key)) {
-            decodedBansuriMelodyWeight * decodedBansuriPanBiasLr * 0.65f
+            val rawBias = decodedBansuriPanBiasLr
+            if (decodedBansuriMelodyWeight >= 0.35f && abs(rawBias) >= 0.05f) {
+                val sign = if (rawBias >= 0f) 1f else -1f
+                val normalizedLateral = (0.58f + abs(rawBias) * 0.65f).coerceIn(0.58f, 1.0f)
+                sign * normalizedLateral * decodedBansuriMelodyWeight.coerceIn(0.45f, 1.0f)
+            } else {
+                decodedBansuriMelodyWeight * rawBias
+            }
         } else {
             0f
         }
         val airDecodedLift = if (!locked.contains(SpeakerNode.SL.key) && !locked.contains(SpeakerNode.SR.key)) {
-            decodedPercussionAirWeight * 0.48f + decodedPadsHarmoniumWeight * 0.25f
+            decodedPercussionAirWeight * 0.45f + decodedPadsHarmoniumWeight * 0.20f
         } else {
             0f
         }
 
-        val sepMode = profile.effectiveSoundSeparationMode
-        val vocalFocus = sanitizeFloat(profile.stereoVocalCenterFocus, 0.68f).coerceIn(0.40f, 0.96f)
-        val rawVocalAnchor = (((wC.coerceAtLeast(0.55f) - 0.45f) * 1.15f + (vocalFocus - 0.50f) * 0.85f + vocalDecodedLift)
-            * sepMode.vocalScale).coerceIn(0.20f, 1.85f)
-        val vocalAnchorDb = rawVocalAnchor * cueScale
+        // Dense-Mix Priority Separation: scale L/R Post-EQ pan contrast on Bands 4–5 & 6–7 by the
+        // confidence margin between foreground melody/percussion and the competing background pad layer.
+        val melodyPanPriority: Float
+        val airPanPriority: Float
+        if (isDenseMix && decodedPadsHarmoniumWeight > 0.05f) {
+            val melodyMargin = (decodedBansuriMelodyWeight - decodedPadsHarmoniumWeight).coerceIn(0f, 1f)
+            val airMargin = (decodedPercussionAirWeight - decodedPadsHarmoniumWeight).coerceIn(0f, 1f)
+            melodyPanPriority = (0.42f + 0.58f * (melodyMargin / 0.18f).coerceIn(0f, 1f)).coerceIn(0.42f, 1.0f)
+            airPanPriority = (0.42f + 0.58f * (airMargin / 0.18f).coerceIn(0f, 1f)).coerceIn(0.42f, 1.0f)
+        } else {
+            melodyPanPriority = 1.0f
+            airPanPriority = 1.0f
+        }
+        lastAppliedForegroundMarginScale = max(melodyPanPriority, airPanPriority)
 
+        val isMovieMode = decodedMovieContextActive || sepMode == com.example.model.SoundSeparationMode.CINEMA_SPATIAL
+
+        // 1. Vocal Core / Movie Dialogue (Band 3: 360–1100 Hz): Locked dead-center (L == R)
+        //    PHONE_SPEAKER: +1.8 dB forward vocal anchor; Headphones/BT/Wired: +1.4 dB presence
+        //    Movie Dialogue boost: +0.35 dB crisp speech anchor when active dialogue is decoded
+        val denseVocalProtection = if (isDenseMix) 0.15f else 0f
+        val movieDialogueLift = if (isMovieMode && decodedVocalCenterWeight >= InstrumentPositionDecoder.CONFIDENCE_GATE) 0.35f else 0f
+        val vocalAnchorDb = if (isPhoneSpeaker) {
+            ((1.80f + vocalDecodedLift * 0.40f + denseVocalProtection + movieDialogueLift * 0.65f).coerceIn(1.70f, 2.25f)) * cueScale
+        } else {
+            ((1.40f * (0.90f + 0.10f * wC.coerceIn(0.4f, 1.2f)) + vocalDecodedLift + denseVocalProtection + movieDialogueLift)
+                .coerceIn(1.10f, 2.15f)) * cueScale
+        }
+
+        // 2. Band 0 (0–120 Hz) Sub Cut / Excursion Guard & Band 1 (120–220 Hz) Kick / Dhol Punch:
+        //    - PHONE_SPEAKER: Band 0 cut -3.5 dB (L == R) to stop tiny-cone sub choking;
+        //      Band 1 boosted +2.0 dB (L == R, scaled down gently above 85% volume via Fletcher-Munson protection)
+        //    - Headphones/BT/Wired: Band 0 centered mono-tight boost (+2.2 dB + Movie LFE explosion lift), Band 1 untouched
         val rearLowAvg = (wBL + wBR) * 0.5f
-        val rawBassAnchor = ((((wSUB.coerceAtLeast(0.68f) * 0.72f + rearLowAvg.coerceAtLeast(0.52f) * 0.28f) - 0.50f) * 1.90f + kickDecodedLift)
-            * sepMode.bassSubScale).coerceIn(0.20f, 1.95f)
-        val bassSubAnchorDb = rawBassAnchor * cueScale
+        val volRatio = sanitizeFloat(currentMusicVolumeRatio, 0.60f).coerceIn(0f, 1f)
+        val highVolPunchScale = if (volRatio > 0.85f) {
+            val highFactor = ((volRatio - 0.85f) / 0.15f).coerceIn(0f, 1f)
+            (1.0f - 0.55f * highFactor).coerceIn(0.45f, 1f)
+        } else {
+            1.0f
+        }
+        val movieLfeBoost = if (isMovieMode && !isPhoneSpeaker && decodedKickDholSubWeight >= InstrumentPositionDecoder.CONFIDENCE_GATE) 0.35f else 0f
+        val bassSubAnchorDb = if (isPhoneSpeaker) {
+            -3.50f * (if (dolbySynergyActive) 0.75f else 1.0f)
+        } else {
+            val subScale = (0.85f + (wSUB * 0.15f + rearLowAvg * 0.08f).coerceIn(0f, 0.35f))
+            ((2.20f * subScale + kickDecodedLift + movieLfeBoost) * sepMode.bassSubScale.coerceIn(0.85f, 1.15f))
+                .coerceIn(1.60f, 2.85f) * cueScale
+        }
+        val phoneKickPunchDb = if (isPhoneSpeaker) {
+            (2.00f * highVolPunchScale * cueScale).coerceIn(0.55f, 2.15f)
+        } else {
+            0f
+        }
 
-        // Complementary L/R instrument panning (1.0 – 5.5 kHz): up to ±2.8 dB (+Right / -Left when shifting Right)
+        // 3. Lead Melody / Movie Action SFX (Band 4: 1100–2800 Hz) & Upper Melody (Band 5: 2800–5500 Hz)
+        //    BOTH pan in the EXACT SAME L/R direction (zero Band-4/Band-5 pan cancellation!):
+        //    - PHONE_SPEAKER: wide XTC contrast (+3.8 / -3.8 dB Band 4, +3.2 / -3.2 dB Band 5)
+        //    - Headphones/BT/Wired: +3.0 / -3.0 dB Band 4, +2.6 / -2.6 dB Band 5
+        //    - Vocal/Dialogue Center Protection: when pure Vocals/Movie Dialogue dominate near center
+        //      (no competing melody/SFX and MASTER centered), smoothly attenuate Band-4 L/R skew so
+        //      vocal/speech consonants never tear sideways while Band 5 & Bands 6–7 stay wide!
         val instRight = (wFR + wR) * 0.5f
         val instLeft = (wFL + wL) * 0.5f
-        val instDelta = (instRight - instLeft).coerceIn(-0.90f, 0.90f)
-        val instLrPanDb = (((instDelta * 2.85f + instDecodedPan) * sepMode.instPanScale) * cueScale).coerceIn(-2.80f, 2.80f)
+        val weightLr = ((instRight - instLeft) * 1.45f).coerceIn(-1.0f, 1.0f)
+        val masterOffsetX = ((liveMasterX - 0.50f) / 0.24f).coerceIn(-1.0f, 1.0f)
+        val genreFallbackPan = genreFallbackInstPan(sepMode)
+        val combinedInstDir = when {
+            abs(masterOffsetX) >= 0.08f -> {
+                val rawMix = (masterOffsetX * 0.72f + weightLr * 0.28f + instDecodedPan * 0.25f).coerceIn(-1.0f, 1.0f)
+                val oppositeCancel = (masterOffsetX * instDecodedPan) < 0f
+                when {
+                    // Strong lateral MASTER position (explicit drag or peak orbit side):
+                    // preserve user/orbit L/R direction instead of letting opposing decoded pan wash it out.
+                    oppositeCancel && abs(masterOffsetX) >= 0.45f && abs(rawMix) < abs(masterOffsetX) * 0.65f ->
+                        (masterOffsetX * 0.72f + weightLr * 0.28f).coerceIn(-1.0f, 1.0f)
+                    // Mild lateral MASTER offset near top/bottom center of 360° orbit:
+                    // prevent destructive cancellation hole so melody separation stays wide and seamless.
+                    oppositeCancel && abs(instDecodedPan) >= 0.25f && abs(rawMix) < abs(instDecodedPan) * 0.55f ->
+                        (instDecodedPan * 0.85f).coerceIn(-1.0f, 1.0f)
+                    else -> rawMix
+                }
+            }
+            abs(instDecodedPan) >= 0.12f -> instDecodedPan.coerceIn(-1.0f, 1.0f)
+            abs(weightLr) >= 0.08f -> weightLr
+            else -> genreFallbackPan
+        }
+        val vocalDominanceMargin = (decodedVocalCenterWeight - decodedBansuriMelodyWeight).coerceIn(0f, 1f)
+        val vocalCenterProtectionScale = if (
+            abs(masterOffsetX) < 0.08f &&
+            decodedVocalCenterWeight >= InstrumentPositionDecoder.CONFIDENCE_GATE &&
+            vocalDominanceMargin >= 0.14f
+        ) {
+            (1.0f - (vocalDominanceMargin - 0.10f) * 1.15f).coerceIn(0.32f, 0.85f)
+        } else {
+            1.0f
+        }
+        lastAppliedVocalProtectionScale = vocalCenterProtectionScale
 
-        // Wide air dispersion (7 – 16 kHz): ±1.2 dB scaled by SL/SR
+        val instPanScale = if (isPhoneSpeaker) {
+            sepMode.instPanScale.coerceIn(0.98f, 1.15f)
+        } else {
+            sepMode.instPanScale.coerceIn(0.92f, 1.15f)
+        }
+        val instPanMax = when {
+            dolbySynergyActive -> 2.20f
+            isPhoneSpeaker -> 3.80f
+            else -> 3.00f
+        }
+        val instLrPanDb = (combinedInstDir * instPanMax * instPanScale * melodyPanPriority * vocalCenterProtectionScale)
+            .coerceIn(-instPanMax, instPanMax)
+        val upperInstPanMax = when {
+            dolbySynergyActive -> 1.90f
+            isPhoneSpeaker -> 3.20f
+            else -> 2.60f
+        }
+        val upperVocalProtectionScale = 0.35f + 0.65f * vocalCenterProtectionScale
+        val upperInstLrPanDb = (combinedInstDir * upperInstPanMax * instPanScale * melodyPanPriority * upperVocalProtectionScale)
+            .coerceIn(-upperInstPanMax, upperInstPanMax)
+
+        // 4. Percussion / Hi-Hats / Jhanjhar / Movie Rain & Atmos (Band 6: 5500–10000 Hz) & Upper Air (Band 7: 10000–20000 Hz)
+        //    Uses decoded percussion/atmosphere primary node (SL vs SR) when centered, or opposite-side complementary tilt
+        //    to foreground melody/SFX so every object occupies its own non-colliding stereo space.
+        val airDirSign = when {
+            abs(masterOffsetX) < 0.08f &&
+                decodedPercussionAirWeight >= InstrumentPositionDecoder.CONFIDENCE_GATE &&
+                abs(decodedPercussionPanBiasLr) >= 0.20f -> if (decodedPercussionPanBiasLr < 0f) -1f else 1f
+            instLrPanDb >= 0f -> -1f
+            else -> 1f
+        }
+        val airMagnitude = max(abs(combinedInstDir), 0.78f).coerceIn(0.75f, 1.0f)
+        val airScale = sepMode.airSurroundScale.coerceIn(if (isPhoneSpeaker) 0.96f else 0.90f, 1.15f) * cueScale * airPanPriority
+        val percBoostBase = if (isPhoneSpeaker) 2.80f else 2.20f
+        val percCutBase = if (isPhoneSpeaker) -2.40f else -1.80f
+        val percBoostMax = if (dolbySynergyActive) 1.9f else if (isPhoneSpeaker) 2.90f else 2.3f
+        val percCutMin = if (dolbySynergyActive) -1.6f else if (isPhoneSpeaker) -2.50f else -1.9f
+        val percBoostDb = (percBoostBase * airMagnitude * airScale).coerceIn(0.30f, percBoostMax)
+        val percCutDb = (percCutBase * airMagnitude * airScale).coerceIn(percCutMin, -0.25f)
+        val percLeftTiltDb = if (airDirSign < 0f) percBoostDb else percCutDb
+        val percRightTiltDb = if (airDirSign < 0f) percCutDb else percBoostDb
+
+        val shimmerBoostBase = if (isPhoneSpeaker) 2.20f else 1.80f
+        val shimmerCutBase = if (isPhoneSpeaker) -1.80f else -1.40f
+        val shimmerBoostMax = if (dolbySynergyActive) 1.5f else if (isPhoneSpeaker) 2.30f else 1.9f
+        val shimmerCutMin = if (dolbySynergyActive) -1.2f else if (isPhoneSpeaker) -1.90f else -1.5f
+        val shimmerBoostDb = (shimmerBoostBase * airMagnitude * airScale).coerceIn(0.25f, shimmerBoostMax)
+        val shimmerCutDb = (shimmerCutBase * airMagnitude * airScale).coerceIn(shimmerCutMin, -0.20f)
+        val padsAirSpreadDb = if (abs(masterOffsetX) < 0.08f && decodedPadsHarmoniumWeight >= InstrumentPositionDecoder.CONFIDENCE_GATE) {
+            (decodedPadsPanBiasLr * 0.45f * cueScale).coerceIn(-0.45f, 0.45f)
+        } else {
+            0f
+        }
+        val shimmerLeftTiltDb = (if (airDirSign < 0f) shimmerBoostDb else shimmerCutDb) - padsAirSpreadDb
+        val shimmerRightTiltDb = (if (airDirSign < 0f) shimmerCutDb else shimmerBoostDb) + padsAirSpreadDb
+
         val airAvg = (wSL + wSR) * 0.5f
-        val airDelta = (wSR - wSL).coerceIn(-0.85f, 0.85f)
-        val airSurroundDb = ((((airAvg - 0.46f) * 1.55f + airDecodedLift) * sepMode.airSurroundScale).coerceIn(-0.35f, 1.55f)) * cueScale
-        val airSidePanDb = (airDelta * 1.35f * sepMode.airSurroundScale * cueScale).coerceIn(-1.20f, 1.20f)
+        val airSurroundDb = ((((airAvg - 0.42f) * 1.25f + airDecodedLift) * sepMode.airSurroundScale).coerceIn(-0.20f, 1.45f)) * cueScale
 
         val baseMsWidth = sanitizeFloat(profile.msImagerWidth, 1.08f) * sepMode.msWidthScale
         val msModulation = (decodedPercussionAirWeight * 0.14f + decodedPadsHarmoniumWeight * 0.10f) - (decodedVocalCenterWeight * 0.05f)
@@ -1657,67 +2029,56 @@ class HardwareDspController {
         lastAppliedInstLrPanDb = instLrPanDb
         lastAppliedAirSurroundDb = airSurroundDb
 
-        // Band 0 (60 Hz): Symmetric phase-coherent sub-bass punch
-        val sub60 = (scratchPostGains[0] + bassSubAnchorDb * 0.55f).coerceIn(-postCap, postCap)
-        scratchPostGainsLeft[0] = sub60
-        scratchPostGainsRight[0] = sub60
+        // Band 0 (0–120 Hz): Sub / Kick / Dhol — centered (L == R), -3.5 dB excursion cut on PHONE_SPEAKER
+        val sub120 = if (isPhoneSpeaker) {
+            min(scratchPostGains[0], 0f) + bassSubAnchorDb
+        } else {
+            scratchPostGains[0] + bassSubAnchorDb
+        }.coerceIn(-postCap, postCap)
+        scratchPostGainsLeft[0] = sub120
+        scratchPostGainsRight[0] = sub120
 
-        // Band 1 (260 Hz): Symmetric mud-pocket carving (already includes mudCarveDb + rear warmth)
-        val mud260 = scratchPostGains[1].coerceIn(-postCap, postCap)
-        scratchPostGainsLeft[1] = mud260
-        scratchPostGainsRight[1] = mud260
+        // Band 1 (120–220 Hz): Warm Bass Body / Phone Speaker Kick-Dhol Punch (+2.0 dB on PHONE_SPEAKER, L == R)
+        val warmBass220 = (scratchPostGains[1] + phoneKickPunchDb).coerceIn(-postCap, postCap)
+        scratchPostGainsLeft[1] = warmBass220
+        scratchPostGainsRight[1] = warmBass220
 
-        // Band 2 (800 Hz): Strictly centered vocal core (300 Hz – 1.0 kHz) -> L == R
-        val vocalCore800 = (scratchPostGains[2] + vocalAnchorDb * 0.58f).coerceIn(-postCap, postCap)
-        scratchPostGainsLeft[2] = vocalCore800
-        scratchPostGainsRight[2] = vocalCore800
+        // Band 2 (220–360 Hz): Mud Carve Pocket (-3.2/-3.6 dB PHONE_SPEAKER; -2.0/-2.6 dB others, L == R)
+        val mudPocket360 = scratchPostGains[2].coerceIn(-postCap, postCap)
+        scratchPostGainsLeft[2] = mudPocket360
+        scratchPostGainsRight[2] = mudPocket360
 
-        // Band 3 (2500 Hz) & Band 4 (6500 Hz): Complementary L/R instrument panning (1.0 – 5.5 kHz)
-        scratchPostGainsLeft[3] = (scratchPostGains[3] + vocalAnchorDb * 0.32f - instLrPanDb * 0.92f).coerceIn(-postCap, postCap)
-        scratchPostGainsRight[3] = (scratchPostGains[3] + vocalAnchorDb * 0.32f + instLrPanDb * 0.92f).coerceIn(-postCap, postCap)
+        // Band 3 (360–1100 Hz): Vocal Core — locked dead-center (L == R, +1.8 dB PHONE_SPEAKER / +1.4 dB others)
+        val vocalCore1100 = (scratchPostGains[3] + vocalAnchorDb).coerceIn(-postCap, postCap)
+        scratchPostGainsLeft[3] = vocalCore1100
+        scratchPostGainsRight[3] = vocalCore1100
 
-        scratchPostGainsLeft[4] = (scratchPostGains[4] + airSurroundDb * 0.40f - instLrPanDb * 0.98f - airSidePanDb * 0.45f).coerceIn(-postCap, postCap)
-        scratchPostGainsRight[4] = (scratchPostGains[4] + airSurroundDb * 0.40f + instLrPanDb * 0.98f + airSidePanDb * 0.45f).coerceIn(-postCap, postCap)
+        // Band 4 (1100–2800 Hz): Lead Melody / Instruments — strong complementary L/R (±3.8 dB PHONE_SPEAKER / ±3.0 dB others)
+        scratchPostGainsLeft[4] = (scratchPostGains[4] - instLrPanDb).coerceIn(-postCap, postCap)
+        scratchPostGainsRight[4] = (scratchPostGains[4] + instLrPanDb).coerceIn(-postCap, postCap)
 
-        // Band 5 (14000 Hz): Wide air dispersion (7 – 16 kHz) scaled by SL/SR
-        scratchPostGainsLeft[5] = (scratchPostGains[5] + airSurroundDb * 0.85f - airSidePanDb * 0.95f - instLrPanDb * 0.25f).coerceIn(-postCap, postCap)
-        scratchPostGainsRight[5] = (scratchPostGains[5] + airSurroundDb * 0.85f + airSidePanDb * 0.95f + instLrPanDb * 0.25f).coerceIn(-postCap, postCap)
+        // Band 5 (2800–5500 Hz): Upper Melody / Flute / Guitar / Synth — SAME L/R direction as Band 4 (±3.2 dB PHONE_SPEAKER / ±2.6 dB others)
+        scratchPostGainsLeft[5] = (scratchPostGains[5] - upperInstLrPanDb).coerceIn(-postCap, postCap)
+        scratchPostGainsRight[5] = (scratchPostGains[5] + upperInstLrPanDb).coerceIn(-postCap, postCap)
+
+        // Band 6 (5500–10000 Hz): Percussion / Hi-Hats / Jhanjhar — opposite-side complementary tilt (+2.8/-2.4 dB PHONE_SPEAKER)
+        scratchPostGainsLeft[6] = (scratchPostGains[6] + percLeftTiltDb).coerceIn(-postCap, postCap)
+        scratchPostGainsRight[6] = (scratchPostGains[6] + percRightTiltDb).coerceIn(-postCap, postCap)
+
+        // Band 7 (10000–20000 Hz): Upper Air & Shimmer — opposite-side shimmer dispersion (+2.2/-1.8 dB PHONE_SPEAKER)
+        scratchPostGainsLeft[7] = (scratchPostGains[7] + shimmerLeftTiltDb + airSurroundDb * 0.25f).coerceIn(-postCap, postCap)
+        scratchPostGainsRight[7] = (scratchPostGains[7] + shimmerRightTiltDb + airSurroundDb * 0.25f).coerceIn(-postCap, postCap)
 
         if (applySlew) slewPostEqZeroAlloc(postCap) else snapshotSlewedPostEqZeroAlloc()
+    }
 
-        // Apply per-channel Pre-EQ directional separation while keeping sub-bass (< 180 Hz) & vocal core (300-1000 Hz) centered
-        for (i in 0 until bandCount) {
-            val fc = scratchPreCutoffs[i]
-            val basePre = scratchPreGains[i]
-            when {
-                fc <= 180f -> {
-                    val monoLow = basePre.coerceIn(-preCap, preCap)
-                    scratchPreGainsLeft[i] = monoLow
-                    scratchPreGainsRight[i] = monoLow
-                }
-                fc in 220f..340f -> {
-                    val carved = (basePre + mudCarveDb * 0.40f).coerceIn(-preCap, preCap)
-                    scratchPreGainsLeft[i] = carved
-                    scratchPreGainsRight[i] = carved
-                }
-                fc in 341f..1000f -> {
-                    val vocalCore = (basePre + vocalAnchorDb * 0.30f).coerceIn(-preCap, preCap)
-                    scratchPreGainsLeft[i] = vocalCore
-                    scratchPreGainsRight[i] = vocalCore
-                }
-                fc in 1001f..5800f -> {
-                    val iPan = instLrPanDb * 0.78f
-                    scratchPreGainsLeft[i] = (basePre + vocalAnchorDb * 0.16f - iPan).coerceIn(-preCap, preCap)
-                    scratchPreGainsRight[i] = (basePre + vocalAnchorDb * 0.16f + iPan).coerceIn(-preCap, preCap)
-                }
-                fc > 5800f -> {
-                    val aLift = airSurroundDb * 0.50f
-                    val aPan = airSidePanDb * 0.72f + instLrPanDb * 0.22f
-                    scratchPreGainsLeft[i] = (basePre + aLift - aPan).coerceIn(-preCap, preCap)
-                    scratchPreGainsRight[i] = (basePre + aLift + aPan).coerceIn(-preCap, preCap)
-                }
-            }
-        }
+    private fun genreFallbackInstPan(mode: com.example.model.SoundSeparationMode): Float = when (mode) {
+        com.example.model.SoundSeparationMode.PAHARI_FOLK -> 0.72f
+        com.example.model.SoundSeparationMode.ELECTRONIC_EDM -> 0.82f
+        com.example.model.SoundSeparationMode.ROCK_LIVE -> -0.76f
+        com.example.model.SoundSeparationMode.CINEMA_SPATIAL -> 0.74f
+        com.example.model.SoundSeparationMode.HIP_HOP_POP -> -0.68f
+        com.example.model.SoundSeparationMode.AUTO_AI -> 0.70f
     }
 
     private fun slewPostEqZeroAlloc(postCap: Float) {
@@ -1725,7 +2086,7 @@ class HardwareDspController {
             snapshotSlewedPostEqZeroAlloc()
             return
         }
-        for (i in 0 until 6) {
+        for (i in 0 until POST_EQ_BAND_COUNT) {
             val dL = (scratchPostGainsLeft[i] - lastSlewedPostEqLeft[i]).coerceIn(-MAX_SLEW_DB_PER_TICK, MAX_SLEW_DB_PER_TICK)
             val dR = (scratchPostGainsRight[i] - lastSlewedPostEqRight[i]).coerceIn(-MAX_SLEW_DB_PER_TICK, MAX_SLEW_DB_PER_TICK)
             val nextL = (lastSlewedPostEqLeft[i] + dL).coerceIn(-postCap, postCap)
@@ -1738,7 +2099,7 @@ class HardwareDspController {
     }
 
     private fun snapshotSlewedPostEqZeroAlloc() {
-        for (i in 0 until 6) {
+        for (i in 0 until POST_EQ_BAND_COUNT) {
             lastSlewedPostEqLeft[i] = scratchPostGainsLeft[i]
             lastSlewedPostEqRight[i] = scratchPostGainsRight[i]
         }
@@ -1763,10 +2124,12 @@ class HardwareDspController {
     ): Pair<FloatArray, FloatArray> {
         val anchor = profile.speakerPositions[SpeakerNode.MASTER.key] ?: SpeakerCoordinate(0.50f, 0.50f)
         val cues = Master360MotionEngine.computeSurroundCues(masterX, masterY, anchor)
+        liveMasterX = masterX.coerceIn(0.08f, 0.92f)
+        liveMasterY = masterY.coerceIn(0.08f, 0.92f)
         Master360MotionEngine.fillLiveProximityWeightsZeroAlloc(
             profile = profile,
-            masterX = masterX,
-            masterY = masterY,
+            masterX = liveMasterX,
+            masterY = liveMasterY,
             lockedNodes = lockedNodes,
             outWeights = scratchNodeWeights
         )
@@ -1788,6 +2151,7 @@ class HardwareDspController {
         )
         applyMultiBandSoundSeparationZeroAlloc(
             profile = profile,
+            effectiveTarget = effectiveTarget,
             bandCount = attachedPreEqBandCount.coerceIn(10, 15),
             weights = scratchNodeWeights,
             dolbySynergyActive = dolbySynergyActive,
@@ -1853,7 +2217,10 @@ class HardwareDspController {
         private const val TAG = "HardwareDspController"
         const val COOPERATIVE_PRIORITY = 0
         const val MAX_SLEW_DB_PER_TICK = 0.35f
-        internal val POST_EQ_CUTOFFS_HZ = floatArrayOf(60f, 260f, 800f, 2500f, 6500f, 14000f)
+        const val POST_EQ_BAND_COUNT = 8
+        const val SOUND_SEPARATION_HEADROOM_DB = -2.2f
+        const val DENSE_MIX_DENSITY_THRESHOLD = 0.65f
+        internal val POST_EQ_CUTOFFS_HZ = floatArrayOf(120f, 220f, 360f, 1100f, 2800f, 5500f, 10000f, 20000f)
 
         private val SURROUND_KEYS = setOf(
             SpeakerNode.SL.key,
@@ -1892,6 +2259,49 @@ class HardwareDspController {
                 out[key] = capped
             }
             return out
+        }
+
+        /**
+         * Volume-Aware Fletcher-Munson equal-loudness contour offset (dB) with 0 KB bank overhead:
+         * - Low volume (< 35%): boosts sub-bass (31–80 Hz, up to +2.2 dB) and upper air (10–16 kHz, up to +1.4 dB).
+         * - Mid volume (35%–80% / up to 85%): neutral reference (0.0 dB).
+         * - High volume (> 85%): pulls back sub-bass excursion (< 75 Hz), stronger on micro-drivers (Phone Speaker / BT Earbuds).
+         */
+        fun computeFletcherMunsonOffsetDb(
+            freqHz: Float,
+            volumeRatio: Float,
+            isMicroDriver: Boolean
+        ): Float {
+            val vol = if (volumeRatio.isFinite()) volumeRatio.coerceIn(0f, 1f) else 0.60f
+            return when {
+                vol < 0.35f -> {
+                    val lowFactor = ((0.35f - vol) / 0.35f).coerceIn(0f, 1f)
+                    when {
+                        freqHz <= 45f -> 2.2f * lowFactor
+                        freqHz <= 80f -> 1.6f * lowFactor
+                        freqHz >= 12000f -> 1.4f * lowFactor
+                        freqHz >= 9500f -> 0.9f * lowFactor
+                        else -> 0f
+                    }
+                }
+                vol > 0.85f -> {
+                    val highFactor = ((vol - 0.85f) / 0.15f).coerceIn(0f, 1f)
+                    if (isMicroDriver) {
+                        when {
+                            freqHz <= 50f -> -3.2f * highFactor
+                            freqHz <= 75f -> -1.8f * highFactor
+                            else -> 0f
+                        }
+                    } else {
+                        when {
+                            freqHz <= 50f -> -1.2f * highFactor
+                            freqHz <= 75f -> -0.6f * highFactor
+                            else -> 0f
+                        }
+                    }
+                }
+                else -> 0f
+            }
         }
     }
 }

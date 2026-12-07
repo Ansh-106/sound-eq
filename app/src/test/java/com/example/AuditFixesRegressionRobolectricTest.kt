@@ -322,4 +322,308 @@ class AuditFixesRegressionRobolectricTest {
         assertNotNull(loaded)
         assertEquals(customPeq, loaded!!.peqBands)
     }
+
+    @Test
+    fun aiAccessOff_preventsStudioEqPipelineFromApplyingDecodedInstrumentWeights() {
+        val decoder = StudioAudioRuntime.instrumentDecoder
+        decoder.reset()
+        val profile = DeviceProfile.defaultFor(AudioTarget.BLUETOOTH).copy(
+            soundSeparationEnabled = true,
+            soundSeparationMode = com.example.model.SoundSeparationMode.PAHARI_FOLK
+        )
+
+        // Populate decoder with high-confidence instrument weights
+        decoder.applyGenreFallbackWhenSilentZeroAlloc(
+            soundSeparationMode = com.example.model.SoundSeparationMode.PAHARI_FOLK,
+            masterX = 0.78f,
+            masterY = 0.35f,
+            nowMs = 1_000L
+        )
+        assertTrue(decoder.liveVocalCenterWeight >= com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE)
+        assertTrue(decoder.liveBansuriMelodyWeight >= com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE)
+
+        // Turn Master AI Access OFF in StudioEqPipeline
+        com.example.audio.StudioEqPipeline.setAiAccessEnabled(false)
+        // Verify default refreshSnapshotFromRuntime preserves aiAccessEnabled = false
+        com.example.audio.StudioEqPipeline.refreshSnapshotFromRuntime(profile = profile)
+        assertFalse(com.example.audio.StudioEqPipeline.snapshot.value.aiAccessEnabled)
+
+        // Both dispatchSynchronizedProfileUpdate and dispatchSynchronizedFlowTick must zero out live decoded weights
+        com.example.audio.StudioEqPipeline.dispatchSynchronizedProfileUpdate(
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true,
+            loudnessMatchedBypass = true,
+            audioSessionId = 0,
+            masterX = 0.78f,
+            masterY = 0.35f,
+            lockedNodes = emptySet()
+        )
+        val dsp = StudioAudioRuntime.hardwareDsp
+        assertEquals(0f, dsp.decodedVocalCenterWeight, 0.0001f)
+        assertEquals(0f, dsp.decodedKickDholSubWeight, 0.0001f)
+        assertEquals(0f, dsp.decodedBansuriMelodyWeight, 0.0001f)
+        assertEquals(0f, dsp.decodedPercussionAirWeight, 0.0001f)
+        assertEquals(0f, dsp.decodedPadsHarmoniumWeight, 0.0001f)
+
+        com.example.audio.StudioEqPipeline.dispatchSynchronizedFlowTick(
+            masterX = 0.82f,
+            masterY = 0.40f,
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true
+        )
+        assertEquals(0f, dsp.decodedVocalCenterWeight, 0.0001f)
+        assertEquals(0f, dsp.decodedKickDholSubWeight, 0.0001f)
+        assertEquals(0f, dsp.decodedBansuriMelodyWeight, 0.0001f)
+        assertEquals(0f, dsp.decodedPercussionAirWeight, 0.0001f)
+        assertEquals(0f, dsp.decodedPadsHarmoniumWeight, 0.0001f)
+
+        // Re-enabling Master AI Access restores live decoded weight modulation
+        com.example.audio.StudioEqPipeline.setAiAccessEnabled(true)
+        com.example.audio.StudioEqPipeline.dispatchSynchronizedFlowTick(
+            masterX = 0.82f,
+            masterY = 0.40f,
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true
+        )
+        assertTrue(dsp.decodedVocalCenterWeight >= com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE)
+        assertTrue(dsp.decodedBansuriMelodyWeight >= com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE)
+    }
+
+    @Test
+    fun manual10Band15BandAndPreampEdits_neverSnapBackOnSmartAutoOrMidShiftTicks() {
+        val vm = StudioEqViewModel(app)
+        if (!vm.uiState.value.aiAccessEnabled) vm.toggleAiAccess()
+        vm.applySmartAuto()
+
+        val songIq = StudioAudioRuntime.getSongIqEngine(app)
+        val aiResult = songIq.synthesizeForTrack(
+            track = MediaTrackInfo(title = "Live Vocal Acoustic", artist = "Test Artist", isPlaying = true),
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            currentProfile = vm.uiState.value.profile,
+            fft7 = floatArrayOf(0.8f, 0.9f, 1.1f, 1.4f, 1.2f, 1.0f, 0.9f),
+            userOverrodeMaster = false,
+            userOverrodeBeta = false
+        ).copy(
+            bands = listOf(-4.0f, -3.5f, -2.0f, 1.5f, 3.0f, 2.5f, 1.0f, -1.0f, -2.0f, -3.0f),
+            bands15 = List(15) { -2.5f },
+            preampDb = -0.2f
+        )
+        val applyMethod = StudioEqViewModel::class.java.getDeclaredMethod(
+            "applyAdaptationSafely",
+            SongIqEngine.AdaptationResult::class.java,
+            Boolean::class.javaPrimitiveType,
+            Boolean::class.javaPrimitiveType
+        )
+        applyMethod.isAccessible = true
+
+        // 0. Programmatic / unchanged slider callback must NEVER add locks
+        val unchangedBand0 = vm.uiState.value.profile.bands[0]
+        vm.setBandGain(0, unchangedBand0)
+        assertTrue("Unchanged band callback must not add manual lock", vm.uiState.value.userLockedBands10.isEmpty())
+        assertFalse("Unchanged band callback must not set userOverrodePresets", vm.uiState.value.userOverrodePresets)
+
+        // 1. Manual 10-band edit locks ONLY edited bands; unlocked bands still adapt to AI
+        vm.setBandGain(0, 5.5f)
+        vm.setBandGain(4, -4.2f)
+        assertFalse("Single-band edits must NOT set global userOverrodePresets", vm.uiState.value.userOverrodePresets)
+        assertEquals(setOf(0, 4), vm.uiState.value.userLockedBands10)
+        applyMethod.invoke(vm, aiResult, false, true)
+        assertEquals("Manual 10-band index 0 must NOT snap back", 5.5f, vm.uiState.value.profile.bands[0], 0.01f)
+        assertEquals("Manual 10-band index 4 must NOT snap back", -4.2f, vm.uiState.value.profile.bands[4], 0.01f)
+        assertEquals("Unlocked 10-band index 1 must still update from AI", -3.5f, vm.uiState.value.profile.bands[1], 0.01f)
+        assertEquals("Unlocked 10-band index 6 must still update from AI", 1.0f, vm.uiState.value.profile.bands[6], 0.01f)
+
+        // 2. Manual 15-band edit locks ONLY edited 15-band indices; unlocked bands still adapt
+        vm.unlockPresetsOverride()
+        assertTrue("unlockPresetsOverride clears 10-band locks", vm.uiState.value.userLockedBands10.isEmpty())
+        vm.setEqMode(EqMode.FIFTEEN_BAND)
+        vm.setBandGain15(2, 4.8f)
+        vm.setBandGain15(10, -2.6f)
+        assertFalse("15-band edits must NOT set global userOverrodePresets", vm.uiState.value.userOverrodePresets)
+        assertEquals(setOf(2, 10), vm.uiState.value.userLockedBands15)
+        applyMethod.invoke(vm, aiResult, false, true)
+        assertEquals("Manual 15-band index 2 must NOT snap back", 4.8f, vm.uiState.value.profile.bands15[2], 0.01f)
+        assertEquals("Manual 15-band index 10 must NOT snap back", -2.6f, vm.uiState.value.profile.bands15[10], 0.01f)
+        assertEquals("Unlocked 15-band index 5 must still update from AI", -2.5f, vm.uiState.value.profile.bands15[5], 0.01f)
+
+        // 3. Manual Preamp edit locks ONLY Preamp; unlocked EQ bands still adapt
+        vm.unlockPresetsOverride()
+        vm.setPreamp(-1.7f)
+        assertFalse("Preamp edit must NOT set global userOverrodePresets", vm.uiState.value.userOverrodePresets)
+        assertTrue(vm.uiState.value.userLockedPreamp)
+        applyMethod.invoke(vm, aiResult, false, true)
+        assertEquals("Manual Preamp must NOT snap back", -1.7f, vm.uiState.value.profile.preampDb, 0.01f)
+        assertEquals("Unlocked EQ band 2 still updates when only Preamp is locked", -2.0f, vm.uiState.value.profile.bands[2], 0.01f)
+
+        // 4. Dolby Atmos Synergy toggle while AI Access OFF must keep Dolby snackbar intact
+        vm.setAiAccessEnabled(false)
+        vm.setDolbyAtmosSynergyAuto(true)
+        assertTrue(
+            "Dolby confirmation snackbar must not be overwritten by AI-OFF warning",
+            vm.uiState.value.snackbarMessage?.contains("Dolby Atmos Synergy: ON") == true
+        )
+    }
+
+    @Test
+    fun liveAiAccessOn_updatesEqDspFlowAndDecodedWeights_andSingleBandLockStillAllowsAiUpdates() {
+        val vm = StudioEqViewModel(app)
+        // 1. Default startup with AI Access ON must sync StudioEqPipeline and StudioAudioRuntime immediately
+        assertTrue("Master AI Access should default ON", vm.uiState.value.aiAccessEnabled)
+        assertTrue("StudioEqPipeline.aiAccessEnabled must sync ON at startup", com.example.audio.StudioEqPipeline.snapshot.value.aiAccessEnabled)
+        assertTrue("StudioAudioRuntime.aiAccessEnabled must sync ON at startup", StudioAudioRuntime.aiAccessEnabled)
+        assertTrue("StudioAudioRuntime.aiAutoEqActive must be ON", StudioAudioRuntime.aiAutoEqActive)
+
+        StudioAudioRuntime.updateScreenInteractive(true)
+        StudioAudioRuntime.updateAudioActive(true)
+        StudioAudioRuntime.isOrbitLoopActive = false
+        StudioAudioRuntime.lastFlowTickDispatchMs = 0L
+
+        // Feed live FFT frames via AudioTelemetryMonitor into the full live pipeline
+        val monitor = com.example.audio.AudioTelemetryMonitor(app)
+        val denseFft = com.example.dsp.InstrumentPositionDecoder.buildSyntheticVisualizerFftFrame(
+            primaryFreqHz = 1_600f,
+            primaryAmplitude = 115,
+            secondaryFreqHz = 9_500f,
+            secondaryAmplitude = 95,
+            bandSpreadBins = 4,
+            noiseFloorAmplitude = 2
+        )
+        var t = 10_000L
+        repeat(6) {
+            t += 100L
+            monitor.processFftFrameForTest(fft = denseFft, samplingRate = 48_000, nowMs = t, nowUptimeMs = t)
+        }
+        val dsp = StudioAudioRuntime.hardwareDsp
+        val totalDecodedWeight = dsp.decodedVocalCenterWeight +
+            dsp.decodedKickDholSubWeight +
+            dsp.decodedBansuriMelodyWeight +
+            dsp.decodedPercussionAirWeight +
+            dsp.decodedPadsHarmoniumWeight
+        assertTrue(
+            "Live FFT frames with AI Access ON must populate decoded instrument weights in HardwareDspController (got $totalDecodedWeight)",
+            totalDecodedWeight >= com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE
+        )
+
+        // 2. Lock 1 manual EQ band -> AI must still update unlocked bands, DSP mode, [FLOW] & Sound Separation
+        val initialTargetBands = listOf(-2.0f, 1.8f, 2.4f, 0.9f, -0.6f, 1.4f, 2.2f, 1.5f, 0.8f, 1.1f)
+        vm.setBandGain(0, 4.5f)
+        assertEquals(setOf(0), vm.uiState.value.userLockedBands10)
+        val applyMethod = StudioEqViewModel::class.java.getDeclaredMethod(
+            "applyAdaptationSafely",
+            SongIqEngine.AdaptationResult::class.java,
+            Boolean::class.javaPrimitiveType,
+            Boolean::class.javaPrimitiveType
+        )
+        applyMethod.isAccessible = true
+        val songIq = StudioAudioRuntime.getSongIqEngine(app)
+        val liveAdapt = songIq.synthesizeForTrack(
+            track = MediaTrackInfo(title = "Himachali Nati Pahari Folk", artist = "Kullu Band", isPlaying = true),
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            currentProfile = vm.uiState.value.profile,
+            fft7 = floatArrayOf(1.4f, 1.2f, 1.0f, 1.3f, 1.5f, 1.2f, 1.1f),
+            userOverrodeMaster = false,
+            userOverrodeBeta = false
+        ).copy(
+            bands = initialTargetBands,
+            masterDsp = MasterDspMode.CONCERT_HALL_3D,
+            recommendedSeparationMode = com.example.model.SoundSeparationMode.PAHARI_FOLK
+        )
+        applyMethod.invoke(vm, liveAdapt, false, true)
+        assertEquals("Locked band 0 stays at manual 4.5 dB", 4.5f, vm.uiState.value.profile.bands[0], 0.01f)
+        assertEquals("Unlocked band 2 updates to AI 2.4 dB", 2.4f, vm.uiState.value.profile.bands[2], 0.01f)
+        assertEquals("Unlocked band 6 updates to AI 2.2 dB", 2.2f, vm.uiState.value.profile.bands[6], 0.01f)
+        assertEquals("DSP mode updates even with 1 manual band locked", MasterDspMode.CONCERT_HALL_3D, vm.uiState.value.profile.masterDsp)
+        assertEquals("Sound Separation adapts even with 1 manual band locked", com.example.model.SoundSeparationMode.PAHARI_FOLK, vm.uiState.value.effectiveSoundSeparationMode)
+
+        // Tapping Smart Auto clears stale manual band locks
+        vm.applySmartAuto()
+        assertTrue("Smart Auto clears stale manual band locks", vm.uiState.value.userLockedBands10.isEmpty())
+
+        // 3. Turning AI Access OFF cleanly freezes all AI writes & zeroes decoded weights
+        vm.setAiAccessEnabled(false)
+        assertFalse(com.example.audio.StudioEqPipeline.snapshot.value.aiAccessEnabled)
+        assertFalse(StudioAudioRuntime.aiAccessEnabled)
+        assertEquals(0f, dsp.decodedVocalCenterWeight, 0.0001f)
+        assertEquals(0f, dsp.decodedBansuriMelodyWeight, 0.0001f)
+        val bandsWhileOff = vm.uiState.value.profile.bands
+        t += 100L
+        monitor.processFftFrameForTest(fft = denseFft, samplingRate = 48_000, nowMs = t, nowUptimeMs = t)
+        assertEquals("AI Access OFF freezes EQ bands during live FFT", bandsWhileOff, vm.uiState.value.profile.bands)
+        assertEquals("AI Access OFF keeps decoded vocal weight at 0", 0f, dsp.decodedVocalCenterWeight, 0.0001f)
+        assertEquals("AI Access OFF keeps decoded melody weight at 0", 0f, dsp.decodedBansuriMelodyWeight, 0.0001f)
+
+        // Restore global runtime state cleanly for subsequent tests
+        vm.setAiAccessEnabled(true)
+    }
+
+    @Test
+    fun instrumentPositionDecoder_holdsPercussionWideInsteadOfCollapsingToCenter() {
+        val decoder = com.example.dsp.InstrumentPositionDecoder()
+        val hiHatFrame = com.example.dsp.InstrumentPositionDecoder.buildSyntheticVisualizerFftFrame(
+            primaryFreqHz = 11_000f,
+            primaryAmplitude = 118,
+            secondaryFreqHz = 8_500f,
+            secondaryAmplitude = 86,
+            bandSpreadBins = 4,
+            noiseFloorAmplitude = 1
+        )
+        val quietFrame = com.example.dsp.InstrumentPositionDecoder.buildSyntheticVisualizerFftFrame(
+            primaryFreqHz = 11_000f,
+            primaryAmplitude = 12,
+            bandSpreadBins = 2,
+            noiseFloorAmplitude = 1
+        )
+
+        var t = 1_000L
+        // Stream 14 continuous 40 ms frames (560 ms) of bright hi-hat / jhanjhar energy
+        for (step in 0 until 14) {
+            t += 40L
+            decoder.decodeRawFftZeroAlloc(
+                fft = hiHatFrame,
+                samplingRate = 48_000,
+                nowMs = t,
+                soundSeparationMode = com.example.model.SoundSeparationMode.PAHARI_FOLK
+            )
+            if (decoder.isRoleGateActive(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.PERCUSSION_JHANJHAR_AIR)) {
+                val pos = decoder.getEstimatedPosition(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.PERCUSSION_JHANJHAR_AIR)
+                val distFromCenter = kotlin.math.abs(pos.x - 0.50f)
+                assertTrue(
+                    "Percussion must stay wide (|posX - 0.50| >= 0.20), got posX=${pos.x} at step $step",
+                    distFromCenter >= 0.20f
+                )
+            }
+        }
+        assertTrue(
+            "Percussion role must reach confidence gate",
+            decoder.isRoleGateActive(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.PERCUSSION_JHANJHAR_AIR)
+        )
+        val sideBeforeOnset = decoder.getPrimaryNode(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.PERCUSSION_JHANJHAR_AIR)
+
+        // Quiet dip then a real high-band spectral-flux onset after >= 350 ms hold
+        t += 200L
+        decoder.decodeRawFftZeroAlloc(fft = quietFrame, samplingRate = 48_000, nowMs = t)
+        t += 200L
+        decoder.decodeRawFftZeroAlloc(fft = hiHatFrame, samplingRate = 48_000, nowMs = t)
+        // Hold new side for 5 more frames so EMA settles wide on the opposite surround
+        for (i in 0 until 6) {
+            t += 40L
+            decoder.decodeRawFftZeroAlloc(fft = hiHatFrame, samplingRate = 48_000, nowMs = t)
+        }
+        val sideAfterOnset = decoder.getPrimaryNode(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.PERCUSSION_JHANJHAR_AIR)
+        val posAfter = decoder.getEstimatedPosition(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.PERCUSSION_JHANJHAR_AIR)
+        assertTrue(
+            "Percussion must stay wide after onset flip (|posX - 0.50| >= 0.20), got posX=${posAfter.x}",
+            kotlin.math.abs(posAfter.x - 0.50f) >= 0.20f
+        )
+        assertTrue(
+            "Genuine onset after >= 350 ms hold should alternate SL/SR surround side (before=$sideBeforeOnset, after=$sideAfterOnset)",
+            sideAfterOnset != sideBeforeOnset
+        )
+    }
 }
