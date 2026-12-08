@@ -423,40 +423,49 @@ fun FlowSpeakerMapScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         val strengthPresets = listOf(
-                            Triple("Natural 0.75x", 0.75f, "flow_sep_strength_natural"),
-                            Triple("Studio 1.00x", 1.00f, "flow_sep_strength_studio"),
-                            Triple("Ultra 1.30x", 1.30f, "flow_sep_strength_ultra")
+                            Triple("Natural", 0.75f, "flow_sep_strength_natural"),
+                            Triple("Studio", 1.00f, "flow_sep_strength_studio"),
+                            Triple("Ultra", 1.30f, "flow_sep_strength_ultra")
                         )
                         strengthPresets.forEach { (chipLabel, targetVal, tag) ->
                             val isSelected = abs(state.soundSeparationStrength - targetVal) < 0.03f
-                            FilterChip(
-                                selected = isSelected,
+                            Surface(
                                 onClick = { onSetSoundSeparationStrength(targetVal) },
                                 enabled = state.soundSeparationEnabled,
-                                label = {
-                                    Text(
-                                        text = chipLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (isSelected) primaryContainer else MaterialTheme.colorScheme.surface,
                                 border = BorderStroke(
                                     0.5.dp,
                                     if (isSelected) primaryColor else borderColor
-                                ),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    containerColor = MaterialTheme.colorScheme.surface,
-                                    labelColor = mutedColor,
-                                    selectedContainerColor = primaryContainer,
-                                    selectedLabelColor = primaryColor
                                 ),
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
                                     .testTag(tag)
-                            )
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 6.dp, vertical = 10.dp)
+                                ) {
+                                    Text(
+                                        text = chipLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (!state.soundSeparationEnabled) {
+                                            mutedColor.copy(alpha = 0.45f)
+                                        } else if (isSelected) {
+                                            primaryColor
+                                        } else {
+                                            mutedColor
+                                        },
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Clip
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -776,18 +785,8 @@ fun FlowSpeakerMapScreen(
                     )
                 }
 
-                val liveMasterPos by StudioAudioRuntime.liveMasterPosition.collectAsStateWithLifecycle()
                 val defaultNodePositions = remember { SpeakerNode.defaultNormalizedPositions() }
-                val effectiveMasterX = if (state.bypass) {
-                    (profile.speakerPositions[SpeakerNode.MASTER.key]?.x ?: 0.50f)
-                } else {
-                    liveMasterPos.x
-                }
-                val effectiveMasterY = if (state.bypass) {
-                    (profile.speakerPositions[SpeakerNode.MASTER.key]?.y ?: 0.50f)
-                } else {
-                    liveMasterPos.y
-                }
+                val fallbackMasterPos = profile.speakerPositions[SpeakerNode.MASTER.key]
 
                 Column(
                     modifier = Modifier.fillMaxWidth(),
@@ -802,78 +801,24 @@ fun FlowSpeakerMapScreen(
                                 val selected = profile.customRoute.isEmpty() || profile.customRoute.contains(node.key)
                                 val basePct = (profile.speakerNodePercentages[node.key] ?: 85).coerceIn(0, 100)
                                 val coord = profile.speakerPositions[node.key] ?: defaultNodePositions[node.key]
-                                val pct = Master360MotionEngine.computeProximityNodePercentage(
-                                    nodeKey = node.key,
-                                    masterX = effectiveMasterX,
-                                    masterY = effectiveMasterY,
+                                ChannelMatrixNodeChip(
+                                    node = node,
+                                    selected = selected,
+                                    basePct = basePct,
                                     speakerX = coord?.x ?: 0.50f,
                                     speakerY = coord?.y ?: 0.50f,
-                                    basePct = basePct,
-                                    isRouted = selected,
-                                    isLocked = state.lockedFlowNodes.contains(node.key)
+                                    fallbackMasterX = fallbackMasterPos?.x ?: 0.50f,
+                                    fallbackMasterY = fallbackMasterPos?.y ?: 0.50f,
+                                    bypass = state.bypass,
+                                    isLocked = state.lockedFlowNodes.contains(node.key),
+                                    primaryColor = primaryColor,
+                                    primaryContainer = primaryContainer,
+                                    emeraldColor = emeraldColor,
+                                    mutedColor = mutedColor,
+                                    borderColor = borderColor,
+                                    onToggleRouteNode = onToggleRouteNode,
+                                    modifier = Modifier.weight(1f)
                                 )
-                                val isLiveChannel = selected && pct > 0
-                                val valueText = if (!selected) "OFF" else "$pct%"
-
-                                Surface(
-                                    onClick = { onToggleRouteNode(node.key) },
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = if (isLiveChannel) primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                                    border = BorderStroke(
-                                        width = 0.5.dp,
-                                        color = if (isLiveChannel) primaryColor else borderColor
-                                    ),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .testTag("route_node_chip_${node.key}")
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 8.dp, vertical = 10.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            modifier = Modifier.weight(1f, fill = false)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(5.dp)
-                                                    .clip(CircleShape)
-                                                    .background(
-                                                        when {
-                                                            isLiveChannel -> emeraldColor
-                                                            selected -> mutedColor.copy(alpha = 0.55f)
-                                                            else -> mutedColor.copy(alpha = 0.25f)
-                                                        }
-                                                    )
-                                            )
-                                            Text(
-                                                text = node.key,
-                                                style = if (node == SpeakerNode.MASTER) {
-                                                    MaterialTheme.typography.labelSmall
-                                                } else {
-                                                    MaterialTheme.typography.labelMedium
-                                                },
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = if (isLiveChannel) primaryColor else mutedColor,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Clip
-                                            )
-                                        }
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            text = valueText,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (isLiveChannel) MaterialTheme.colorScheme.onSurface else mutedColor,
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
                             }
                             repeat(3 - rowNodes.size) {
                                 Spacer(Modifier.weight(1f))
@@ -1528,6 +1473,113 @@ private fun MotionParameterSliderRow(
 }
 
 @Composable
+private fun ChannelMatrixNodeChip(
+    node: SpeakerNode,
+    selected: Boolean,
+    basePct: Int,
+    speakerX: Float,
+    speakerY: Float,
+    fallbackMasterX: Float,
+    fallbackMasterY: Float,
+    bypass: Boolean,
+    isLocked: Boolean,
+    primaryColor: Color,
+    primaryContainer: Color,
+    emeraldColor: Color,
+    mutedColor: Color,
+    borderColor: Color,
+    onToggleRouteNode: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val liveMasterPos by StudioAudioRuntime.liveMasterPosition.collectAsStateWithLifecycle()
+    val effectiveMasterX = if (bypass) fallbackMasterX else liveMasterPos.x
+    val effectiveMasterY = if (bypass) fallbackMasterY else liveMasterPos.y
+    val pct = Master360MotionEngine.computeProximityNodePercentage(
+        nodeKey = node.key,
+        masterX = effectiveMasterX,
+        masterY = effectiveMasterY,
+        speakerX = speakerX,
+        speakerY = speakerY,
+        basePct = basePct,
+        isRouted = selected,
+        isLocked = isLocked
+    )
+    val isLiveChannel = selected && pct > 0
+    val valueText = if (!selected) "OFF" else "$pct%"
+
+    Surface(
+        onClick = { onToggleRouteNode(node.key) },
+        shape = RoundedCornerShape(8.dp),
+        color = if (isLiveChannel) primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(
+            width = 0.5.dp,
+            color = if (isLiveChannel) primaryColor else borderColor
+        ),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .testTag("route_node_chip_${node.key}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.weight(1f, fill = false)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(5.dp)
+                        .clip(CircleShape)
+                        .background(
+                            when {
+                                isLiveChannel -> emeraldColor
+                                selected -> mutedColor.copy(alpha = 0.55f)
+                                else -> mutedColor.copy(alpha = 0.25f)
+                            }
+                        )
+                )
+                Text(
+                    text = node.key,
+                    style = if (node == SpeakerNode.MASTER) {
+                        MaterialTheme.typography.labelSmall
+                    } else {
+                        MaterialTheme.typography.labelMedium
+                    },
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isLiveChannel) primaryColor else mutedColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Clip
+                )
+            }
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = valueText,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isLiveChannel) MaterialTheme.colorScheme.onSurface else mutedColor,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+private class SoundObjectStripCache(
+    roleCount: Int,
+    defaultNodeKeys: Array<String>
+) {
+    val activeFlags = BooleanArray(roleCount)
+    val confidencePcts = IntArray(roleCount)
+    val primaryNodeKeys = Array(roleCount) { idx -> defaultNodeKeys[idx] }
+    var activeCount: Int = 0
+    var isMovie: Boolean = false
+    var lastUpdateMs: Long = 0L
+}
+
+@Composable
 private fun LiveSoundObjectsStrip(
     soundSeparationEnabled: Boolean,
     isAudioActive: Boolean,
@@ -1537,16 +1589,58 @@ private fun LiveSoundObjectsStrip(
     mutedColor: Color,
     borderColor: Color
 ) {
-    // Leaf observer: collects runtime telemetry pulse without recomposing parent screen
+    // Leaf observer: throttles 30 FPS telemetry pulses to ~4 Hz / >= 5% confidence delta
+    // and reuses pre-allocated arrays (zero List allocation per tick).
     val pulseTick by StudioAudioRuntime.masterPeakDb.collectAsStateWithLifecycle()
     val decoder = StudioAudioRuntime.instrumentDecoder
-    val isMovie = decoder.isMovieContextActive
-    val estimates = remember(pulseTick, soundSeparationEnabled, isAudioActive, bypass, isMovie) {
-        com.example.dsp.InstrumentPositionDecoder.InstrumentRole.entries.map { role ->
-            decoder.getEstimate(role)
+    val roles = remember { com.example.dsp.InstrumentPositionDecoder.InstrumentRole.entries }
+    val cache = remember {
+        SoundObjectStripCache(
+            roleCount = roles.size,
+            defaultNodeKeys = Array(roles.size) { idx -> roles[idx].defaultNode.key }
+        )
+    }
+
+    val tickAnchor = if (pulseTick.isFinite()) 0L else 0L
+    val nowMs = android.os.SystemClock.uptimeMillis() + tickAnchor
+    val liveIsMovie = decoder.isMovieContextActive
+    var newActiveCount = 0
+    var shouldRefresh = cache.lastUpdateMs == 0L ||
+        (nowMs - cache.lastUpdateMs) >= 240L ||
+        liveIsMovie != cache.isMovie
+    for (i in roles.indices) {
+        val est = decoder.getEstimate(roles[i])
+        val active = soundSeparationEnabled &&
+            !bypass &&
+            est.isGateActive &&
+            est.confidence >= com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE
+        if (active) newActiveCount++
+        val pct = (est.confidence * 100f).toInt()
+        val nodeKey = est.primaryNode.key
+        if (active != cache.activeFlags[i] ||
+            nodeKey != cache.primaryNodeKeys[i] ||
+            abs(pct - cache.confidencePcts[i]) >= 5
+        ) {
+            shouldRefresh = true
         }
     }
-    val activeCount = estimates.count { it.isGateActive && it.confidence >= com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE }
+    if (shouldRefresh || newActiveCount != cache.activeCount) {
+        for (i in roles.indices) {
+            val est = decoder.getEstimate(roles[i])
+            val active = soundSeparationEnabled &&
+                !bypass &&
+                est.isGateActive &&
+                est.confidence >= com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE
+            cache.activeFlags[i] = active
+            cache.confidencePcts[i] = (est.confidence * 100f).toInt()
+            cache.primaryNodeKeys[i] = est.primaryNode.key
+        }
+        cache.activeCount = newActiveCount
+        cache.isMovie = liveIsMovie
+        cache.lastUpdateMs = nowMs
+    }
+    val isMovie = cache.isMovie
+    val activeCount = cache.activeCount
 
     Row(
         modifier = Modifier
@@ -1588,15 +1682,13 @@ private fun LiveSoundObjectsStrip(
             verticalAlignment = Alignment.CenterVertically
         ) {
             items(
-                items = estimates,
-                key = { it.role.id }
-            ) { est ->
-                val isActive = soundSeparationEnabled &&
-                    !bypass &&
-                    est.isGateActive &&
-                    est.confidence >= com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE
+                count = roles.size,
+                key = { idx -> roles[idx].id }
+            ) { idx ->
+                val role = roles[idx]
+                val isActive = soundSeparationEnabled && !bypass && cache.activeFlags[idx]
                 val shortLabel = if (isMovie) {
-                    when (est.role) {
+                    when (role) {
                         com.example.dsp.InstrumentPositionDecoder.InstrumentRole.KICK_DHOL_SUB -> "LFE"
                         com.example.dsp.InstrumentPositionDecoder.InstrumentRole.LEAD_VOCALS -> "DIALOGUE"
                         com.example.dsp.InstrumentPositionDecoder.InstrumentRole.BANSURI_FLUTE_MELODY -> "SFX"
@@ -1604,7 +1696,7 @@ private fun LiveSoundObjectsStrip(
                         com.example.dsp.InstrumentPositionDecoder.InstrumentRole.PADS_HARMONIUM_REVERB -> "SCORE"
                     }
                 } else {
-                    when (est.role) {
+                    when (role) {
                         com.example.dsp.InstrumentPositionDecoder.InstrumentRole.KICK_DHOL_SUB -> "BASS"
                         com.example.dsp.InstrumentPositionDecoder.InstrumentRole.LEAD_VOCALS -> "VOCAL"
                         com.example.dsp.InstrumentPositionDecoder.InstrumentRole.BANSURI_FLUTE_MELODY -> "INST"
@@ -1612,12 +1704,13 @@ private fun LiveSoundObjectsStrip(
                         com.example.dsp.InstrumentPositionDecoder.InstrumentRole.PADS_HARMONIUM_REVERB -> "PAD"
                     }
                 }
-                val pctText = if (isActive) "${(est.confidence * 100f).toInt()}% -> ${est.primaryNode.key}" else "-> ${est.primaryNode.key}"
+                val nodeKey = cache.primaryNodeKeys[idx]
+                val pctText = if (isActive) "${cache.confidencePcts[idx]}% -> $nodeKey" else "-> $nodeKey"
                 Surface(
                     shape = RoundedCornerShape(6.dp),
                     color = if (isActive) primaryColor.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
                     border = BorderStroke(0.5.dp, if (isActive) primaryColor.copy(alpha = 0.65f) else borderColor),
-                    modifier = Modifier.testTag("flow_sound_obj_${est.role.id}")
+                    modifier = Modifier.testTag("flow_sound_obj_${role.id}")
                 ) {
                     Text(
                         text = "$shortLabel $pctText",

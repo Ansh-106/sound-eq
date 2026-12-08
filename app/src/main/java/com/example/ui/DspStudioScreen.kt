@@ -66,6 +66,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -170,14 +172,19 @@ fun DspStudioScreen(
 ) {
     val studioColors = LocalStudioColors.current
     val profile = state.profile
-    var selectedSubTab by remember { mutableStateOf(DspSubTab.RACK) }
+    var selectedSubTab by rememberSaveable(
+        stateSaver = Saver(
+            save = { it.id },
+            restore = { id -> DspSubTab.entries.firstOrNull { it.id == id } ?: DspSubTab.RACK }
+        )
+    ) { mutableStateOf(DspSubTab.RACK) }
     var quickControlsExpanded by remember { mutableStateOf(true) }
     var showSaveDialog by remember { mutableStateOf(false) }
     var presetNameInput by remember { mutableStateOf("") }
     var presetPendingDelete by remember { mutableStateOf<StudioPreset?>(null) }
-    var presetCategoryFilter by remember { mutableStateOf("All") }
-    var presetSearchQuery by remember { mutableStateOf("") }
-    var allViewLimit by remember { mutableIntStateOf(24) }
+    var presetCategoryFilter by rememberSaveable { mutableStateOf("All") }
+    var presetSearchQuery by rememberSaveable { mutableStateOf("") }
+    var allViewLimit by rememberSaveable { mutableIntStateOf(24) }
     var isPresetArrangeMode by remember { mutableStateOf(false) }
     var focusedArrangePresetId by remember { mutableStateOf<String?>(null) }
 
@@ -792,7 +799,7 @@ fun DspStudioScreen(
                                 // Module C: Multiband Glue & Transient Punch
                                 DspModuleRow(
                                     title = "Multiband Glue & Transient Punch",
-                                    subtitle = "3-Band Compression & Attack Shaping",
+                                    subtitle = "4-Band Compression & Attack Shaping",
                                     checked = profile.multibandGlueEnabled,
                                     onCheckedChange = onSetMultibandGlueEnabled,
                                     switchTag = "dsp_multiband_glue_switch",

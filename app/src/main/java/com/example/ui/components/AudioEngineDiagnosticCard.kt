@@ -154,7 +154,7 @@ fun AudioEngineDiagnosticCard(
                             diag.usingLegacyFallback ->
                                 "API ${diag.sdkInt} Legacy Equalizer + BassBoost + Virtualizer"
                             diag.dynamicsProcessingApiSupported ->
-                                "API ${diag.sdkInt} 10-Band Pre-EQ + 3-Band MBC + Post-EQ + Limiter"
+                                "API ${diag.sdkInt} 10-Band Pre-EQ + 4-Band MBC + Post-EQ + Limiter"
                             else ->
                                 "API ${diag.sdkInt} Standard AudioEffect Pipeline"
                         }

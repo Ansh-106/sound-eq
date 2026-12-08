@@ -35,9 +35,6 @@ import com.example.model.AudioTarget
 import com.example.model.MasterOrbitMode
 import com.example.model.SpeakerCoordinate
 import com.example.model.SpeakerNode
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Universal Multi-Brand Core Audio Foreground Service (API 26 -> 37+).
@@ -577,7 +574,6 @@ class StudioAudioService : Service() {
         private const val NOTIFICATION_ID = 4102
         private const val ACTIVE_POLL_INTERVAL_MS = 1000L
         private const val IDLE_BACKGROUND_POLL_INTERVAL_MS = 2500L
-        private const val DOLBY_POLL_INTERVAL_MS = 3000L
         private const val ORBIT_TICK_INTERVAL_MS = 80L
         private const val BACKGROUND_ORBIT_TICK_INTERVAL_MS = 200L
         const val ACTION_STOP = "com.example.audio.ACTION_STOP_DSP_SERVICE"

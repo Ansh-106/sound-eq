@@ -58,6 +58,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -314,11 +315,17 @@ fun EqConsoleScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant,
                             shape = RoundedCornerShape(6.dp),
                             border = BorderStroke(0.5.dp, studioColors.cardBorder),
-                            modifier = Modifier.widthIn(max = 148.dp)
+                            modifier = Modifier.widthIn(max = 132.dp)
                         ) {
                             Text(
                                 text = state.liveDeviceName.ifBlank { state.activeTarget.label },
@@ -331,15 +338,16 @@ fun EqConsoleScreen(
                                     .testTag("eq_live_device_chip")
                             )
                         }
-                    }
 
-                    Text(
-                        text = state.currentTrack.displayTitle.ifBlank { state.aiStatusText },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = mutedColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                        Text(
+                            text = state.currentTrack.displayTitle.ifBlank { state.aiStatusText },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = mutedColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
 
                 Row(
@@ -1909,7 +1917,7 @@ private fun ParametricEqEditor(
 ) {
     val studioColors = LocalStudioColors.current
     val bandCount = peqBands.size.coerceAtLeast(1)
-    var selectedIdx by remember { mutableIntStateOf(0) }
+    var selectedIdx by rememberSaveable { mutableIntStateOf(0) }
     val safeIdx = selectedIdx.coerceIn(0, bandCount - 1)
     val band = peqBands.getOrElse(safeIdx) {
         PeqBand(centerHz = BAND_FREQUENCIES.getOrElse(safeIdx) { 1000 })
