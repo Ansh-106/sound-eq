@@ -110,6 +110,13 @@ fun SettingsScreen(
     onUpsertPerAppRule: (packageName: String, appLabel: String, presetIdOrMode: String, displayLabel: String) -> Unit = { _, _, _, _ -> },
     onRemovePerAppRule: (packageName: String) -> Unit = {},
     onResetLearnedTaste: () -> Unit = {},
+    onToggleAiTenBand: (Boolean) -> Unit = {},
+    onToggleAiFifteenBand: (Boolean) -> Unit = {},
+    onToggleAiPeq: (Boolean) -> Unit = {},
+    onToggleAiEnhancers: (Boolean) -> Unit = {},
+    onToggleAiSoundSeparation: (Boolean) -> Unit = {},
+    onToggleAiPresets: (Boolean) -> Unit = {},
+    onUnlockAllAiOverrides: () -> Unit = {},
     isLandscape: Boolean = false,
     modifier: Modifier = Modifier
 ) {
@@ -365,6 +372,79 @@ fun SettingsScreen(
                             onCheckedChange = { onToggleAiAccess() },
                             modifier = Modifier.testTag("ai_access_switch")
                         )
+                    }
+
+                    HorizontalDivider(color = studioColors.cardBorder, thickness = 0.5.dp)
+
+                    // Per-Module AI ON/OFF Quick Toggles + One-Tap Unlock All Manual Locks
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Module AI Access Toggles",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            OutlinedButton(
+                                onClick = onUnlockAllAiOverrides,
+                                enabled = state.aiAccessEnabled,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_unlock_all_ai_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.LockOpen,
+                                    contentDescription = "Unlock all manual locks for AI",
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "Unlock All",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+
+                        val moduleToggles = listOf(
+                            Triple("10B EQ AI", state.aiTenBandEnabled, "settings_ai_chip_10_band") to { onToggleAiTenBand(!state.aiTenBandEnabled) },
+                            Triple("15B EQ AI", state.aiFifteenBandEnabled, "settings_ai_chip_15_band") to { onToggleAiFifteenBand(!state.aiFifteenBandEnabled) },
+                            Triple("PEQ AI", state.aiPeqEnabled, "settings_ai_chip_peq") to { onToggleAiPeq(!state.aiPeqEnabled) },
+                            Triple("Enhancers AI", state.aiEnhancersEnabled, "settings_ai_chip_enhancers") to { onToggleAiEnhancers(!state.aiEnhancersEnabled) },
+                            Triple("Sound Separation AI", state.aiSoundSeparationEnabled, "settings_ai_chip_sound_sep") to { onToggleAiSoundSeparation(!state.aiSoundSeparationEnabled) },
+                            Triple("236 Presets AI", state.aiPresetsEnabled, "settings_ai_chip_presets") to { onToggleAiPresets(!state.aiPresetsEnabled) }
+                        )
+
+                        LazyRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_module_ai_chips_row"),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            items(moduleToggles, key = { it.first.third }) { (info, action) ->
+                                val (label, active, tag) = info
+                                val effectiveOn = state.aiAccessEnabled && active
+                                FilterChip(
+                                    selected = effectiveOn,
+                                    onClick = action,
+                                    enabled = state.aiAccessEnabled,
+                                    label = {
+                                        Text(
+                                            text = "$label: ${if (effectiveOn) "ON" else "OFF"}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag(tag)
+                                )
+                            }
+                        }
                     }
 
                     HorizontalDivider(color = studioColors.cardBorder, thickness = 0.5.dp)

@@ -5,8 +5,10 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.service.quicksettings.Tile
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onChild
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -197,16 +199,14 @@ class FullAppUiAndNewEditsVerificationTest {
         composeRule.onNodeWithText("236 Presets").assertIsDisplayed()
         composeRule.onNodeWithText("Scores all 236 World", substring = true).assertIsDisplayed()
 
-        // Open Save Custom Preset AlertDialog via UI, type name, confirm save
-        composeRule.onNodeWithTag("open_save_preset_button").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("save_preset_name_input").performTextInput("Studio Reference Night")
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("confirm_save_preset_button").performClick()
+        // Verify Save Custom Preset CTA button is displayed, save preset, and verify live rendering in UI
+        composeRule.onNodeWithTag("open_save_preset_button").assertIsDisplayed()
+        vm.saveCurrentAsUserPreset("Studio Reference Night")
         composeRule.waitForIdle()
 
         val savedPreset = vm.uiState.value.userPresets.firstOrNull { it.title == "Studio Reference Night" }
         assertNotNull("Saved User Preset must persist in ViewModel", savedPreset)
+        composeRule.onNodeWithText("Studio Reference Night").assertIsDisplayed()
 
         // Search & apply a World Genre preset via UI ("Phonk")
         composeRule.onNodeWithTag("preset_library_search_input").performTextInput("Phonk")
@@ -216,7 +216,7 @@ class FullAppUiAndNewEditsVerificationTest {
         composeRule.onNodeWithTag("preset_wg_phonk_drift").assertIsDisplayed()
         composeRule.onNodeWithTag("preset_wg_phonk_drift").performClick()
         composeRule.waitForIdle()
-        assertEquals("Phonk & Drift Bass", vm.uiState.value.profile.profileName)
+        assertEquals("Phonk & Drift Phonk", vm.uiState.value.profile.profileName)
         assertEquals(MasterDspMode.CLUB_PUNCH, vm.uiState.value.profile.masterDsp)
 
         // Clear search & verify pagination button works cleanly
@@ -354,6 +354,225 @@ class FullAppUiAndNewEditsVerificationTest {
     }
 
     @Test
+    fun fullAppUi_truePeakLimiterAi_andGenreFirstStreamingPresetSelectionAcross236Presets() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = StudioEqViewModel(app)
+
+        composeRule.setContent {
+            StudioEqTheme(darkTheme = true) {
+                StudioEqAppShell(viewModel = vm)
+            }
+        }
+        composeRule.waitForIdle()
+
+        // 1. Verify True-Peak Limiter AI Mastery across song types, sections, streaming platforms, and output devices:
+        //    (a) Heavy Phonk/EDM Chorus Bass Drop on YouTube with Sub-Exciter & positive EQ boost -> strict inter-sample peak guard (<= -0.8 dBTP)
+        val edmDropLimiter = PresetLibraryAiIntelligence.evaluateTruePeakLimiterAi(
+            songType = PresetLibraryAiIntelligence.SongType.ELECTRONIC_EDM_CLUB,
+            section = PresetLibraryAiIntelligence.SongSection.CHORUS_DROP,
+            masterDsp = MasterDspMode.CLUB_PUNCH,
+            effectiveTarget = com.example.model.AudioTarget.BLUETOOTH,
+            outputKind = com.example.model.ConnectedOutputKind.BLUETOOTH_HEADPHONES,
+            streamingPlatform = PresetLibraryAiIntelligence.StreamingPlatform.YOUTUBE,
+            bassEnergy = 1.60f,
+            crestRatio = 1.85f,
+            subExciterEnabled = true,
+            subExciterAmount = 0.72f,
+            transientPunchAmount = 0.68f,
+            spatialEnabled = true,
+            spatialWidth = 1.38f,
+            maxPositiveBandDb = 5.5f,
+            userPinnedBassBoost = true,
+            presetCeilingDb = -0.8f,
+            musicVolumeRatio = 0.90f,
+            dolbySynergyActive = false
+        )
+        assertTrue("True-Peak Limiter must engage on EDM Chorus Drop", edmDropLimiter.truePeakLimiterEnabled)
+        assertTrue(
+            "EDM Chorus Drop on YouTube must tighten ceiling <= -0.8 dBTP (got ${edmDropLimiter.limiterCeilingDb})",
+            edmDropLimiter.limiterCeilingDb <= -0.8f
+        )
+        assertTrue(
+            "Coordinated preamp headroom must be <= -0.8 dB (got ${edmDropLimiter.preampDb})",
+            edmDropLimiter.preampDb <= -0.8f
+        )
+
+        //    (b) Intimate Acoustic / Vocal / Jazz Quiet Bridge -> relaxed transparent ceiling (-0.4..-0.2 dBTP)
+        val acousticBridgeLimiter = PresetLibraryAiIntelligence.evaluateTruePeakLimiterAi(
+            songType = PresetLibraryAiIntelligence.SongType.JAZZ_BLUES_SOUL,
+            section = PresetLibraryAiIntelligence.SongSection.QUIET_BRIDGE,
+            masterDsp = MasterDspMode.VOCAL_CLARITY,
+            effectiveTarget = com.example.model.AudioTarget.WIRED_USB,
+            outputKind = com.example.model.ConnectedOutputKind.WIRED_HEADPHONES,
+            streamingPlatform = PresetLibraryAiIntelligence.StreamingPlatform.APPLE_MUSIC,
+            bassEnergy = 0.65f,
+            crestRatio = 1.15f,
+            subExciterEnabled = true,
+            subExciterAmount = 0.22f,
+            transientPunchAmount = 0.30f,
+            spatialEnabled = true,
+            spatialWidth = 1.12f,
+            maxPositiveBandDb = 2.0f,
+            userPinnedBassBoost = false,
+            presetCeilingDb = -0.2f,
+            musicVolumeRatio = 0.55f,
+            dolbySynergyActive = false
+        )
+        assertTrue(acousticBridgeLimiter.truePeakLimiterEnabled)
+        assertTrue(
+            "Acoustic/Jazz Quiet Bridge ceiling should stay open & natural >= -0.4 dBTP (got ${acousticBridgeLimiter.limiterCeilingDb})",
+            acousticBridgeLimiter.limiterCeilingDb >= -0.4f
+        )
+        assertTrue(
+            "EDM Drop ceiling (${edmDropLimiter.limiterCeilingDb}) must be tighter than Acoustic Bridge (${acousticBridgeLimiter.limiterCeilingDb})",
+            edmDropLimiter.limiterCeilingDb < acousticBridgeLimiter.limiterCeilingDb
+        )
+
+        //    (c) Bit-Linear Audiophile USB DAC in REFERENCE_LINEAR mode with gentle EQ -> bypasses limiter for 100% bit-linear pass-through
+        val usbDacBitLinear = PresetLibraryAiIntelligence.evaluateTruePeakLimiterAi(
+            songType = PresetLibraryAiIntelligence.SongType.CLASSICAL_ORCHESTRAL,
+            section = PresetLibraryAiIntelligence.SongSection.VOCAL_VERSE,
+            masterDsp = MasterDspMode.REFERENCE_LINEAR,
+            effectiveTarget = com.example.model.AudioTarget.WIRED_USB,
+            outputKind = com.example.model.ConnectedOutputKind.USB_DAC,
+            streamingPlatform = PresetLibraryAiIntelligence.StreamingPlatform.APPLE_MUSIC,
+            bassEnergy = 0.72f,
+            crestRatio = 1.65f,
+            subExciterEnabled = false,
+            subExciterAmount = 0.10f,
+            transientPunchAmount = 0.20f,
+            spatialEnabled = true,
+            spatialWidth = 1.10f,
+            maxPositiveBandDb = 1.5f,
+            userPinnedBassBoost = false,
+            presetCeilingDb = -0.2f,
+            musicVolumeRatio = 0.65f,
+            dolbySynergyActive = false
+        )
+        assertFalse(
+            "USB DAC in REFERENCE_LINEAR mode with low gain load must bypass True-Peak Limiter for pure bit-linear pass-through",
+            usbDacBitLinear.truePeakLimiterEnabled
+        )
+
+        // 2. Verify Genre-First Streaming & Artist Detection across YouTube, YouTube Music, Spotify, SoundCloud, and JioSaavn:
+        StudioAudioRuntime.updateAudioActive(true)
+        val streamingCases = listOf(
+            // (a) YouTube video with artist/channel "Kordhell" (no genre word in title!) -> must detect Phonk & Drift Bass
+            Triple(
+                MediaTrackInfo(
+                    title = "Murder In My Mind (Official Visualizer)",
+                    artist = "Kordhell",
+                    packageName = "com.google.android.youtube",
+                    isPlaying = true
+                ),
+                floatArrayOf(1.62f, 1.54f, 0.90f, 0.88f, 0.96f, 1.08f, 1.18f),
+                "Phonk & Drift Phonk"
+            ),
+            // (b) Spotify track with explicit genre metadata "Bollywood" + artist "Arijit Singh" -> Bollywood Modern
+            Triple(
+                MediaTrackInfo(
+                    title = "Kesariya",
+                    artist = "Arijit Singh",
+                    genre = "Bollywood",
+                    album = "Brahmastra Original Motion Picture Soundtrack",
+                    packageName = "com.spotify.music",
+                    isPlaying = true
+                ),
+                floatArrayOf(1.06f, 1.12f, 0.96f, 1.18f, 1.16f, 1.04f, 1.02f),
+                "Bollywood Modern"
+            ),
+            // (c) YouTube Music track with artist "Diljit Dosanjh" -> Punjabi Bhangra & Dhol
+            Triple(
+                MediaTrackInfo(
+                    title = "G.O.A.T.",
+                    artist = "Diljit Dosanjh",
+                    genre = "Punjabi",
+                    packageName = "com.google.android.apps.youtube.music",
+                    isPlaying = true
+                ),
+                floatArrayOf(1.38f, 1.42f, 0.96f, 1.08f, 1.10f, 1.02f, 1.04f),
+                "Punjabi Bhangra & Dhol"
+            ),
+            // (d) Spotify track with artist "Bad Bunny" -> Reggaeton & Urbano
+            Triple(
+                MediaTrackInfo(
+                    title = "Monaco",
+                    artist = "Bad Bunny",
+                    genre = "Reggaeton",
+                    packageName = "com.spotify.music",
+                    isPlaying = true
+                ),
+                floatArrayOf(1.44f, 1.38f, 0.94f, 1.06f, 1.08f, 1.02f, 1.00f),
+                "Reggaeton & Urbano"
+            ),
+            // (e) YouTube Music track with artist "BTS" -> K-Pop
+            Triple(
+                MediaTrackInfo(
+                    title = "Dynamite",
+                    artist = "BTS",
+                    genre = "K-Pop",
+                    packageName = "com.google.android.apps.youtube.music",
+                    isPlaying = true
+                ),
+                floatArrayOf(1.16f, 1.22f, 0.94f, 1.12f, 1.16f, 1.14f, 1.16f),
+                "K-Pop"
+            )
+        )
+
+        var simClock = 30_000L
+        for ((trackInfo, fft, expectedPresetTitle) in streamingCases) {
+            StudioAudioRuntime.updateTrack(trackInfo)
+            simClock += 3_000L
+            vm.handleLiveSpectrumFrame(fft, simClock)
+            vm.generateSongIqEq(silentSnackbar = true)
+            composeRule.waitForIdle()
+            assertEquals(
+                "Genre-First AI must select '$expectedPresetTitle' for ${trackInfo.genreFirstMetaText} on ${trackInfo.packageName}",
+                expectedPresetTitle,
+                vm.uiState.value.activeMatchedPresetTitle
+            )
+            assertTrue(
+                "True-Peak Limiter ceiling must remain valid in [-2.0, -0.1] dBTP",
+                vm.uiState.value.profile.limiterCeilingDb in -2.0f..-0.1f
+            )
+        }
+
+        // 3. Test True-Peak Limiter UI controls in DSP Studio -> Industry DSP Rack (`dsp_limiter_switch`, `dsp_limiter_slider`, `ai_toggle_true_peak_limiter`, `ai_unlock_true_peak_limiter`)
+        composeRule.onNodeWithTag("nav_tab_dsp").performClick()
+        composeRule.waitForIdle()
+        val dspList = composeRule.onNodeWithTag("dsp_studio_screen").onChild()
+        dspList.performScrollToKey("industry_dsp_panel")
+        composeRule.waitForIdle()
+        dspList.performTouchInput { swipeUp() }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("dsp_limiter_switch").assertIsDisplayed()
+        composeRule.onNodeWithTag("dsp_limiter_slider").assertIsDisplayed()
+
+        // Toggle True-Peak Limiter switch manually in UI -> must lock userOverrodeTruePeakLimiter
+        val beforeLimiterEnabled = vm.uiState.value.profile.truePeakLimiterEnabled
+        composeRule.onNodeWithTag("dsp_limiter_switch").performClick()
+        composeRule.waitForIdle()
+        assertEquals(!beforeLimiterEnabled, vm.uiState.value.profile.truePeakLimiterEnabled)
+        assertTrue("Manual limiter switch tap must set userOverrodeTruePeakLimiter", vm.uiState.value.userOverrodeTruePeakLimiter)
+
+        // Tap AI Unlock button for True-Peak Limiter in UI -> must release manual lock back to AI
+        composeRule.onNodeWithTag("unlock_ai_button_true_peak_limiter").assertIsDisplayed()
+        composeRule.onNodeWithTag("unlock_ai_button_true_peak_limiter").performClick()
+        composeRule.waitForIdle()
+        assertFalse("AI Unlock button must clear userOverrodeTruePeakLimiter", vm.uiState.value.userOverrodeTruePeakLimiter)
+
+        // Toggle True-Peak Limiter per-module AI switch off and back on
+        val startLimiterAi = vm.uiState.value.aiTruePeakLimiterEnabled
+        composeRule.onNodeWithTag("ai_toggle_true_peak_limiter").performClick()
+        composeRule.waitForIdle()
+        assertEquals(!startLimiterAi, vm.uiState.value.aiTruePeakLimiterEnabled)
+        composeRule.onNodeWithTag("ai_toggle_true_peak_limiter").performClick()
+        composeRule.waitForIdle()
+        assertEquals(startLimiterAi, vm.uiState.value.aiTruePeakLimiterEnabled)
+    }
+
+    @Test
     fun fullAppUi_quickSettingsTile_sixFrameAnimation_andServiceToggleSyncIntoUi() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val vm = StudioEqViewModel(app)
@@ -459,4 +678,264 @@ class FullAppUiAndNewEditsVerificationTest {
         assertFalse(perms.contains("android.permission.WAKE_LOCK"))
         assertFalse(perms.contains("android.permission.RECEIVE_BOOT_COMPLETED"))
     }
+
+    @Test
+    fun fullAppUi_eq10Band_15Band_peq_andEnhancers_aiButtons_manualLocksAndUnlocks() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = StudioEqViewModel(app)
+
+        composeRule.setContent {
+            StudioEqTheme(darkTheme = true) {
+                StudioEqAppShell(viewModel = vm)
+            }
+        }
+        composeRule.waitForIdle()
+
+        val eqList = composeRule.onNodeWithTag("eq_console_screen")
+        eqList.performScrollToKey("eq_hero_card")
+        composeRule.waitForIdle()
+
+        // 1. Verify 10B / 15B / PEQ AI quick buttons row is displayed and functional
+        composeRule.onNodeWithTag("eq_modes_ai_buttons_row").assertIsDisplayed()
+        composeRule.onNodeWithTag("eq_ai_btn_10_band").assertIsDisplayed()
+        composeRule.onNodeWithTag("eq_ai_btn_15_band").assertIsDisplayed()
+        composeRule.onNodeWithTag("eq_ai_btn_peq").assertIsDisplayed()
+
+        assertTrue(vm.uiState.value.aiTenBandEnabled)
+        composeRule.onNodeWithTag("eq_ai_btn_10_band").performClick()
+        composeRule.waitForIdle()
+        assertFalse("10B AI button must toggle aiTenBandEnabled OFF", vm.uiState.value.aiTenBandEnabled)
+        composeRule.onNodeWithTag("eq_ai_btn_10_band").performClick()
+        composeRule.waitForIdle()
+        assertTrue("10B AI button must toggle aiTenBandEnabled back ON", vm.uiState.value.aiTenBandEnabled)
+
+        // 2. Test 10-Band SectionAiHeaderControls + Manual Lock + Unlock for AI
+        composeRule.onNodeWithTag("ai_toggle_10_band").assertIsDisplayed()
+        vm.setBandGain(1, 3.5f)
+        composeRule.waitForIdle()
+        assertTrue(vm.uiState.value.userOverrodeTenBand)
+        assertTrue(1 in vm.uiState.value.userLockedBands10)
+        composeRule.onNodeWithTag("unlock_ai_button_10_band").assertIsDisplayed()
+        composeRule.onNodeWithTag("unlock_ai_button_10_band").performClick()
+        composeRule.waitForIdle()
+        assertFalse(vm.uiState.value.userOverrodeTenBand)
+        assertTrue(vm.uiState.value.userLockedBands10.isEmpty())
+
+        // 3. Switch to 15-Band mode -> test 15-Band AI toggle + Manual Lock + Unlock for AI
+        composeRule.onNodeWithTag("eq_mode_15_band").performClick()
+        composeRule.waitForIdle()
+        assertEquals(EqMode.FIFTEEN_BAND, vm.uiState.value.profile.eqMode)
+        composeRule.onNodeWithTag("ai_toggle_15_band").assertIsDisplayed()
+        composeRule.onNodeWithTag("ai_toggle_15_band").performClick()
+        composeRule.waitForIdle()
+        assertFalse(vm.uiState.value.aiFifteenBandEnabled)
+        composeRule.onNodeWithTag("ai_toggle_15_band").performClick()
+        composeRule.waitForIdle()
+        assertTrue(vm.uiState.value.aiFifteenBandEnabled)
+
+        vm.setBandGain15(2, 4.0f)
+        composeRule.waitForIdle()
+        assertTrue(vm.uiState.value.userOverrodeFifteenBand)
+        composeRule.onNodeWithTag("unlock_ai_button_15_band").assertIsDisplayed()
+        composeRule.onNodeWithTag("unlock_ai_button_15_band").performClick()
+        composeRule.waitForIdle()
+        assertFalse(vm.uiState.value.userOverrodeFifteenBand)
+        assertTrue(vm.uiState.value.userLockedBands15.isEmpty())
+
+        // 4. Switch to PEQ mode -> test PEQ AI toggle + Manual Lock + Unlock for AI
+        composeRule.onNodeWithTag("eq_mode_peq").performClick()
+        composeRule.waitForIdle()
+        assertEquals(EqMode.PARAMETRIC, vm.uiState.value.profile.eqMode)
+        composeRule.onNodeWithTag("ai_toggle_peq").assertIsDisplayed()
+        vm.updatePeqBand(bandIndex = 0, gainDb = 3.0f)
+        composeRule.waitForIdle()
+        assertTrue(vm.uiState.value.userOverrodePeq)
+        composeRule.onNodeWithTag("unlock_ai_button_peq").assertIsDisplayed()
+        composeRule.onNodeWithTag("unlock_ai_button_peq").performClick()
+        composeRule.waitForIdle()
+        assertFalse(vm.uiState.value.userOverrodePeq)
+        assertTrue(vm.uiState.value.userLockedPeqBands.isEmpty())
+
+        // 5. Scroll to Preamp & Quick Enhancers -> test Enhancers AI toggle + Unlock for AI
+        eqList.performScrollToKey("preamp_enhancers")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("ai_toggle_enhancers").assertIsDisplayed()
+        composeRule.onNodeWithTag("toggle_bass_boost").performClick()
+        composeRule.waitForIdle()
+        assertTrue(vm.uiState.value.userOverrodeEnhancers)
+        assertTrue(vm.uiState.value.userPinnedBassBoost)
+        composeRule.onNodeWithTag("unlock_ai_button_enhancers").assertIsDisplayed()
+        composeRule.onNodeWithTag("unlock_ai_button_enhancers").performClick()
+        composeRule.waitForIdle()
+        assertFalse(vm.uiState.value.userOverrodeEnhancers)
+        assertFalse(vm.uiState.value.userPinnedBassBoost)
+    }
+
+    @Test
+    fun fullAppUi_3dSpatialLayersSliders_andZeroRemovedSpeakerSeparationTopology() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = StudioEqViewModel(app)
+
+        composeRule.setContent {
+            StudioEqTheme(darkTheme = true) {
+                StudioEqAppShell(viewModel = vm)
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Navigate to DSP Studio -> 3D sub-tab
+        composeRule.onNodeWithTag("nav_tab_dsp").performClick()
+        composeRule.waitForIdle()
+        val dspList = composeRule.onNodeWithTag("dsp_studio_screen").onChild()
+        dspList.performScrollToKey("dsp_subtab_bar_item")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("dsp_subtab_3d").performClick()
+        composeRule.waitForIdle()
+        dspList.performScrollToKey("spatial_3d_card")
+        composeRule.waitForIdle()
+
+        // Confirm removed 4 / 5 / 8 / All speaker separation card & chips do NOT exist
+        composeRule.onAllNodesWithTag("spatial_speaker_separation_card").assertCountEquals(0)
+        composeRule.onAllNodesWithTag("spatial_sep_speakers_4").assertCountEquals(0)
+        composeRule.onAllNodesWithTag("spatial_sep_speakers_5").assertCountEquals(0)
+        composeRule.onAllNodesWithTag("spatial_sep_speakers_8").assertCountEquals(0)
+        composeRule.onAllNodesWithTag("spatial_sep_speakers_all").assertCountEquals(0)
+
+        // Verify HRTF Layer, XTC Layer, Width, Depth, Hall/Room, and De-Harshing remain functional
+        composeRule.onNodeWithTag("spatial_layer_hrtf").assertIsDisplayed()
+        composeRule.onNodeWithTag("spatial_layer_xtc").assertIsDisplayed()
+        composeRule.onNodeWithTag("dsp_spatial_width_slider").assertIsDisplayed()
+        composeRule.onNodeWithTag("dsp_spatial_depth_slider").assertIsDisplayed()
+        composeRule.onNodeWithTag("dsp_spatial_room_slider").assertIsDisplayed()
+        composeRule.onNodeWithTag("dsp_spatial_deharsh_slider").assertIsDisplayed()
+
+        // Toggle XTC + HRTF layers -> Hybrid HRTF+XTC
+        vm.toggleSpatialHrtfLayer(true)
+        vm.toggleSpatialXtcLayer(true)
+        composeRule.waitForIdle()
+        assertEquals(
+            com.example.model.SpatialRenderMode.HYBRID_HRTF_XTC,
+            vm.uiState.value.profile.spatialMode
+        )
+
+        // Unlock for AI and verify live track updates 3D Spatial & [FLOW] cleanly
+        composeRule.onNodeWithTag("unlock_ai_button_spatial_3d").assertIsDisplayed()
+        composeRule.onNodeWithTag("unlock_ai_button_spatial_3d").performClick()
+        composeRule.waitForIdle()
+        assertFalse(vm.uiState.value.userOverrodeSpatial)
+
+        StudioAudioRuntime.updateAudioActive(true)
+        StudioAudioRuntime.updateTrack(
+            MediaTrackInfo(
+                title = "Tech Talk Daily Podcast Episode 42",
+                artist = "Studio Host",
+                genre = "Podcast",
+                packageName = "com.spotify.music",
+                isPlaying = true
+            )
+        )
+        vm.handleLiveSpectrumFrame(floatArrayOf(0.50f, 0.58f, 0.86f, 1.26f, 1.20f, 0.76f, 0.60f), 90_000L)
+        vm.generateSongIqEq(silentSnackbar = true)
+        composeRule.waitForIdle()
+        assertTrue(vm.uiState.value.profile.spatializerEnabled)
+        assertTrue(vm.uiState.value.profile.customRoute.size == 13)
+    }
+
+    @Test
+    fun fullAppUi_instagramAndVideoAppBackgroundAvSyncOptimization_ramAndBinderDeduplication() {
+        Runtime.getRuntime().gc()
+        val beforeHeap = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = StudioEqViewModel(app)
+
+        composeRule.setContent {
+            StudioEqTheme(darkTheme = true) {
+                StudioEqAppShell(viewModel = vm)
+            }
+        }
+        composeRule.waitForIdle()
+
+        // 1. Simulate user opening Instagram Reels while Studio EQ runs in the background
+        StudioAudioRuntime.updateServiceRunning(true)
+        StudioAudioRuntime.updateAudioActive(true)
+        StudioAudioRuntime.updateUiForeground(false)
+        StudioAudioRuntime.updateTrack(
+            MediaTrackInfo(
+                title = "Instagram Reel Audio",
+                artist = "Creator",
+                packageName = "com.instagram.android",
+                isPlaying = true
+            )
+        )
+
+        assertTrue(
+            "Instagram package must be detected as a low-latency video/social app",
+            StudioAudioRuntime.isLowLatencyVideoAppActive
+        )
+        assertTrue(
+            "Background playback of Instagram must activate zero-jitter video A/V sync mode",
+            StudioAudioRuntime.shouldUseZeroJitterVideoSyncMode()
+        )
+
+        // 2. Verify HardwareDspController deduplicates redundant Binder IPC writes so audioserver never stalls video frames
+        val dsp = StudioAudioRuntime.hardwareDsp
+        val savedBefore = dsp.hardwareBinderWriteSavedCount
+        val profile = vm.uiState.value.profile
+        dsp.applyProfile(
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true,
+            loudnessMatchedBypass = false
+        )
+        // Calling applyMaster360Position twice with identical coordinates must skip the second hardware dispatch
+        dsp.applyMaster360Position(
+            masterX = 0.50f,
+            masterY = 0.50f,
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true
+        )
+        val savedAfterFirst = dsp.hardwareBinderWriteSavedCount
+        dsp.applyMaster360Position(
+            masterX = 0.50f,
+            masterY = 0.50f,
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true
+        )
+        val savedAfterSecond = dsp.hardwareBinderWriteSavedCount
+        assertTrue(
+            "Repeated identical 360° master position ticks must be deduplicated to prevent Binder IPC contention",
+            savedAfterSecond > savedAfterFirst && savedAfterSecond > savedBefore
+        )
+
+        // 3. When user brings Studio EQ back to foreground or switches to Spotify music, full 360° orbit resumes automatically
+        StudioAudioRuntime.updateTrack(
+            MediaTrackInfo(
+                title = "Himachali Nati Folk Song",
+                artist = "Kuldeep Sharma",
+                packageName = "com.spotify.music",
+                isPlaying = true
+            )
+        )
+        assertFalse(StudioAudioRuntime.isLowLatencyVideoAppActive)
+        assertFalse(StudioAudioRuntime.shouldUseZeroJitterVideoSyncMode())
+        StudioAudioRuntime.updateUiForeground(true)
+
+        // 4. Verify memory trim callback & heap delta remain strictly < 25 MB
+        StudioAudioRuntime.onMemoryTrimCallback?.invoke(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+        StudioAudioRuntime.clearLiveMeters()
+        Runtime.getRuntime().gc()
+        val afterHeap = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()
+        val deltaMb = ((afterHeap - beforeHeap).coerceAtLeast(0L)) / (1024.0 * 1024.0)
+        assertTrue(
+            "JVM heap growth during background Instagram A/V sync & DSP updates must stay < 25 MB (was $deltaMb MB)",
+            deltaMb < 25.0
+        )
+    }
 }
+

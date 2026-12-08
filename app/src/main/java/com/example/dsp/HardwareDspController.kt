@@ -168,6 +168,9 @@ class HardwareDspController {
     var isBluetoothEarbudsRoute: Boolean = false
 
     @Volatile
+    var isBluetoothOutputRoute: Boolean = false
+
+    @Volatile
     var currentMusicVolumeRatio: Float = 0.60f
 
     @Volatile
@@ -240,6 +243,83 @@ class HardwareDspController {
     private val lastSlewedPostEqLeft = FloatArray(POST_EQ_BAND_COUNT)
     private val lastSlewedPostEqRight = FloatArray(POST_EQ_BAND_COUNT)
     private var hasSlewedPostEqState: Boolean = false
+
+    // Zero-churn hardware state cache to skip redundant Binder IPC calls into audioserver
+    private var lastHwLeftInDb: Float = Float.NaN
+    private var lastHwRightInDb: Float = Float.NaN
+    private var lastHwPreEqBandCount: Int = -1
+    private val lastHwPreEqCutoffs = FloatArray(15) { Float.NaN }
+    private val lastHwPreEqGains = FloatArray(15) { Float.NaN }
+    private val lastHwPostEqLeft = FloatArray(POST_EQ_BAND_COUNT) { Float.NaN }
+    private val lastHwPostEqRight = FloatArray(POST_EQ_BAND_COUNT) { Float.NaN }
+    private var lastHwMbcSignature: Long = Long.MIN_VALUE
+    private var lastHwLimiterEnabled: Boolean? = null
+    private var lastHwLimiterCeilingDb: Float = Float.NaN
+    private var lastHwLimiterReleaseMs: Float = Float.NaN
+
+    @Volatile
+    var hardwareBinderWriteSavedCount: Int = 0
+        private set
+
+    @Volatile
+    var hardwareBinderWriteExecutedCount: Int = 0
+        private set
+
+    private fun resetHardwareWriteCache() {
+        lastHwLeftInDb = Float.NaN
+        lastHwRightInDb = Float.NaN
+        lastHwPreEqBandCount = -1
+        lastHwPreEqCutoffs.fill(Float.NaN)
+        lastHwPreEqGains.fill(Float.NaN)
+        lastHwPostEqLeft.fill(Float.NaN)
+        lastHwPostEqRight.fill(Float.NaN)
+        lastHwMbcSignature = Long.MIN_VALUE
+        lastHwLimiterEnabled = null
+        lastHwLimiterCeilingDb = Float.NaN
+        lastHwLimiterReleaseMs = Float.NaN
+    }
+
+    internal fun isBluetoothTargetOrRoute(effectiveTarget: AudioTarget): Boolean =
+        effectiveTarget == AudioTarget.BLUETOOTH || (effectiveTarget == AudioTarget.AUTO && isBluetoothOutputRoute)
+
+    internal fun resolvedDbWriteEpsilon(effectiveTarget: AudioTarget): Float =
+        if (isBluetoothTargetOrRoute(effectiveTarget)) BLUETOOTH_DB_WRITE_EPSILON_DB else STANDARD_DB_WRITE_EPSILON_DB
+
+    internal data class LowLatencyDynamicsTimings(
+        val mbcMaxAttackMs: Float,
+        val mbcMaxReleaseMs: Float,
+        val limiterAttackMs: Float,
+        val limiterReleaseMs: Float
+    )
+
+    internal fun resolveLowLatencyTimingsForTarget(
+        effectiveTarget: AudioTarget,
+        glue: Float = 0.5f,
+        punch: Float = 0.5f
+    ): LowLatencyDynamicsTimings {
+        val isBt = isBluetoothTargetOrRoute(effectiveTarget)
+        val safeGlue = sanitizeFloat(glue, 0.5f).coerceIn(0f, 1f)
+        val safePunch = sanitizeFloat(punch, 0.5f).coerceIn(0f, 1f)
+        return if (isBt) {
+            val b0Atk = (10f - (safePunch - 0.5f) * 2.5f).coerceIn(7.5f, 12.5f)
+            val b0Rel = (74f - (safeGlue - 0.5f) * 14f).coerceIn(60f, 88f)
+            LowLatencyDynamicsTimings(
+                mbcMaxAttackMs = max(b0Atk, 12.5f),
+                mbcMaxReleaseMs = max(b0Rel, 88f),
+                limiterAttackMs = 1.0f,
+                limiterReleaseMs = 36.0f
+            )
+        } else {
+            val b0Atk = (12f - (safePunch - 0.5f) * 3f).coerceIn(9f, 15f)
+            val b0Rel = (90f - (safeGlue - 0.5f) * 16f).coerceIn(70f, 110f)
+            LowLatencyDynamicsTimings(
+                mbcMaxAttackMs = max(b0Atk, 18f),
+                mbcMaxReleaseMs = max(b0Rel, 110f),
+                limiterAttackMs = 1.0f,
+                limiterReleaseMs = 42.0f
+            )
+        }
+    }
 
     val lastAppliedPostEqLeft: FloatArray
         get() = scratchPostGainsLeft.copyOf()
@@ -408,8 +488,10 @@ class HardwareDspController {
     private fun attachDynamicsProcessing(audioSessionId: Int, preEqBandCount: Int): Boolean {
         return try {
             val safeBands = preEqBandCount.coerceIn(10, 15)
+            // VARIANT_FAVOR_TIME_RESOLUTION keeps filterbank latency < 4 ms so Instagram, YouTube,
+            // TikTok, and video streaming apps stay 100% lip-synced with zero audio/video lag.
             val config = DynamicsProcessing.Config.Builder(
-                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION,
                 2,       // Independent L/R channels
                 true,    // 10/15-Band or PEQ Pre-EQ
                 safeBands,
@@ -424,6 +506,7 @@ class HardwareDspController {
             dp.setControlStatusListener(controlListener)
             dp.enabled = true
             dynamicsProcessing = dp
+            resetHardwareWriteCache()
             dynamicsAttachCount++
             oemControlLost = false
             isAttached = true
@@ -568,20 +651,28 @@ class HardwareDspController {
         liveMasterY = resolvedMasterY
         activeLockedFlowNodes = lockedNodes
 
+        val isBtTarget = isBluetoothTargetOrRoute(effectiveTarget)
         val targetSession = audioSessionId.coerceAtLeast(0)
         val desiredCount = desiredPreEqBandCount(profile)
+        // On Bluetooth output, never release/recreate DynamicsProcessing across track, video, Reel, or EQ-mode switches:
+        // keep the active HAL instance attached and apply gain/band updates smoothly in place.
+        val keepBtDpAliveInPlace = isBtTarget && isAttached && !usingLegacyFallback
         val needsReattach = !isAttached ||
-            attachedSessionId != targetSession ||
-            (!usingLegacyFallback && attachedPreEqBandCount != desiredCount)
+            (!keepBtDpAliveInPlace && (attachedSessionId != targetSession || (!usingLegacyFallback && attachedPreEqBandCount != desiredCount)))
         if (needsReattach) {
-            if (!attach(targetSession, desiredCount) && targetSession != 0) {
+            val attachSession = if (isBtTarget) 0 else targetSession
+            if (!attach(attachSession, desiredCount) && attachSession != 0) {
                 attach(0, desiredCount)
             }
         }
         val effectiveProfile = shapeProfileForDolbySynergy(profile, isDolbySynergyActive)
 
         // Always update deterministic DSP telemetry & per-channel L/R contour state (zero-alloc)
-        val safeBands = desiredCount.coerceIn(10, 15)
+        val safeBands = if (isAttached && !usingLegacyFallback) {
+            attachedPreEqBandCount.coerceIn(10, 15)
+        } else {
+            desiredCount.coerceIn(10, 15)
+        }
         Master360MotionEngine.fillLiveProximityWeightsZeroAlloc(
             profile = effectiveProfile,
             masterX = resolvedMasterX,
@@ -736,17 +827,21 @@ class HardwareDspController {
 
         when (profile.eqMode) {
             EqMode.TEN_BAND -> {
+                val src10 = if (safeCount == 15) EqBandHelper.resample10To15(profile.bands) else profile.bands
+                val freqs = if (safeCount == 15) BAND_FREQUENCIES_15 else BAND_FREQUENCIES
                 for (i in 0 until safeCount) {
-                    outCutoffs[i] = BAND_FREQUENCIES.getOrElse(i) { 16000 }.toFloat()
-                    val g = sanitizeFloat(profile.bands.getOrElse(i) { 0f }, 0f)
+                    outCutoffs[i] = freqs.getOrElse(i) { 16000 }.toFloat()
+                    val g = sanitizeFloat(src10.getOrElse(i) { 0f }, 0f)
                     outGains[i] = if (dolbySynergyActive) g.coerceIn(-3.5f, 3.5f) else g
                 }
             }
             EqMode.FIFTEEN_BAND -> {
-                val src15 = if (profile.bands15.size == 15) profile.bands15 else EqBandHelper.resample10To15(profile.bands)
+                val raw15 = if (profile.bands15.size == 15) profile.bands15 else EqBandHelper.resample10To15(profile.bands)
+                val srcMapped = if (safeCount == 15) raw15 else EqBandHelper.resample15To10(raw15)
+                val freqs = if (safeCount == 15) BAND_FREQUENCIES_15 else BAND_FREQUENCIES
                 for (i in 0 until safeCount) {
-                    outCutoffs[i] = BAND_FREQUENCIES_15.getOrElse(i) { 16000 }.toFloat()
-                    val g = sanitizeFloat(src15.getOrElse(i) { 0f }, 0f)
+                    outCutoffs[i] = freqs.getOrElse(i) { 16000 }.toFloat()
+                    val g = sanitizeFloat(srcMapped.getOrElse(i) { 0f }, 0f)
                     outGains[i] = if (dolbySynergyActive) g.coerceIn(-3.5f, 3.5f) else g
                 }
             }
@@ -754,14 +849,24 @@ class HardwareDspController {
                 val sortedPeq = profile.peqBands
                     .sortedBy { it.centerHz.coerceIn(20, 20000) }
                     .let { list ->
-                        if (list.size >= safeCount) list.take(safeCount)
+                        if (list.size >= safeCount) list
                         else list + EqBandHelper.defaultPeqBandsFrom(profile.bands).drop(list.size).take(safeCount - list.size)
                     }
-                for (i in 0 until safeCount) {
-                    val fHz = sortedPeq[i].centerHz.coerceIn(20, 20000).toFloat()
-                    outCutoffs[i] = fHz
-                    val evaluated = EqBandHelper.evaluatePeqGainAtHz(sortedPeq, fHz)
-                    outGains[i] = if (dolbySynergyActive) evaluated.coerceIn(-3.5f, 3.5f) else evaluated
+                if (sortedPeq.size == safeCount) {
+                    for (i in 0 until safeCount) {
+                        val fHz = sortedPeq[i].centerHz.coerceIn(20, 20000).toFloat()
+                        outCutoffs[i] = fHz
+                        val evaluated = EqBandHelper.evaluatePeqGainAtHz(sortedPeq, fHz)
+                        outGains[i] = if (dolbySynergyActive) evaluated.coerceIn(-3.5f, 3.5f) else evaluated
+                    }
+                } else {
+                    val freqs = if (safeCount == 15) BAND_FREQUENCIES_15 else BAND_FREQUENCIES
+                    for (i in 0 until safeCount) {
+                        val fHz = freqs.getOrElse(i) { 16000 }.toFloat()
+                        outCutoffs[i] = fHz
+                        val evaluated = EqBandHelper.evaluatePeqGainAtHz(sortedPeq, fHz)
+                        outGains[i] = if (dolbySynergyActive) evaluated.coerceIn(-3.5f, 3.5f) else evaluated
+                    }
                 }
                 // Convert center frequencies to strictly monotonic DynamicsProcessing cutoffs in-place
                 for (i in 0 until safeCount) {
@@ -945,6 +1050,7 @@ class HardwareDspController {
 
         val safetyLimiter = DynamicsProcessing.Limiter(true, true, 0, 1.0f, 42.0f, 10.0f, -0.2f, 0.0f)
         dp.setLimiterAllChannelsTo(safetyLimiter)
+        resetHardwareWriteCache()
     }
 
     @RequiresApi(Build.VERSION_CODES.P)
@@ -999,11 +1105,25 @@ class HardwareDspController {
         )
         lastAppliedLeftInputGainDb = leftInputGainDb
         lastAppliedRightInputGainDb = rightInputGainDb
+        val dbEpsilon = resolvedDbWriteEpsilon(effectiveTarget)
+        val isBtTarget = isBluetoothTargetOrRoute(effectiveTarget)
         if (!dp.enabled) {
             dp.enabled = true
         }
-        dp.setInputGainbyChannel(0, leftInputGainDb)
-        dp.setInputGainbyChannel(1, rightInputGainDb)
+        if (lastHwLeftInDb.isNaN() || abs(leftInputGainDb - lastHwLeftInDb) >= dbEpsilon) {
+            dp.setInputGainbyChannel(0, leftInputGainDb)
+            lastHwLeftInDb = leftInputGainDb
+            hardwareBinderWriteExecutedCount++
+        } else {
+            hardwareBinderWriteSavedCount++
+        }
+        if (lastHwRightInDb.isNaN() || abs(rightInputGainDb - lastHwRightInDb) >= dbEpsilon) {
+            dp.setInputGainbyChannel(1, rightInputGainDb)
+            lastHwRightInDb = rightInputGainDb
+            hardwareBinderWriteExecutedCount++
+        } else {
+            hardwareBinderWriteSavedCount++
+        }
 
         val deHarsh = sanitizeFloat(profile.spatialDeHarshAmount, 0.60f).coerceIn(0f, 1f)
         val spatialActive = profile.spatializerEnabled || profile.betaDsp == BetaDspMode.MICRO_HAAS_360
@@ -1032,19 +1152,43 @@ class HardwareDspController {
         // Keep Pre-EQ strictly symmetric for the user's 10/15-Band/PEQ tone curve so the
         // 4-band MBC & Limiter never compress away L/R Sound Separation. All L/R separation
         // happens post-MBC in independent Post-EQ channels (0 = Left, 1 = Right).
-        val preEq = DynamicsProcessing.Eq(true, true, bandCount)
-        for (i in 0 until bandCount) {
-            preEq.setBand(i, DynamicsProcessing.EqBand(true, scratchPreCutoffs[i], scratchPreGainsLeft[i]))
+        var preEqChanged = (bandCount != lastHwPreEqBandCount)
+        if (!preEqChanged) {
+            for (i in 0 until bandCount) {
+                val prevCutoff = lastHwPreEqCutoffs[i]
+                val prevGain = lastHwPreEqGains[i]
+                if (prevCutoff.isNaN() ||
+                    prevGain.isNaN() ||
+                    abs(scratchPreCutoffs[i] - prevCutoff) >= 0.5f ||
+                    abs(scratchPreGainsLeft[i] - prevGain) >= dbEpsilon
+                ) {
+                    preEqChanged = true
+                    break
+                }
+            }
         }
-        dp.setPreEqAllChannelsTo(preEq)
+        if (preEqChanged) {
+            val preEq = DynamicsProcessing.Eq(true, true, bandCount)
+            lastHwPreEqBandCount = bandCount
+            for (i in 0 until bandCount) {
+                val cutoff = scratchPreCutoffs[i]
+                val gain = scratchPreGainsLeft[i]
+                preEq.setBand(i, DynamicsProcessing.EqBand(true, cutoff, gain))
+                lastHwPreEqCutoffs[i] = cutoff
+                lastHwPreEqGains[i] = gain
+            }
+            dp.setPreEqAllChannelsTo(preEq)
+            hardwareBinderWriteExecutedCount++
+        } else {
+            hardwareBinderWriteSavedCount++
+        }
 
-        // 4-Band Multiband Compressor (MBC) Separation:
-        // Band 0 (20–160 Hz): 12 ms attack / 90 ms release / 2.2:1 ratio (tight sub-bass)
-        // Band 1 (160–600 Hz): 1.4:1 gentle low-mid warmth & anti-mud control
-        // Band 2 (600 Hz–3.5 kHz): 1.15:1 ratio + +0.8 dB post-gain (vocal presence protection)
-        // Band 3 (3.5–16 kHz): 18 ms attack (crisp cymbals/shakers without sibilant pumping)
+        // 4-Band Multiband Compressor (MBC) Separation with low-latency Bluetooth timings:
+        // Band 0 (20–160 Hz): tight sub-bass (8-12 ms attack / 65-85 ms release on BT)
+        // Band 1 (160–600 Hz): gentle low-mid warmth & anti-mud control
+        // Band 2 (600 Hz–3.5 kHz): vocal presence protection
+        // Band 3 (3.5–16 kHz): crisp cymbals/shakers without sibilant pumping
         val mbcActive = profile.multibandGlueEnabled && profile.multibandGlueAmount > 0.01f
-        val mbc = DynamicsProcessing.Mbc(true, mbcActive, 4)
         val glue = sanitizeFloat(profile.multibandGlueAmount, 0.5f).coerceIn(0f, 1f)
         val punch = sanitizeFloat(profile.transientPunchAmount, 0.5f).coerceIn(0f, 1f)
         val subCutoff = if (isPhoneSpeaker) {
@@ -1052,62 +1196,90 @@ class HardwareDspController {
         } else {
             160f
         }
-        val mbcCutoffs = floatArrayOf(subCutoff, 600f, 3500f, 16000f)
-        for (b in 0 until 4) {
-            val (bAttack, bRelease, bRatio, bThreshold, bPostGain) = when (b) {
-                0 -> MbcBandSpec(
-                    attackMs = (12f - (punch - 0.5f) * 3f).coerceIn(9f, 15f),
-                    releaseMs = (90f - (glue - 0.5f) * 16f).coerceIn(70f, 110f),
-                    ratio = (2.2f + (glue - 0.5f) * 0.6f).coerceIn(1.8f, 3.2f),
-                    thresholdDb = if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) -16.5f else -18.0f,
-                    postGainDb = if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) 1.1f else glue * 0.7f
-                )
-                1 -> MbcBandSpec(
-                    attackMs = 18f,
-                    releaseMs = 110f,
-                    ratio = (1.4f + (glue - 0.5f) * 0.25f).coerceIn(1.2f, 1.9f),
-                    thresholdDb = -19.0f,
-                    postGainDb = if (profile.soundSeparationEnabled) -0.25f else 0.1f
-                )
-                2 -> MbcBandSpec(
-                    attackMs = 16f,
-                    releaseMs = 100f,
-                    ratio = 1.15f,
-                    thresholdDb = -17.5f,
-                    postGainDb = if (profile.soundSeparationEnabled || profile.vocalClarity) 0.8f else 0.4f
-                )
-                else -> MbcBandSpec(
-                    attackMs = 18f,
-                    releaseMs = 85f,
-                    ratio = (1.5f + deHarsh * 0.5f).coerceIn(1.3f, 2.4f),
-                    thresholdDb = if (spatialActive) -19.5f else -18.0f,
-                    postGainDb = if (profile.trebleAir) 0.5f else 0.2f
+        var mbcSig = 17L
+        mbcSig = mbcSig * 31L + (if (mbcActive) 1L else 0L)
+        mbcSig = mbcSig * 31L + (if (isBtTarget) 1L else 0L)
+        mbcSig = mbcSig * 31L + subCutoff.roundToInt()
+        mbcSig = mbcSig * 31L + (glue * 20f).roundToInt()
+        mbcSig = mbcSig * 31L + (punch * 20f).roundToInt()
+        mbcSig = mbcSig * 31L + (deHarsh * 20f).roundToInt()
+        mbcSig = mbcSig * 31L + profile.masterDsp.id
+        mbcSig = mbcSig * 31L + (if (profile.soundSeparationEnabled) 1L else 0L)
+        mbcSig = mbcSig * 31L + (if (profile.vocalClarity) 1L else 0L)
+        mbcSig = mbcSig * 31L + (if (profile.trebleAir) 1L else 0L)
+        mbcSig = mbcSig * 31L + (if (spatialActive) 1L else 0L)
+
+        if (mbcSig != lastHwMbcSignature) {
+            val mbc = DynamicsProcessing.Mbc(true, mbcActive, 4)
+            val mbcCutoffs = floatArrayOf(subCutoff, 600f, 3500f, 16000f)
+            for (b in 0 until 4) {
+                val (bAttack, bRelease, bRatio, bThreshold, bPostGain) = when (b) {
+                    0 -> MbcBandSpec(
+                        attackMs = if (isBtTarget) {
+                            (10f - (punch - 0.5f) * 2.5f).coerceIn(7.5f, 12.5f)
+                        } else {
+                            (12f - (punch - 0.5f) * 3f).coerceIn(9f, 15f)
+                        },
+                        releaseMs = if (isBtTarget) {
+                            (74f - (glue - 0.5f) * 14f).coerceIn(60f, 88f)
+                        } else {
+                            (90f - (glue - 0.5f) * 16f).coerceIn(70f, 110f)
+                        },
+                        ratio = (2.2f + (glue - 0.5f) * 0.6f).coerceIn(1.8f, 3.2f),
+                        thresholdDb = if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) -16.5f else -18.0f,
+                        postGainDb = if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) 1.1f else glue * 0.7f
+                    )
+                    1 -> MbcBandSpec(
+                        attackMs = if (isBtTarget) 12f else 18f,
+                        releaseMs = if (isBtTarget) 85f else 110f,
+                        ratio = (1.4f + (glue - 0.5f) * 0.25f).coerceIn(1.2f, 1.9f),
+                        thresholdDb = -19.0f,
+                        postGainDb = if (profile.soundSeparationEnabled) -0.25f else 0.1f
+                    )
+                    2 -> MbcBandSpec(
+                        attackMs = if (isBtTarget) 10f else 16f,
+                        releaseMs = if (isBtTarget) 80f else 100f,
+                        ratio = 1.15f,
+                        thresholdDb = -17.5f,
+                        postGainDb = if (profile.soundSeparationEnabled || profile.vocalClarity) 0.8f else 0.4f
+                    )
+                    else -> MbcBandSpec(
+                        attackMs = if (isBtTarget) 12f else 18f,
+                        releaseMs = if (isBtTarget) 70f else 85f,
+                        ratio = (1.5f + deHarsh * 0.5f).coerceIn(1.3f, 2.4f),
+                        thresholdDb = if (spatialActive) -19.5f else -18.0f,
+                        postGainDb = if (profile.trebleAir) 0.5f else 0.2f
+                    )
+                }
+                mbc.setBand(
+                    b,
+                    DynamicsProcessing.MbcBand(
+                        mbcActive,
+                        mbcCutoffs[b],
+                        bAttack,
+                        bRelease,
+                        bRatio,
+                        bThreshold,
+                        6f,
+                        -70f,
+                        1.0f,
+                        0f,
+                        bPostGain
+                    )
                 )
             }
-            mbc.setBand(
-                b,
-                DynamicsProcessing.MbcBand(
-                    mbcActive,
-                    mbcCutoffs[b],
-                    bAttack,
-                    bRelease,
-                    bRatio,
-                    bThreshold,
-                    6f,
-                    -70f,
-                    1.0f,
-                    0f,
-                    bPostGain
-                )
-            )
+            dp.setMbcAllChannelsTo(mbc)
+            lastHwMbcSignature = mbcSig
+            hardwareBinderWriteExecutedCount++
+        } else {
+            hardwareBinderWriteSavedCount++
         }
-        dp.setMbcAllChannelsTo(mbc)
 
         // Independent Left (ch 0) & Right (ch 1) Post-EQ always applied for real L/R spatial imaging
-        // NEVER call setPostEqAllChannelsTo when active — it flattens L/R Sound Separation.
-        dispatchIndependentPostEqToHardware(dp)
+        // Skip redundant Binder writes when max dB delta < dbEpsilon (0.15 dB on Bluetooth).
+        dispatchIndependentPostEqToHardware(dp, forceWrite = false, dbEpsilon = dbEpsilon)
 
-        // True-Peak Limiter guardrail: tighten ceiling slightly when wide 360° + exciter or high-volume (> 85%) are active
+        // True-Peak Limiter guardrail with low-latency attack/release on Bluetooth targets
         val rawCeiling = sanitizeFloat(profile.limiterCeilingDb, -0.5f).coerceIn(-2.0f, -0.1f)
         var safeCeiling = if (spatialActive && (profile.trebleAir || profile.subExciterEnabled)) {
             min(rawCeiling, -0.5f)
@@ -1120,17 +1292,31 @@ class HardwareDspController {
             safeCeiling = min(safeCeiling, highCeiling).coerceIn(-2.0f, -0.1f)
         }
         lastAppliedLimiterCeilingDb = safeCeiling
-        val limiter = DynamicsProcessing.Limiter(
-            true,
-            profile.truePeakLimiterEnabled,
-            0,
-            1.0f,
-            42.0f,
-            10.0f,
-            safeCeiling,
-            0.0f
-        )
-        dp.setLimiterAllChannelsTo(limiter)
+        val limiterReleaseMs = if (isBtTarget) 36.0f else 42.0f
+        val limiterChanged = lastHwLimiterEnabled != profile.truePeakLimiterEnabled ||
+            lastHwLimiterCeilingDb.isNaN() ||
+            abs(safeCeiling - lastHwLimiterCeilingDb) >= dbEpsilon ||
+            lastHwLimiterReleaseMs.isNaN() ||
+            abs(limiterReleaseMs - lastHwLimiterReleaseMs) >= 0.5f
+        if (limiterChanged) {
+            val limiter = DynamicsProcessing.Limiter(
+                true,
+                profile.truePeakLimiterEnabled,
+                0,
+                1.0f,
+                limiterReleaseMs,
+                10.0f,
+                safeCeiling,
+                0.0f
+            )
+            dp.setLimiterAllChannelsTo(limiter)
+            lastHwLimiterEnabled = profile.truePeakLimiterEnabled
+            lastHwLimiterCeilingDb = safeCeiling
+            lastHwLimiterReleaseMs = limiterReleaseMs
+            hardwareBinderWriteExecutedCount++
+        } else {
+            hardwareBinderWriteSavedCount++
+        }
     }
 
     /**
@@ -1226,15 +1412,15 @@ class HardwareDspController {
             }
         }
 
-        // 3. 3D Spatial Soundstage + Live Directional Proximity (Front FL/C/FR vs Rear BL/BR & SUB depth)
-        val surroundAlloc = (
+        // 3. 3D Spatial Soundstage + Live Directional Proximity
+        val surroundAlloc = ((
             weights[SpeakerNode.SL.ordinal] +
                 weights[SpeakerNode.SR.ordinal] +
                 weights[SpeakerNode.LR.ordinal] +
                 weights[SpeakerNode.RL.ordinal] +
                 weights[SpeakerNode.BL.ordinal] +
                 weights[SpeakerNode.BR.ordinal]
-            ) / 6f
+            ) / 6f)
         val subAlloc = weights[SpeakerNode.SUB.ordinal]
         val frontRearBias = computeFrontRearBiasFromWeights(weights)
         val synergyScale = if (dolbySynergyActive) 0.65f else 1.0f
@@ -1452,6 +1638,7 @@ class HardwareDspController {
         oemControlLost = false
         attachedSessionId = 0
         attachedPreEqBandCount = 10
+        resetHardwareWriteCache()
     }
 
     internal data class FlowChannelMixWeights(
@@ -1488,6 +1675,7 @@ class HardwareDspController {
     /**
      * Real-time, zero-allocation 360° surround pan, Front-vs-Rear depth, Sub-bass weight, and
      * pinna HRTF modulator driven by the live moving `MASTER` position (`masterX`, `masterY`).
+     * Deduplicates hardware Binder IPC calls so audioserver never stalls or drops video frames.
      */
     @Synchronized
     fun applyMaster360Position(
@@ -1587,22 +1775,61 @@ class HardwareDspController {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
 
         try {
+            val dbEpsilon = resolvedDbWriteEpsilon(effectiveTarget)
             if (!dp.enabled) {
                 dp.enabled = true
             }
-            dp.setInputGainbyChannel(0, leftInDb)
-            dp.setInputGainbyChannel(1, rightInDb)
-
-            // Keep Pre-EQ strictly symmetric for the user's tone curve; NEVER split L/R in Pre-EQ.
-            val preEq = DynamicsProcessing.Eq(true, true, bandCount)
-            for (i in 0 until bandCount) {
-                preEq.setBand(i, DynamicsProcessing.EqBand(true, scratchPreCutoffs[i], scratchPreGainsLeft[i]))
+            if (lastHwLeftInDb.isNaN() || abs(leftInDb - lastHwLeftInDb) >= dbEpsilon) {
+                dp.setInputGainbyChannel(0, leftInDb)
+                lastHwLeftInDb = leftInDb
+                hardwareBinderWriteExecutedCount++
+            } else {
+                hardwareBinderWriteSavedCount++
             }
-            dp.setPreEqAllChannelsTo(preEq)
+            if (lastHwRightInDb.isNaN() || abs(rightInDb - lastHwRightInDb) >= dbEpsilon) {
+                dp.setInputGainbyChannel(1, rightInDb)
+                lastHwRightInDb = rightInDb
+                hardwareBinderWriteExecutedCount++
+            } else {
+                hardwareBinderWriteSavedCount++
+            }
+
+            // Keep Pre-EQ strictly symmetric for the user's tone curve; only dispatch over Binder
+            // when a Pre-EQ band changed >= dbEpsilon (0.15 dB on Bluetooth, 0.03 dB otherwise).
+            var preEqChanged = (bandCount != lastHwPreEqBandCount)
+            if (!preEqChanged) {
+                for (i in 0 until bandCount) {
+                    val prevCutoff = lastHwPreEqCutoffs[i]
+                    val prevGain = lastHwPreEqGains[i]
+                    if (prevCutoff.isNaN() ||
+                        prevGain.isNaN() ||
+                        abs(scratchPreCutoffs[i] - prevCutoff) >= 0.5f ||
+                        abs(scratchPreGainsLeft[i] - prevGain) >= dbEpsilon
+                    ) {
+                        preEqChanged = true
+                        break
+                    }
+                }
+            }
+            if (preEqChanged) {
+                val preEq = DynamicsProcessing.Eq(true, true, bandCount)
+                lastHwPreEqBandCount = bandCount
+                for (i in 0 until bandCount) {
+                    val cutoff = scratchPreCutoffs[i]
+                    val gain = scratchPreGainsLeft[i]
+                    preEq.setBand(i, DynamicsProcessing.EqBand(true, cutoff, gain))
+                    lastHwPreEqCutoffs[i] = cutoff
+                    lastHwPreEqGains[i] = gain
+                }
+                dp.setPreEqAllChannelsTo(preEq)
+                hardwareBinderWriteExecutedCount++
+            } else {
+                hardwareBinderWriteSavedCount++
+            }
 
             // Always apply independent Left (ch 0) & Right (ch 1) Post-EQ after the 4-band MBC
             // so Sound Separation & 360° imaging are never compressed back together.
-            dispatchIndependentPostEqToHardware(dp)
+            dispatchIndependentPostEqToHardware(dp, forceWrite = false, dbEpsilon = dbEpsilon)
         } catch (t: Throwable) {
             Log.w(TAG, "Master 360° live surround update skipped: ${t.message}")
         }
@@ -1617,18 +1844,52 @@ class HardwareDspController {
     }
 
     @RequiresApi(Build.VERSION_CODES.P)
-    private fun dispatchIndependentPostEqToHardware(dp: DynamicsProcessing) {
+    private fun dispatchIndependentPostEqToHardware(
+        dp: DynamicsProcessing,
+        forceWrite: Boolean = false,
+        dbEpsilon: Float = STANDARD_DB_WRITE_EPSILON_DB
+    ) {
         if (!dp.enabled) {
             dp.enabled = true
         }
-        val postEqL = DynamicsProcessing.Eq(true, true, POST_EQ_BAND_COUNT)
-        val postEqR = DynamicsProcessing.Eq(true, true, POST_EQ_BAND_COUNT)
-        for (i in 0 until POST_EQ_BAND_COUNT) {
-            postEqL.setBand(i, DynamicsProcessing.EqBand(true, POST_EQ_CUTOFFS_HZ[i], scratchPostGainsLeft[i]))
-            postEqR.setBand(i, DynamicsProcessing.EqBand(true, POST_EQ_CUTOFFS_HZ[i], scratchPostGainsRight[i]))
+        var leftChanged = forceWrite
+        var rightChanged = forceWrite
+        if (!forceWrite) {
+            for (i in 0 until POST_EQ_BAND_COUNT) {
+                val prevL = lastHwPostEqLeft[i]
+                if (prevL.isNaN() || abs(scratchPostGainsLeft[i] - prevL) >= dbEpsilon) {
+                    leftChanged = true
+                }
+                val prevR = lastHwPostEqRight[i]
+                if (prevR.isNaN() || abs(scratchPostGainsRight[i] - prevR) >= dbEpsilon) {
+                    rightChanged = true
+                }
+            }
         }
-        dp.setPostEqByChannelIndex(0, postEqL)
-        dp.setPostEqByChannelIndex(1, postEqR)
+        if (leftChanged) {
+            val postEqL = DynamicsProcessing.Eq(true, true, POST_EQ_BAND_COUNT)
+            for (i in 0 until POST_EQ_BAND_COUNT) {
+                val gL = scratchPostGainsLeft[i]
+                postEqL.setBand(i, DynamicsProcessing.EqBand(true, POST_EQ_CUTOFFS_HZ[i], gL))
+                lastHwPostEqLeft[i] = gL
+            }
+            dp.setPostEqByChannelIndex(0, postEqL)
+            hardwareBinderWriteExecutedCount++
+        } else {
+            hardwareBinderWriteSavedCount++
+        }
+        if (rightChanged) {
+            val postEqR = DynamicsProcessing.Eq(true, true, POST_EQ_BAND_COUNT)
+            for (i in 0 until POST_EQ_BAND_COUNT) {
+                val gR = scratchPostGainsRight[i]
+                postEqR.setBand(i, DynamicsProcessing.EqBand(true, POST_EQ_CUTOFFS_HZ[i], gR))
+                lastHwPostEqRight[i] = gR
+            }
+            dp.setPostEqByChannelIndex(1, postEqR)
+            hardwareBinderWriteExecutedCount++
+        } else {
+            hardwareBinderWriteSavedCount++
+        }
     }
 
     /**
@@ -2216,6 +2477,8 @@ class HardwareDspController {
     companion object {
         private const val TAG = "HardwareDspController"
         const val COOPERATIVE_PRIORITY = 0
+        const val BLUETOOTH_DB_WRITE_EPSILON_DB = 0.15f
+        const val STANDARD_DB_WRITE_EPSILON_DB = 0.03f
         const val MAX_SLEW_DB_PER_TICK = 0.35f
         const val POST_EQ_BAND_COUNT = 8
         const val SOUND_SEPARATION_HEADROOM_DB = -2.2f

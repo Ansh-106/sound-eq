@@ -92,8 +92,14 @@ class StudioAudioService : Service() {
 
             when (action) {
                 AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
-                    StudioAudioRuntime.bindAudioSession(sessionId)
-                    telemetryMonitor?.rebindSessionIfNeeded(sessionId)
+                    if (StudioAudioRuntime.isBluetoothOutputActive()) {
+                        // Keep stable global mix session 0 on Bluetooth so Reel/video switches never tear down DSP/Visualizer
+                        StudioAudioRuntime.bindAudioSession(0)
+                        telemetryMonitor?.rebindSessionIfNeeded(0)
+                    } else {
+                        StudioAudioRuntime.bindAudioSession(sessionId)
+                        telemetryMonitor?.rebindSessionIfNeeded(sessionId)
+                    }
                     updateNotification(isSleeping = !isScreenInteractive)
                 }
                 AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
@@ -137,10 +143,10 @@ class StudioAudioService : Service() {
         }
     }
 
-    // Battery-safe 360° Master surround motion loop (~12.5 Hz ONLY while screen is ON, audio is playing & song needs motion)
+    // Battery-safe 360° Master surround motion loop (~12.5 Hz in foreground, 5 Hz in background, paused during background video apps)
     private val masterOrbitRunnable = object : Runnable {
         override fun run() {
-            if (!isScreenInteractive) {
+            if (!isScreenInteractive || StudioAudioRuntime.shouldUseZeroJitterVideoSyncMode()) {
                 isOrbitLoopRunning = false
                 StudioAudioRuntime.isOrbitLoopActive = false
                 lastOrbitTickMs = 0L
@@ -155,14 +161,19 @@ class StudioAudioService : Service() {
                 return
             }
             StudioAudioRuntime.isOrbitLoopActive = true
+            val tickIntervalMs = when {
+                StudioAudioRuntime.isBluetoothOutputActive() -> StudioAudioRuntime.BLUETOOTH_ORBIT_TICK_INTERVAL_MS
+                StudioAudioRuntime.isUiForeground.value -> ORBIT_TICK_INTERVAL_MS
+                else -> BACKGROUND_ORBIT_TICK_INTERVAL_MS
+            }
             val now = android.os.SystemClock.uptimeMillis()
             if (now < StudioAudioRuntime.aiTeleportHoldUntilMs) {
                 // Hold crisply at the AI teleport landing vantage point so the jump is clearly heard
                 lastOrbitTickMs = now
-                mainHandler.postDelayed(this, ORBIT_TICK_INTERVAL_MS)
+                mainHandler.postDelayed(this, tickIntervalMs)
                 return
             }
-            val dt = if (lastOrbitTickMs == 0L) ORBIT_TICK_INTERVAL_MS else (now - lastOrbitTickMs).coerceIn(16L, 250L)
+            val dt = if (lastOrbitTickMs == 0L) tickIntervalMs else (now - lastOrbitTickMs).coerceIn(16L, 300L)
             lastOrbitTickMs = now
             orbitPhaseRad = Master360MotionEngine.advancePhase(
                 currentPhaseRad = orbitPhaseRad,
@@ -190,7 +201,7 @@ class StudioAudioService : Service() {
                 aiResolvedPattern = motion.pattern
             )
             StudioAudioRuntime.updateLiveMasterPosition(nextX, nextY, applyHardwareDsp = true)
-            mainHandler.postDelayed(this, ORBIT_TICK_INTERVAL_MS)
+            mainHandler.postDelayed(this, tickIntervalMs)
         }
     }
 
@@ -319,6 +330,7 @@ class StudioAudioService : Service() {
         }
 
         val shouldRunOrbit = isScreenInteractive &&
+            !StudioAudioRuntime.shouldUseZeroJitterVideoSyncMode() &&
             StudioAudioRuntime.resolveActiveMotionParameters(musicPlaying = musicActive).shouldMove
         if (shouldRunOrbit && !isOrbitLoopRunning) {
             isOrbitLoopRunning = true
@@ -477,6 +489,7 @@ class StudioAudioService : Service() {
         private const val NOTIFICATION_ID = 4102
         private const val ACTIVE_POLL_INTERVAL_MS = 1000L
         private const val ORBIT_TICK_INTERVAL_MS = 80L
+        private const val BACKGROUND_ORBIT_TICK_INTERVAL_MS = 200L
         const val ACTION_STOP = "com.example.audio.ACTION_STOP_DSP_SERVICE"
 
         fun start(context: Context): Boolean {

@@ -64,13 +64,36 @@ object PresetLibraryAiIntelligence {
         SPEECH_DIALOGUE("Spoken / Dialogue", 420)
     }
 
+    enum class StreamingPlatform(val label: String, val isLoudnessNormalized: Boolean) {
+        YOUTUBE("YouTube", true),
+        YOUTUBE_MUSIC("YouTube Music", true),
+        SPOTIFY("Spotify", true),
+        APPLE_MUSIC("Apple Music", true),
+        SOUNDCLOUD("SoundCloud", false),
+        AMAZON_TIDAL_DEEZER("Hi-Res Streaming", false),
+        DESI_STREAMING("Desi Music App", true),
+        CINEMA_VIDEO("Cinema & Video", true),
+        PODCAST_AUDIOBOOK("Podcast & Spoken", true),
+        GAMING("Gaming", false),
+        LOCAL_OR_OTHER("Local / Media Player", false)
+    }
+
+    data class TruePeakLimiterDecision(
+        val truePeakLimiterEnabled: Boolean,
+        val limiterCeilingDb: Float,
+        val preampDb: Float,
+        val rationale: String
+    )
+
     data class SongClassification(
         val songType: SongType,
         val section: SongSection,
         val confidence: Float,
         val hasExplicitGenreSignal: Boolean,
         val matchedMetadataPresetId: String?,
-        val explanation: String
+        val explanation: String,
+        val detectedGenreTitle: String = "",
+        val streamingPlatform: StreamingPlatform = StreamingPlatform.LOCAL_OR_OTHER
     )
 
     data class PresetDecision(
@@ -151,6 +174,11 @@ object PresetLibraryAiIntelligence {
         "user", "phone", "speaker", "late", "night"
     )
 
+    private val NON_GENRE_SINGLE_WORD_PHRASES = setOf(
+        "stadium", "concert", "arena", "theater", "theatre", "cabin", "warmth", "clarity",
+        "focus", "boost", "radio", "session", "quartet", "trio", "ensemble", "orchestra"
+    )
+
     /** Extra curated semantic keywords for the 25 flagship presets so all 236 presets share unified indexing. */
     private val FLAGSHIP_KEYWORDS: Map<String, String> = mapOf(
         "atmos_3d" to "atmos dolby spatial 3d ultra immersive surround binaural",
@@ -163,7 +191,7 @@ object PresetLibraryAiIntelligence {
         "pahari_folk_nati" to "pahari pahadi himachali nati kulluvi kullu kangra mandi shimla dhol bansuri",
         "electronic_edm_stage" to "edm electronic festival club rave mainstage drop synth electro",
         "hiphop_trap_808" to "hip-hop hiphop trap rap 808 drill boom bap beats urban",
-        "rock_live_stage" to "rock live concert arena band guitar snare drums anthem",
+        "rock_live_stage" to "rock live concert arena band guitar snare drums anthem riff",
         "acoustic_vocal_intimate" to "acoustic unplugged ballad singer songwriter intimate guitar piano vocal",
         "flat_ref" to "reference flat monitor mastering uncolored analytical linear bit-perfect",
         "master_glue" to "glue pop funk indie mixdown session disco balanced radio",
@@ -180,9 +208,89 @@ object PresetLibraryAiIntelligence {
         "stereo_1m_analog_wide" to "analog warm tube vinyl guitar blues vintage classic rock"
     )
 
+    /**
+     * Curated global artist, producer, channel, and streaming-tag dictionary indexed by preset ID
+     * so Genre-First detection recognizes artists and channel tags from YouTube, YouTube Music,
+     * Spotify, Apple Music, SoundCloud, JioSaavn, Wynk, and Gaana even when the song title itself
+     * has no explicit genre word.
+     */
+    private val ARTIST_AND_STREAMING_KEYWORDS: Map<String, String> = mapOf(
+        "wg_bollywood_modern" to "arijit singh shreya ghoshal pritam vishal shekhar t-series tseries sony music india zee music bollywood hit",
+        "wg_bollywood_retro" to "kishore kumar lata mangeshkar mohammed rafi asha bhosle rd burman mukesh",
+        "wg_punjabi_bhangra" to "diljit dosanjh karan aujla ap dhillon sidhu moosewala shubh guru randhawa jazzy b daler mehndi speed records",
+        "wg_sufi_qawwali" to "nusrat fateh ali khan rahat fateh ali khan abida parveen sabri brothers wadali brothers coke studio",
+        "wg_ghazal_intimate" to "jagjit singh ghulam ali mehdi hassan pankaj udhas talat aziz",
+        "wg_hindustani_classical" to "ravi shankar zakir hussain hariprasad chaurasia bhimsen joshi jasraj amjad ali khan shivkumar sharma",
+        "wg_carnatic_classical" to "ms subbulakshmi balamuralikrishna lalgudi jayashri tmk",
+        "wg_garhwali_kumaoni" to "narendra singh negi gajendra rana pappu karki priyanka meher pandavaas",
+        "wg_kashmiri_rouf" to "kashmiri rouf santoor rabab dogri folk",
+        "wg_rajasthani_folk" to "mame khan swaroop khan langa manganiyar padharo mhare des",
+        "wg_marathi_lavani" to "ajay atul shahir sabale marathi natyasangeet",
+        "wg_bengali_rabindra" to "paban das baul parvati baul rabindra sangeet anupam roy",
+        "wg_himachali_nati" to "kuldeep sharma karnail rana hansraj raghuwanshi vicky chauhan inder jeet himachali nati pahari",
+        "wg_kpop" to "bts blackpink twice stray kids newjeans aespa exo seventeen ive le sserafim jungkook hybe sm jyp",
+        "wg_jpop" to "yoasobi ado kenshi yonezu lisa radwimps utada hikaru official hige dandism anime opening op ed",
+        "wg_cpop_mandopop" to "jay chou jj lin eason chan mayday",
+        "wg_synth_pop" to "the weeknd dua lipa chvrches depeche mode pet shop boys a-ha blinding lights",
+        "wg_indie_pop" to "billie eilish lana del rey clairo lorde phoebe bridgers tame impala",
+        "wg_reggaeton" to "bad bunny j balvin karol g daddy yankee feid rauw alejandro ozuna maluma",
+        "wg_afrobeats" to "burna boy wizkid davido rema tems asake ayra starr ckay",
+        "wg_amapiano" to "kabza de small dj maphorisa tyla focalistic uncle waffles musa keys",
+        "wg_phonk_drift" to "kordhell playaphonk dvrst interworld sxmpra hensonn drift phonk",
+        "wg_uk_drill" to "central cee stormzy skepta dave headie one pop smoke",
+        "wg_modern_trap" to "travis scott future metro boomin playboi carti 21 savage lil baby",
+        "wg_boom_bap" to "nas wu-tang tupac biggie mobb deep a tribe called quest j dilla",
+        "wg_contemporary_rnb" to "drake post malone juice wrld kid laroi don toliver",
+        "wg_neo_soul" to "erykah badu d'angelo sza frank ocean daniel caesar h.e.r. steve lacy",
+        "wg_techno_berlin" to "charlotte de witte amelie lens adam beyer carl cox richie hawtin drumcode",
+        "wg_tech_house" to "fred again disclosure fisher peggy gou chris lake defected",
+        "wg_trance_uplifting" to "armin van buuren above & beyond tiesto paul van dyk ferry corsten state of trance",
+        "wg_dubstep" to "skrillex excision subtronics zomboy virtual riot",
+        "wg_drum_and_bass" to "pendulum sub focus chase & status wilkinson netsky andy c",
+        "wg_synthwave" to "kavinsky carpenter brut perturbator the midnight gunship timecop1983",
+        "wg_lofi_hiphop" to "lofi girl chilledcow nujabes idealism jinsang potsu",
+        "wg_classic_rock" to "queen led zeppelin pink floyd ac/dc eagles fleetwood mac rolling stones",
+        "wg_alt_rock" to "arctic monkeys radiohead the strokes killers muse nirvana foo fighters",
+        "wg_heavy_metal" to "metallica iron maiden black sabbath judas priest megadeth slayer",
+        "wg_metalcore" to "bring me the horizon architects spiritbox sleep token parkway drive",
+        "wg_punk_rock" to "blink-182 green day my chemical romance fall out boy paramore",
+        "wg_bebop_hardbop" to "miles davis john coltrane charlie parker bill evans thelonious monk",
+        "wg_bossa_nova" to "antonio carlos jobim joao gilberto stan getz astrud gilberto",
+        "wg_symphony_orchestra" to "beethoven mozart bach tchaikovsky mahler chopin vivaldi berliner philharmoniker",
+        "wg_film_score_epic" to "hans zimmer ludwig goransson john williams ramin djawadi two steps from hell",
+        "wg_roots_reggae" to "bob marley peter tosh chronixx koffee",
+        "wg_salsa" to "marc anthony celia cruz hector lavoe ruben blades",
+        "wg_flamenco" to "paco de lucia camaron de la isla rosalia vicente amigo"
+    )
+
+    private val APP_YOUTUBE_REGEX = Regex("com\\.google\\.android\\.youtube(\\.tv)?$|vanced|revanced|newpipe|smarttubenext")
+    private val APP_YTMUSIC_REGEX = Regex("youtube\\.music|youtubemusic")
+    private val APP_SPOTIFY_REGEX = Regex("com\\.spotify\\.music|spotify")
+    private val APP_APPLE_MUSIC_REGEX = Regex("com\\.apple\\.android\\.music")
+    private val APP_SOUNDCLOUD_REGEX = Regex("com\\.soundcloud\\.android|soundcloud")
+    private val APP_HIRES_STREAM_REGEX = Regex("tidal|deezer|amazon\\.mp3|qobuz|poweramp|neutron|usbplayerpro")
+    private val APP_DESI_STREAM_REGEX = Regex("jiosaavn|saavn|gaana|wynk|hungama|resso")
     private val APP_PODCAST_REGEX = Regex("podcast|audible|castbox|pocketcasts|overcast|stitcher|radiopublic|storytel")
     private val APP_CINEMA_REGEX = Regex("netflix|primevideo|amazon\\.avod|disney|hotstar|hbo|hulu|vlc|mxtech|plex|jellyfin|jiocinema|sonyliv|zee5")
     private val APP_GAMING_REGEX = Regex("pubg|bgmi|codm|callofduty|freefire|garena|genshin|valorant|supercell|roblox|minecraft|asphalt|ea\\.game")
+
+    fun detectStreamingPlatform(packageName: String): StreamingPlatform {
+        val pkg = packageName.lowercase().trim()
+        if (pkg.isEmpty()) return StreamingPlatform.LOCAL_OR_OTHER
+        return when {
+            APP_YTMUSIC_REGEX.containsMatchIn(pkg) -> StreamingPlatform.YOUTUBE_MUSIC
+            APP_YOUTUBE_REGEX.containsMatchIn(pkg) -> StreamingPlatform.YOUTUBE
+            APP_SPOTIFY_REGEX.containsMatchIn(pkg) -> StreamingPlatform.SPOTIFY
+            APP_APPLE_MUSIC_REGEX.containsMatchIn(pkg) -> StreamingPlatform.APPLE_MUSIC
+            APP_SOUNDCLOUD_REGEX.containsMatchIn(pkg) -> StreamingPlatform.SOUNDCLOUD
+            APP_HIRES_STREAM_REGEX.containsMatchIn(pkg) -> StreamingPlatform.AMAZON_TIDAL_DEEZER
+            APP_DESI_STREAM_REGEX.containsMatchIn(pkg) -> StreamingPlatform.DESI_STREAMING
+            APP_CINEMA_REGEX.containsMatchIn(pkg) -> StreamingPlatform.CINEMA_VIDEO
+            APP_PODCAST_REGEX.containsMatchIn(pkg) -> StreamingPlatform.PODCAST_AUDIOBOOK
+            APP_GAMING_REGEX.containsMatchIn(pkg) -> StreamingPlatform.GAMING
+            else -> StreamingPlatform.LOCAL_OR_OTHER
+        }
+    }
 
     /** Complete lazy index of ALL 236 selectable built-in presets (excludes only "auto"). */
     val indexedPresets: List<IndexedPreset> by lazy {
@@ -210,11 +318,13 @@ object PresetLibraryAiIntelligence {
             } else {
                 append(WorldGenrePresetLibrary.keywordsFor(preset.id))
             }
+            append(' ')
+            append(ARTIST_AND_STREAMING_KEYWORDS[preset.id].orEmpty())
         }.lowercase()
 
         // Exact phrases: full title + split on "&" / "/" / ":" so e.g. "Sufi & Qawwali" matches "sufi" or "qawwali"
         val phrases = LinkedHashSet<String>()
-        if (titleLower.length >= 4 && titleLower !in GENERIC_STOPWORDS) {
+        if (titleLower.length >= 4 && titleLower !in GENERIC_STOPWORDS && titleLower !in NON_GENRE_SINGLE_WORD_PHRASES) {
             phrases.add(titleLower)
         }
         titleLower
@@ -223,7 +333,10 @@ object PresetLibraryAiIntelligence {
             .split('&', '/', ':', '(', ')', ',')
             .forEach { part ->
                 val cleanPart = part.trim()
-                if (cleanPart.length >= 4 && cleanPart !in GENERIC_STOPWORDS) {
+                if (cleanPart.length >= 4 &&
+                    cleanPart !in GENERIC_STOPWORDS &&
+                    cleanPart !in NON_GENRE_SINGLE_WORD_PHRASES
+                ) {
                     phrases.add(cleanPart)
                 }
             }
@@ -282,10 +395,10 @@ object PresetLibraryAiIntelligence {
         return when {
             id == "fps_esports" || id.contains("esports") || id.contains("gaming") || id.contains("fps") || id.contains("racing") ->
                 SongType.GAMING_ESPORTS
-            id == "vocal_speech" || id.contains("podcast") || id.contains("speech") || id.contains("audiobook") ||
+            id == "vocal_speech" || id == "wg_hearing_clarity" || id.contains("podcast") || id.contains("speech") || id.contains("audiobook") ||
                 id.contains("news") || id.contains("asmr") || id.contains("dialogue") || id.contains("commentary") ->
                 SongType.SPEECH_PODCAST
-            id == "cinema_3d" || id == "master_cinema" || id == "atmos_3d" ||
+            id == "cinema_3d" || id == "master_cinema" || id == "atmos_3d" || id == "wg_sports_stadium" ||
                 (cat == WorldGenrePresetLibrary.CAT_CINEMA_UTILITY && (id.contains("cinema") || id.contains("movie") || id.contains("action") || id.contains("anime") || id.contains("scifi") || id.contains("horror") || id.contains("trailer") || id.contains("imax") || id.contains("tv"))) ->
                 SongType.CINEMA_SOUNDTRACK
             id == "pahari_folk_nati" || id.contains("nati") || id.contains("pahari") || id.contains("garhwali") ||
@@ -303,14 +416,17 @@ object PresetLibraryAiIntelligence {
                 id.contains("unplugged") || id.contains("singer") || id.contains("shoegaze") || id.contains("dream_pop") ->
                 SongType.ACOUSTIC_BALLAD_CHILL
             cat == WorldGenrePresetLibrary.CAT_POP_VOCAL || id == "harman_2020" || id == "master_glue" ||
-                id == "stereo_1m_vocal_anchor" || id == "stereo_1m_xtc_speaker" ->
+                id == "stereo_1m_vocal_anchor" || id == "stereo_1m_xtc_speaker" ||
+                id == "wg_cassette_tape" || id == "wg_small_phone_clarity" ->
                 SongType.POP_MODERN_VOCAL
             cat == WorldGenrePresetLibrary.CAT_HIPHOP_RNB || id == "psycho_bass" || id == "hiphop_trap_808" ->
                 SongType.HIPHOP_TRAP_RNB
             cat == WorldGenrePresetLibrary.CAT_ELECTRONIC || id == "electronic_edm_stage" || id == "master_club" ||
-                id == "boult_q60" || id == "stereo_1m_club_sub" || id == "stereo_1m_holographic" ->
+                id == "boult_q60" || id == "stereo_1m_club_sub" || id == "stereo_1m_holographic" ||
+                id == "wg_workout_hiit" || id == "wg_outdoor_party" || id == "wg_car_audio_cabin" ->
                 SongType.ELECTRONIC_EDM_CLUB
-            cat == WorldGenrePresetLibrary.CAT_ROCK_METAL || id == "rock_live_stage" || id == "stereo_1m_analog_wide" ->
+            cat == WorldGenrePresetLibrary.CAT_ROCK_METAL || id == "rock_live_stage" || id == "stereo_1m_analog_wide" ||
+                id == "wg_vinyl_turntable" ->
                 SongType.ROCK_METAL_PUNK
             cat == WorldGenrePresetLibrary.CAT_JAZZ_BLUES || id == "stereo_1m_binaural_velour" ->
                 SongType.JAZZ_BLUES_SOUL
@@ -617,14 +733,183 @@ object PresetLibraryAiIntelligence {
             else -> 0.76f
         }
 
-        val explanation = "${songType.label} • ${section.label}"
+        val streamingPlatform = detectStreamingPlatform(packageName)
+        val detectedGenreTitle = bestMetaPreset?.preset?.title ?: songType.label
+        val platformPrefix = if (streamingPlatform != StreamingPlatform.LOCAL_OR_OTHER) "${streamingPlatform.label}: " else ""
+        val explanation = "$platformPrefix${songType.label} • ${section.label}"
         return SongClassification(
             songType = songType,
             section = section,
             confidence = confidence,
             hasExplicitGenreSignal = hasExplicitGenre,
             matchedMetadataPresetId = bestMetaPreset?.preset?.id,
-            explanation = explanation
+            explanation = explanation,
+            detectedGenreTitle = detectedGenreTitle,
+            streamingPlatform = streamingPlatform
+        )
+    }
+
+    /**
+     * AI True-Peak Limiter & Headroom Mastering Controller.
+     *
+     * Teaches the AI how to operate the hardware `DynamicsProcessing.Limiter` (`truePeakLimiterEnabled`
+     * and `limiterCeilingDb` in `-2.0..-0.1 dBTP`) and gain-staged preamp headroom (`-2.0..0.0 dB`):
+     *
+     * 1. **When to Enable vs Bypass (`truePeakLimiterEnabled`):**
+     *    - **Enabled (`true`)** on 99% of music, cinema, gaming, and streaming playback to guarantee
+     *      zero inter-sample DAC clipping across EQ boosts, Sub-Bass Exciter harmonics, 3D Spatial
+     *      HRTF/XTC crossfeeds, and mid-song Chorus/Bass Drops.
+     *    - **Pure Bit-Perfect Bypass (`false`)** ONLY when `MasterDspMode.REFERENCE_LINEAR` is active
+     *      on a high-headroom `WIRED_USB` DAC (`crestRatio > 1.55f`), `bassBoost == false`, and peak
+     *      positive EQ boost is `<= 1.5 dB` (audiophile bit-linear monitoring).
+     * 2. **How to Set the Exact True-Peak Ceiling (`limiterCeilingDb` in `-2.0..-0.1 dBTP`):**
+     *    - Starts from the song's genre & section baseline (`-0.3 dBTP` for intimate vocal/speech/jazz/
+     *      classical, `-0.4 dBTP` for pop/rock/acoustic, `-0.5 dBTP` for Bollywood/Folk/Latin/Cinema,
+     *      `-0.6 dBTP` for heavy EDM/Hip-Hop/Trap/Phonk/808 sub-bass).
+     *    - Tightens dynamically for mid-song `CHORUS_DROP` (`-0.15 dBTP`), high crest transients
+     *      (`crestRatio > 1.38f`), heavy positive EQ boosts (`maxPositiveBandDb > 4.0 dB`), active
+     *      Sub-Bass Exciter + 3D Spatializer stacking (`-0.10 dBTP`), Phone Speaker / Bluetooth Speaker
+     *      micro-driver protection (`-0.15 dBTP`), high system volume (`> 85%`), and lossy streaming
+     *      AAC/Opus inter-sample peak guard on YouTube / YouTube Music / Spotify / SoundCloud (`-0.10 dBTP`).
+     */
+    fun evaluateTruePeakLimiterAi(
+        songType: SongType,
+        section: SongSection,
+        masterDsp: MasterDspMode,
+        effectiveTarget: AudioTarget,
+        outputKind: ConnectedOutputKind,
+        streamingPlatform: StreamingPlatform,
+        bassEnergy: Float,
+        crestRatio: Float,
+        subExciterEnabled: Boolean,
+        subExciterAmount: Float,
+        transientPunchAmount: Float,
+        spatialEnabled: Boolean,
+        spatialWidth: Float,
+        maxPositiveBandDb: Float = 2.5f,
+        userPinnedBassBoost: Boolean = false,
+        presetCeilingDb: Float? = null,
+        musicVolumeRatio: Float = 0.70f,
+        dolbySynergyActive: Boolean = false
+    ): TruePeakLimiterDecision {
+        val isUsbDac = effectiveTarget == AudioTarget.WIRED_USB || outputKind == ConnectedOutputKind.USB_DAC
+        val isPhoneSpeaker = effectiveTarget == AudioTarget.PHONE_SPEAKER || outputKind == ConnectedOutputKind.PHONE_SPEAKER
+        val isBtSpeaker = outputKind == ConnectedOutputKind.BLUETOOTH_SPEAKER
+
+        // Audiophile Bit-Linear Reference Bypass rule
+        val shouldBypassForBitPerfectReference = masterDsp == MasterDspMode.REFERENCE_LINEAR &&
+            isUsbDac &&
+            !userPinnedBassBoost &&
+            crestRatio > 1.55f &&
+            maxPositiveBandDb <= 1.5f &&
+            section != SongSection.CHORUS_DROP
+
+        if (shouldBypassForBitPerfectReference) {
+            return TruePeakLimiterDecision(
+                truePeakLimiterEnabled = false,
+                limiterCeilingDb = -0.2f,
+                preampDb = -0.3f,
+                rationale = "Bit-Linear USB Reference Bypass (-0.2 dBTP guard)"
+            )
+        }
+
+        // 1. Genre & Song-Type Baseline Ceiling
+        var ceiling = when (songType) {
+            SongType.SPEECH_PODCAST -> -0.3f
+            SongType.ACOUSTIC_BALLAD_CHILL,
+            SongType.JAZZ_BLUES_SOUL,
+            SongType.CLASSICAL_ORCHESTRAL -> -0.3f
+            SongType.POP_MODERN_VOCAL,
+            SongType.ROCK_METAL_PUNK,
+            SongType.WORLD_TRADITIONAL,
+            SongType.GAMING_ESPORTS -> -0.4f
+            SongType.INDIAN_FOLK_PAHARI,
+            SongType.BOLLYWOOD_DESI_POP,
+            SongType.LATIN_REGGAE_AFRO,
+            SongType.CINEMA_SOUNDTRACK -> -0.5f
+            SongType.HIPHOP_TRAP_RNB,
+            SongType.ELECTRONIC_EDM_CLUB -> -0.6f
+        }
+
+        // Blend with engineered preset ceiling if more protective
+        if (presetCeilingDb != null && presetCeilingDb in -2.0f..-0.1f) {
+            ceiling = (ceiling * 0.65f + presetCeilingDb * 0.35f)
+        }
+
+        // 2. Live Mid-Song Musical Section Adaptation
+        when (section) {
+            SongSection.CHORUS_DROP -> ceiling -= 0.15f
+            SongSection.PRE_CHORUS_BUILD -> ceiling -= 0.08f
+            SongSection.CINEMATIC_SWELL -> ceiling -= 0.10f
+            SongSection.QUIET_BRIDGE,
+            SongSection.INTRO_AMBIENT,
+            SongSection.SPEECH_DIALOGUE -> ceiling = (ceiling + 0.12f).coerceAtMost(-0.2f)
+            else -> Unit
+        }
+
+        // 3. Harmonic Drive, Crest Factor & Positive EQ Gain Load
+        if (bassEnergy >= 1.25f) {
+            ceiling -= ((bassEnergy - 1.20f) * 0.25f).coerceIn(0f, 0.22f)
+        }
+        if (subExciterEnabled && subExciterAmount >= 0.52f) {
+            ceiling -= 0.08f
+        }
+        if (transientPunchAmount >= 0.60f && crestRatio >= 1.32f) {
+            ceiling -= 0.08f
+        }
+        if (spatialEnabled && spatialWidth >= 1.24f && subExciterEnabled) {
+            ceiling -= 0.08f
+        }
+        if (maxPositiveBandDb > 4.2f) {
+            ceiling -= ((maxPositiveBandDb - 4.2f) * 0.05f).coerceIn(0f, 0.18f)
+        }
+        if (userPinnedBassBoost) {
+            ceiling -= 0.12f
+        }
+
+        // 4. Streaming Codec Inter-Sample Peak Guard (YouTube / YT Music / Spotify / SoundCloud AAC/Opus)
+        if (streamingPlatform == StreamingPlatform.YOUTUBE ||
+            streamingPlatform == StreamingPlatform.YOUTUBE_MUSIC ||
+            streamingPlatform == StreamingPlatform.SPOTIFY ||
+            streamingPlatform == StreamingPlatform.SOUNDCLOUD
+        ) {
+            ceiling -= 0.06f
+        }
+
+        // 5. Hardware Transducer & High-Volume Protection
+        if (isPhoneSpeaker) {
+            ceiling = minOf(ceiling, -0.6f)
+            if (bassEnergy >= 1.15f) ceiling -= 0.12f
+        } else if (isBtSpeaker) {
+            ceiling = if (section == SongSection.CHORUS_DROP || userPinnedBassBoost || bassEnergy >= 1.40f) {
+                minOf(ceiling, -0.6f)
+            } else {
+                -0.5f
+            }
+        }
+        if (musicVolumeRatio > 0.85f) {
+            val highVolFactor = ((musicVolumeRatio - 0.85f) / 0.15f).coerceIn(0f, 1f)
+            ceiling -= if (isPhoneSpeaker) (0.35f * highVolFactor) else (0.20f * highVolFactor)
+        }
+        if (dolbySynergyActive) {
+            ceiling = minOf(ceiling, -0.6f)
+        }
+
+        val quantizedCeiling = ((ceiling.coerceIn(-1.6f, -0.2f) * 10f).toInt() / 10f).coerceIn(-2.0f, -0.1f)
+        val recommendedPreamp = when {
+            userPinnedBassBoost || (section == SongSection.CHORUS_DROP && bassEnergy >= 1.25f) -> -1.3f
+            quantizedCeiling <= -0.8f -> -1.1f
+            quantizedCeiling <= -0.6f -> -0.9f
+            songType == SongType.SPEECH_PODCAST || section == SongSection.QUIET_BRIDGE -> -0.5f
+            else -> -0.7f
+        }.coerceIn(-2.0f, 0.0f)
+
+        val rationale = "True-Peak ${String.format(java.util.Locale.US, "%.1f", quantizedCeiling)} dBTP (${songType.label} • ${section.label})"
+        return TruePeakLimiterDecision(
+            truePeakLimiterEnabled = true,
+            limiterCeilingDb = quantizedCeiling,
+            preampDb = recommendedPreamp,
+            rationale = rationale
         )
     }
 

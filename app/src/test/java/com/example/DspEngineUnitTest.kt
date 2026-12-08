@@ -2065,6 +2065,54 @@ class DspEngineUnitTest {
             accuracyPct >= 85.0f
         )
     }
+
+    @Test
+    fun decodeRawFftZeroAlloc_pureJvm500Frames_allocatesZeroHeapBytes() {
+        val decoder = InstrumentPositionDecoder()
+        val dsp = HardwareDspController()
+        val rawFft = InstrumentPositionDecoder.buildSyntheticVisualizerFftFrame(
+            primaryFreqHz = 1_750f,
+            primaryAmplitude = 112,
+            secondaryFreqHz = 10_000f,
+            secondaryAmplitude = 86,
+            bandSpreadBins = 3,
+            noiseFloorAmplitude = 2,
+            captureSize = 512,
+            sampleRateHz = 48_000
+        )
+        repeat(20) { idx ->
+            decoder.decodeRawFftZeroAlloc(
+                fft = rawFft,
+                samplingRate = 48_000,
+                nowMs = 10_000L + idx * 40L,
+                trackTitle = "Rohru Jana Pahari Nati",
+                trackArtist = "Kuldeep Sharma",
+                soundSeparationMode = SoundSeparationMode.PAHARI_FOLK
+            )
+            dsp.updateDecodedInstrumentWeightsZeroAlloc(decoder, aiAccessEnabled = true, soundSeparationEnabled = true)
+        }
+        val threadMx = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+        threadMx.currentThreadAllocatedBytes
+        val beforeBytes = threadMx.currentThreadAllocatedBytes
+        for (frame in 0 until 500) {
+            decoder.decodeRawFftZeroAlloc(
+                fft = rawFft,
+                samplingRate = 48_000,
+                nowMs = 11_000L + frame * 40L,
+                trackTitle = "Rohru Jana Pahari Nati",
+                trackArtist = "Kuldeep Sharma",
+                soundSeparationMode = SoundSeparationMode.PAHARI_FOLK
+            )
+            dsp.updateDecodedInstrumentWeightsZeroAlloc(decoder, aiAccessEnabled = true, soundSeparationEnabled = true)
+        }
+        val afterBytes = threadMx.currentThreadAllocatedBytes
+        val delta = (afterBytes - beforeBytes).coerceAtLeast(0L)
+        assertTrue(
+            "500 pure-JVM FFT hot-loop iterations must allocate 0 per-frame objects (observed $delta bytes)",
+            delta <= 512L
+        )
+        dsp.release()
+    }
 }
 
 

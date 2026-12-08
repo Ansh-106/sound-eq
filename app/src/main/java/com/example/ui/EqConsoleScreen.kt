@@ -142,8 +142,14 @@ fun EqConsoleScreen(
     onResetBand15: (Int) -> Unit = {},
     onUpdatePeqBand: (Int, Int?, Float?, Float?, PeqFilterType?, Boolean?) -> Unit = { _, _, _, _, _, _ -> },
     onResetPeqBand: (Int) -> Unit = {},
+    onToggleAiTenBand: (Boolean) -> Unit = {},
+    onUnlockTenBandOverrides: () -> Unit = {},
+    onToggleAiFifteenBand: (Boolean) -> Unit = {},
+    onUnlockFifteenBandOverrides: () -> Unit = {},
     onToggleAiPeq: (Boolean) -> Unit = {},
     onUnlockPeqOverrides: () -> Unit = {},
+    onToggleAiEnhancers: (Boolean) -> Unit = {},
+    onUnlockEnhancersOverrides: () -> Unit = {},
     onChangeDeviceType: (DeviceCategory100M) -> Unit = {},
     onResetDeviceTypeOverride: () -> Unit = {},
     isLandscape: Boolean = false,
@@ -1145,6 +1151,49 @@ fun EqConsoleScreen(
                 }
             }
 
+            // Dedicated 10-Band / 15-Band / PEQ Per-Mode AI Toggle Buttons
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("eq_modes_ai_buttons_row"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val ai10On = state.aiAccessEnabled && state.aiTenBandEnabled
+                val ai15On = state.aiAccessEnabled && state.aiFifteenBandEnabled
+                val aiPeqOn = state.aiAccessEnabled && state.aiPeqEnabled
+                MatteSegmentedPill(
+                    label = if (ai10On) "10B AI: ON" else "10B AI: OFF",
+                    active = ai10On,
+                    leadingIcon = Icons.Filled.AutoAwesome,
+                    onClick = { onToggleAiTenBand(!state.aiTenBandEnabled) },
+                    contentDesc = "Toggle AI Access for 10-Band EQ",
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("eq_ai_btn_10_band")
+                )
+                MatteSegmentedPill(
+                    label = if (ai15On) "15B AI: ON" else "15B AI: OFF",
+                    active = ai15On,
+                    leadingIcon = Icons.Filled.AutoAwesome,
+                    onClick = { onToggleAiFifteenBand(!state.aiFifteenBandEnabled) },
+                    contentDesc = "Toggle AI Access for 15-Band EQ",
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("eq_ai_btn_15_band")
+                )
+                MatteSegmentedPill(
+                    label = if (aiPeqOn) "PEQ AI: ON" else "PEQ AI: OFF",
+                    active = aiPeqOn,
+                    leadingIcon = Icons.Filled.AutoAwesome,
+                    onClick = { onToggleAiPeq(!state.aiPeqEnabled) },
+                    contentDesc = "Toggle AI Access for Parametric PEQ",
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("eq_ai_btn_peq")
+                )
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1169,6 +1218,22 @@ fun EqConsoleScreen(
 
             when (profile.eqMode) {
                 EqMode.TEN_BAND -> {
+                    val locked10Count = state.userLockedBands10.size
+                    val is10Locked = state.userOverrodeTenBand || locked10Count > 0
+                    SectionAiHeaderControls(
+                        sectionKey = "10_band",
+                        title = "10-BAND GRAPHIC EQ",
+                        subtitle = when {
+                            locked10Count > 0 -> "$locked10Count band locked • AI tunes unlocked bands"
+                            state.aiAccessEnabled && state.aiTenBandEnabled -> "AI tunes 10-band curve across 236 presets & live song sections"
+                            else -> "Manual 10-Band Control"
+                        },
+                        masterAiEnabled = state.aiAccessEnabled,
+                        sectionAiEnabled = state.aiTenBandEnabled,
+                        manualLocked = is10Locked,
+                        onToggleSectionAi = onToggleAiTenBand,
+                        onUnlockForAi = onUnlockTenBandOverrides
+                    )
                     Row(
                         modifier = if (fillVerticalHeight) {
                             Modifier
@@ -1207,6 +1272,22 @@ fun EqConsoleScreen(
                 }
 
                 EqMode.FIFTEEN_BAND -> {
+                    val locked15Count = state.userLockedBands15.size
+                    val is15Locked = state.userOverrodeFifteenBand || locked15Count > 0
+                    SectionAiHeaderControls(
+                        sectionKey = "15_band",
+                        title = "15-BAND ISO GRAPHIC EQ",
+                        subtitle = when {
+                            locked15Count > 0 -> "$locked15Count band locked • AI tunes unlocked bands"
+                            state.aiAccessEnabled && state.aiFifteenBandEnabled -> "AI tunes 15-band 2/3-octave curve across 236 presets"
+                            else -> "Manual 15-Band Control"
+                        },
+                        masterAiEnabled = state.aiAccessEnabled,
+                        sectionAiEnabled = state.aiFifteenBandEnabled,
+                        manualLocked = is15Locked,
+                        onToggleSectionAi = onToggleAiFifteenBand,
+                        onUnlockForAi = onUnlockFifteenBandOverrides
+                    )
                     BoxWithConstraints(
                         modifier = if (fillVerticalHeight) {
                             Modifier
@@ -1288,10 +1369,30 @@ fun EqConsoleScreen(
 
     @Composable
     fun PreampAndEnhancersCard() {
+        val enhancersLocked = state.userOverrodeEnhancers ||
+            state.userLockedPreamp ||
+            state.userPinnedBassBoost ||
+            state.userPinnedVocalClarity ||
+            state.userPinnedTrebleAir ||
+            state.userPinnedSpeakerProtection
         MatteStudioCard(
             contentPadding = PaddingValues(14.dp),
             verticalSpacing = 12.dp
         ) {
+            SectionAiHeaderControls(
+                sectionKey = "enhancers",
+                title = "PREAMP & QUICK ENHANCERS",
+                subtitle = if (enhancersLocked) {
+                    "Pinned / Manual Lock • AI builds around pinned enhancers"
+                } else {
+                    "Zero-Drop Preamp (-2.0..0.0 dB) & AI Smart Enhancers"
+                },
+                masterAiEnabled = state.aiAccessEnabled,
+                sectionAiEnabled = state.aiEnhancersEnabled,
+                manualLocked = enhancersLocked,
+                onToggleSectionAi = onToggleAiEnhancers,
+                onUnlockForAi = onUnlockEnhancersOverrides
+            )
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

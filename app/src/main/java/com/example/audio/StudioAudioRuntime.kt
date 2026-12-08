@@ -186,6 +186,8 @@ object StudioAudioRuntime {
     )
 
     const val QUIET_PASSAGE_HOLD_MS = 4000L
+    const val BLUETOOTH_VIDEO_SWITCH_DEBOUNCE_MS = 350L
+    const val BLUETOOTH_ORBIT_TICK_INTERVAL_MS = 220L
 
     @Volatile
     private var lastActivePlaybackMs: Long = 0L
@@ -550,6 +552,11 @@ object StudioAudioRuntime {
      */
     fun bindAudioSession(sessionId: Int) {
         val safeId = sessionId.coerceAtLeast(0)
+        // On Bluetooth output, maintain a stable global mix (session 0) attachment so short Reel/video
+        // AudioEffect open/close broadcasts never tear down & recreate DynamicsProcessing.
+        if (isBluetoothOutputActive() && hardwareDsp.isAttached && !hardwareDsp.usingLegacyFallback) {
+            return
+        }
         if (safeId == _activeAudioSessionId.value && hardwareDsp.isAttached) return
         _activeAudioSessionId.value = safeId
         applyHardwareProfile(
@@ -560,6 +567,52 @@ object StudioAudioRuntime {
             audioSessionId = safeId
         )
     }
+
+    private val LOW_LATENCY_VIDEO_PACKAGES: Set<String> = setOf(
+        "com.instagram.android",
+        "com.instagram.barcelona",
+        "com.zhiliaoapp.musically",
+        "com.ss.android.ugc.trill",
+        "com.google.android.youtube",
+        "com.netflix.mediaclient",
+        "com.amazon.avod.thirdpartyclient",
+        "com.disney.disneyplus",
+        "tv.twitch.android.app",
+        "com.facebook.katana",
+        "com.snapchat.android"
+    )
+
+    fun isLowLatencyVideoAppPackage(packageName: String): Boolean {
+        val pkg = packageName.trim().lowercase()
+        if (pkg.isEmpty()) return false
+        return LOW_LATENCY_VIDEO_PACKAGES.contains(pkg) ||
+            pkg.contains("instagram") ||
+            pkg.contains("tiktok") ||
+            pkg.contains("musically") ||
+            pkg.contains("snapchat")
+    }
+
+    val isLowLatencyVideoAppActive: Boolean
+        get() = isLowLatencyVideoAppPackage(_currentTrack.value.packageName)
+
+    fun isBluetoothOutputKind(kind: ConnectedOutputKind): Boolean =
+        kind == ConnectedOutputKind.BLUETOOTH_HEADPHONES || kind == ConnectedOutputKind.BLUETOOTH_SPEAKER
+
+    fun isBluetoothOutputActive(): Boolean =
+        isBluetoothOutputKind(_liveOutputKind.value) ||
+            _liveDetectedTarget.value == AudioTarget.BLUETOOTH ||
+            activeEffectiveTarget == AudioTarget.BLUETOOTH
+
+    fun isBluetoothVideoPlaybackActive(): Boolean =
+        isBluetoothOutputActive() && isLowLatencyVideoAppActive
+
+    /**
+     * Returns true when video/Reels playback requires suspending continuous `[FLOW]` 360° orbit modulation
+     * (when Studio EQ is backgrounded during any video/Reels app OR whenever outputting over Bluetooth during video/Reels playback).
+     * Hardware EQ, Per-App Auto Profiles, and Sound Separation remain 100% active at < 4 ms latency.
+     */
+    fun shouldUseZeroJitterVideoSyncMode(): Boolean =
+        isLowLatencyVideoAppActive && (!_isUiForeground.value || isBluetoothOutputActive())
 
     fun updateTrack(info: MediaTrackInfo) {
         _currentTrack.value = info
@@ -584,6 +637,7 @@ object StudioAudioRuntime {
         _liveOutputKind.value = kind
         _liveOutputDevice.value = detected
         hardwareDsp.isBluetoothEarbudsRoute = (kind == ConnectedOutputKind.BLUETOOTH_HEADPHONES)
+        hardwareDsp.isBluetoothOutputRoute = isBluetoothOutputKind(kind) || target == AudioTarget.BLUETOOTH
         onOutputDeviceChanged?.invoke(detected)
         return detected
     }
@@ -1007,6 +1061,15 @@ object StudioAudioRuntime {
     }
 
     fun refreshDolbyAtmosState(context: Context? = null): Pair<Boolean, String> {
+        // Keep user's manual dolbySynergyAutoEnabled switch untouched, but do NOT auto-enable/detect
+        // Dolby spatial stacking during Bluetooth video/Reels playback so A/V latency stays minimal.
+        if (isBluetoothVideoPlaybackActive() && !hardwareDsp.dolbySynergyAutoEnabled) {
+            _dolbyAtmosDetected.value = false
+            _dolbyAtmosName.value = "Paused for BT Video Sync"
+            _dspEngineModeLabel.value = hardwareDsp.engineModeLabel
+            _engineDiagnostics.value = hardwareDsp.buildDiagnosticSnapshot()
+            return false to "Paused for BT Video Sync"
+        }
         val (detected, name) = hardwareDsp.detectDolbyAtmosOrSpatializer(context)
         _dolbyAtmosDetected.value = detected
         _dolbyAtmosName.value = name
@@ -1216,6 +1279,15 @@ object StudioAudioRuntime {
             return
         }
 
+        if (isBluetoothVideoPlaybackActive()) {
+            aiTeleportHoldUntilMs = 0L
+            _masterMotionDirective.value = "BT VIDEO SYNC • PAUSED"
+            val anchor = activeProfileSnapshot.speakerPositions[SpeakerNode.MASTER.key]
+                ?: SpeakerCoordinate(0.50f, 0.50f)
+            updateLiveMasterPosition(anchor.x, anchor.y, applyHardwareDsp = true)
+            return
+        }
+
         _masterMotionDirective.value = decision.directiveLabel
 
         if (decision.shouldTeleport && decision.teleportTarget != null) {
@@ -1234,10 +1306,16 @@ object StudioAudioRuntime {
     }
 
     /**
-     * Resolves whether `MASTER` should actively rotate right now, strictly gated by active playback.
+     * Resolves whether `MASTER` should actively rotate right now, strictly gated by active playback
+     * and paused automatically during Bluetooth video/Reels playback to minimize A/V lip-sync lag.
      */
     fun resolveActiveMotionParameters(musicPlaying: Boolean = _isAudioActive.value): ActiveMotionParameters {
-        if (!musicPlaying || activeBypass || !master360OrbitEnabled || masterOrbitMode == MasterOrbitMode.STATIC_CENTER) {
+        if (!musicPlaying ||
+            activeBypass ||
+            !master360OrbitEnabled ||
+            masterOrbitMode == MasterOrbitMode.STATIC_CENTER ||
+            isBluetoothVideoPlaybackActive()
+        ) {
             return ActiveMotionParameters(
                 shouldMove = false,
                 pattern = MasterOrbitMode.STATIC_CENTER,

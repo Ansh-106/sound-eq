@@ -139,19 +139,27 @@ class MediaSessionTrackListener : NotificationListenerService() {
         metadata: MediaMetadata?,
         playbackState: PlaybackState?
     ) {
-        val title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim().orEmpty()
+        val title = (metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
+            ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE))?.trim().orEmpty()
         val artist = (metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)
-            ?: metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST))?.trim().orEmpty()
+            ?: metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+            ?: metadata?.getString(MediaMetadata.METADATA_KEY_AUTHOR))?.trim().orEmpty()
+        val genre = metadata?.getString(MediaMetadata.METADATA_KEY_GENRE)?.trim().orEmpty()
+        val album = (metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM)
+            ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
+            ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION))?.trim().orEmpty()
         val playing = playbackState?.state == PlaybackState.STATE_PLAYING
 
         val pkg = controller.packageName?.trim().orEmpty()
-        if (title.isNotEmpty() || artist.isNotEmpty() || (playing && pkg.isNotEmpty())) {
+        if (title.isNotEmpty() || artist.isNotEmpty() || genre.isNotEmpty() || (playing && pkg.isNotEmpty())) {
             StudioAudioRuntime.updateTrack(
                 MediaTrackInfo(
                     title = title,
                     artist = artist,
                     packageName = pkg,
-                    isPlaying = playing
+                    isPlaying = playing,
+                    genre = genre,
+                    album = album
                 )
             )
         }

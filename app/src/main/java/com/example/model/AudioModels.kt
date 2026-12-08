@@ -988,7 +988,9 @@ data class MediaTrackInfo(
     val title: String = "",
     val artist: String = "",
     val packageName: String = "",
-    val isPlaying: Boolean = false
+    val isPlaying: Boolean = false,
+    val genre: String = "",
+    val album: String = ""
 ) {
     val displayTitle: String
         get() = when {
@@ -996,6 +998,19 @@ data class MediaTrackInfo(
             title.isNotBlank() -> title
             else -> ""
         }
+
+    /**
+     * Unified Genre-First metadata string combining explicit MediaSession genre tag,
+     * album/playlist/channel subtitle, artist, and track title from YouTube, YouTube Music,
+     * Spotify, Apple Music, SoundCloud, and other streaming apps.
+     */
+    val genreFirstMetaText: String
+        get() = buildString {
+            if (genre.isNotBlank()) append(genre).append(" • ")
+            if (artist.isNotBlank()) append(artist).append(" - ")
+            if (title.isNotBlank()) append(title)
+            if (album.isNotBlank()) append(" (").append(album).append(')')
+        }.trim()
 }
 
 enum class DspSource(val id: String, val label: String) {
@@ -1069,14 +1084,18 @@ data class StudioEqUiState(
     val profile: DeviceProfile = DeviceProfile.defaultFor(AudioTarget.AUTO),
     val autoRouteMode: Boolean = true, // Reflects active [FLOW] AI positioning (false when Manual or locked)
     val aiAccessEnabled: Boolean = true, // Master AI Access switch in Pro Settings
-    // Individual per-section AI Access switches (all honor Master AI Access)
+    // Individual per-section & per-mode AI Access switches (all honor Master AI Access)
     val aiPresetsEnabled: Boolean = true,
     val aiMasterDspEnabled: Boolean = true,
     val aiIndustryRackEnabled: Boolean = true,
     val aiBetaDspEnabled: Boolean = true,
     val aiSpatial3dEnabled: Boolean = true,
     val aiFlowMapEnabled: Boolean = true,
-    val aiPeqEnabled: Boolean = true,
+    val aiTenBandEnabled: Boolean = true, // AI ON/OFF button on 10-Band EQ
+    val aiFifteenBandEnabled: Boolean = true, // AI ON/OFF button on 15-Band EQ
+    val aiPeqEnabled: Boolean = true, // AI ON/OFF button on Parametric PEQ
+    val aiEnhancersEnabled: Boolean = true, // AI ON/OFF toggle on Preamp & Quick Enhancers
+    val aiSoundSeparationEnabled: Boolean = true, // AI ON/OFF toggle on Sound Separation Engine
     val aiLrBalanceEnabled: Boolean = true,
     val aiMsImagerEnabled: Boolean = true,
     val aiSubExciterEnabled: Boolean = true,
@@ -1103,6 +1122,10 @@ data class StudioEqUiState(
     val autoTuneEnabled: Boolean = true,
     // Per-section & Per-processor Manual Override Locks (Zero Snap-Back until unlocked)
     val userOverrodePresets: Boolean = false,
+    val userOverrodeTenBand: Boolean = false,
+    val userOverrodeFifteenBand: Boolean = false,
+    val userOverrodePeq: Boolean = false,
+    val userOverrodeEnhancers: Boolean = false,
     val userOverrodeMasterDsp: Boolean = false,
     val userOverrodeIndustryRack: Boolean = false,
     val userOverrodeMsImager: Boolean = false,

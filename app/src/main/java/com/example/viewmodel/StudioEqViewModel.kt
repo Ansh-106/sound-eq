@@ -91,6 +91,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     private var lastAppliedPerAppPkg: String = ""
     @Volatile
     private var aiGenerationJob: Job? = null
+    @Volatile
+    private var btVideoTrackDebounceJob: Job? = null
+    @Volatile
+    internal var btVideoTrackDebounceCancelledCount: Int = 0
+        private set
+    @Volatile
+    internal var btVideoTrackDebounceExecutedCount: Int = 0
+        private set
     private val aiGenerationSeq = AtomicLong(0L)
 
     private fun cancelAiGeneration(): Long {
@@ -98,6 +106,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         aiGenerationJob?.cancel()
         aiGenerationJob = null
         return nextSeq
+    }
+
+    private fun cancelBtVideoTrackDebounce() {
+        if (btVideoTrackDebounceJob?.isActive == true) {
+            btVideoTrackDebounceCancelledCount++
+        }
+        btVideoTrackDebounceJob?.cancel()
+        btVideoTrackDebounceJob = null
     }
     private val persistLock = Any()
     private var persistDeviceMemoryJob: Job? = null
@@ -320,7 +336,11 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             aiBetaDspEnabled = settings.aiBetaDspEnabled,
             aiSpatial3dEnabled = settings.aiSpatial3dEnabled,
             aiFlowMapEnabled = settings.aiFlowMapEnabled,
+            aiTenBandEnabled = settings.aiTenBandEnabled,
+            aiFifteenBandEnabled = settings.aiFifteenBandEnabled,
             aiPeqEnabled = settings.aiPeqEnabled,
+            aiEnhancersEnabled = settings.aiEnhancersEnabled,
+            aiSoundSeparationEnabled = settings.aiSoundSeparationEnabled,
             aiOrbitSpeedEnabled = settings.aiOrbitSpeedEnabled,
             aiOrbitRadiusEnabled = settings.aiOrbitRadiusEnabled,
             aiLrBalanceEnabled = settings.aiLrBalanceEnabled,
@@ -347,6 +367,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             dolbyAtmosName = initialDolbyName,
             darkTheme = settings.darkTheme,
             userOverrodePresets = settings.userOverrodePresets,
+            userOverrodeTenBand = settings.userOverrodeTenBand,
+            userOverrodeFifteenBand = settings.userOverrodeFifteenBand,
+            userOverrodePeq = settings.userOverrodePeq,
+            userOverrodeEnhancers = settings.userOverrodeEnhancers,
             userOverrodeMasterDsp = settings.userOverrodeMasterDsp,
             userOverrodeIndustryRack = settings.userOverrodeIndustryRack,
             userOverrodeMsImager = settings.userOverrodeMsImager,
@@ -1038,6 +1062,34 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         persistSettingsAsync()
     }
 
+    fun setSectionAiTenBand(enabled: Boolean) {
+        cancelAiGeneration()
+        _uiState.update {
+            it.copy(
+                aiTenBandEnabled = enabled,
+                snackbarMessage = if (enabled) "10-Band EQ AI Access ON" else "10-Band EQ AI Access OFF (Manual)"
+            )
+        }
+        if (enabled && _uiState.value.aiAccessEnabled) {
+            generateSongIqEq(silentSnackbar = true)
+        }
+        persistSettingsAsync()
+    }
+
+    fun setSectionAiFifteenBand(enabled: Boolean) {
+        cancelAiGeneration()
+        _uiState.update {
+            it.copy(
+                aiFifteenBandEnabled = enabled,
+                snackbarMessage = if (enabled) "15-Band EQ AI Access ON" else "15-Band EQ AI Access OFF (Manual)"
+            )
+        }
+        if (enabled && _uiState.value.aiAccessEnabled) {
+            generateSongIqEq(silentSnackbar = true)
+        }
+        persistSettingsAsync()
+    }
+
     fun setSectionAiPeq(enabled: Boolean) {
         cancelAiGeneration()
         _uiState.update {
@@ -1048,6 +1100,32 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         }
         if (enabled) {
             refreshPeqFromAi()
+        }
+        persistSettingsAsync()
+    }
+
+    fun setSectionAiEnhancers(enabled: Boolean) {
+        _uiState.update {
+            it.copy(
+                aiEnhancersEnabled = enabled,
+                snackbarMessage = if (enabled) "Preamp & Quick Enhancers AI Access ON" else "Preamp & Quick Enhancers AI Access OFF (Manual)"
+            )
+        }
+        if (enabled && _uiState.value.aiAccessEnabled) {
+            generateSongIqEq(silentSnackbar = true)
+        }
+        persistSettingsAsync()
+    }
+
+    fun setSectionAiSoundSeparation(enabled: Boolean) {
+        _uiState.update {
+            it.copy(
+                aiSoundSeparationEnabled = enabled,
+                snackbarMessage = if (enabled) "Sound Separation AI Access ON" else "Sound Separation AI Access OFF (Manual)"
+            )
+        }
+        if (enabled && _uiState.value.aiAccessEnabled && !_uiState.value.userOverrodeSoundSeparationMode) {
+            generateSongIqEq(silentSnackbar = true)
         }
         persistSettingsAsync()
     }
@@ -1110,10 +1188,28 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 lockedIndices = s.userLockedPeqBands,
                 dolbySynergyActive = s.isDolbySynergyActive
             )
+            val raw10 = if (s.profile.eqMode == EqMode.PARAMETRIC) EqBandHelper.peqToBands10(mergedPeq) else s.profile.bands
+            val preserved10 = if (s.userLockedBands10.isNotEmpty()) {
+                List(10) { idx ->
+                    if (idx in s.userLockedBands10) s.profile.bands.getOrElse(idx) { 0f }
+                    else raw10.getOrElse(idx) { 0f }
+                }
+            } else {
+                raw10
+            }
+            val raw15 = if (s.profile.eqMode == EqMode.PARAMETRIC) EqBandHelper.peqToBands15(mergedPeq) else s.profile.bands15
+            val preserved15 = if (s.userLockedBands15.isNotEmpty() && s.profile.bands15.size == 15) {
+                List(15) { idx ->
+                    if (idx in s.userLockedBands15) s.profile.bands15[idx]
+                    else raw15.getOrElse(idx) { 0f }
+                }
+            } else {
+                raw15
+            }
             val updated = s.profile.copy(
                 peqBands = mergedPeq,
-                bands = if (s.profile.eqMode == EqMode.PARAMETRIC) EqBandHelper.peqToBands10(mergedPeq) else s.profile.bands,
-                bands15 = if (s.profile.eqMode == EqMode.PARAMETRIC) EqBandHelper.peqToBands15(mergedPeq) else s.profile.bands15
+                bands = preserved10,
+                bands15 = preserved15
             )
             deviceMemory[s.activeTarget] = updated
             s.copy(profile = updated)
@@ -1384,13 +1480,30 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         if (kotlin.math.abs(snapped - currentGain) < 0.05f) return
         cancelAiGeneration()
         updateActiveProfile { p ->
+            val locked15 = _uiState.value.userLockedBands15
+            val lockedPeq = _uiState.value.userLockedPeqBands
             val updated = p.bands.toMutableList()
             updated[bandIndex] = snapped
-            val updated15 = EqBandHelper.resample10To15(updated)
-            val updatedPeq = if (p.peqBands.size == 10) {
-                p.peqBands.mapIndexed { idx, b -> if (idx == bandIndex) b.copy(gainDb = snapped) else b }
+            val raw15 = EqBandHelper.resample10To15(updated)
+            val updated15 = if (locked15.isNotEmpty() && p.bands15.size == 15) {
+                List(15) { idx -> if (idx in locked15) p.bands15[idx] else raw15.getOrElse(idx) { 0f } }
+            } else {
+                raw15
+            }
+            val rawPeq = if (p.peqBands.size == 10) {
+                p.peqBands.mapIndexed { idx, b -> if (idx == bandIndex && idx !in lockedPeq) b.copy(gainDb = snapped) else b }
             } else {
                 EqBandHelper.defaultPeqBandsFrom(updated)
+            }
+            val updatedPeq = if (lockedPeq.isNotEmpty()) {
+                EqBandHelper.mergeAiPeqWithLocks(
+                    currentPeq = p.peqBands,
+                    aiPeq = rawPeq,
+                    lockedIndices = lockedPeq,
+                    dolbySynergyActive = _uiState.value.isDolbySynergyActive
+                )
+            } else {
+                rawPeq
             }
             p.copy(
                 bands = updated,
@@ -1399,10 +1512,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 profileName = "Custom EQ"
             )
         }
-        if (bandIndex !in _uiState.value.userLockedBands10) {
+        if (bandIndex !in _uiState.value.userLockedBands10 || !_uiState.value.userOverrodeTenBand) {
             _uiState.update {
-                it.copy(userLockedBands10 = it.userLockedBands10 + bandIndex)
+                it.copy(
+                    userLockedBands10 = it.userLockedBands10 + bandIndex,
+                    userOverrodeTenBand = true
+                )
             }
+            persistSettingsAsync()
         }
         recordManualTasteEdit(newBands10 = _uiState.value.profile.bands)
     }
@@ -1417,13 +1534,30 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         if (kotlin.math.abs(snapped - currentGain) < 0.05f) return
         cancelAiGeneration()
         updateActiveProfile { p ->
+            val locked10 = _uiState.value.userLockedBands10
+            val lockedPeq = _uiState.value.userLockedPeqBands
             val base15 = if (p.bands15.size == 15) p.bands15.toMutableList() else EqBandHelper.resample10To15(p.bands).toMutableList()
             base15[bandIndex] = snapped
-            val resampled10 = EqBandHelper.resample15To10(base15)
-            val updatedPeq = if (p.peqBands.size == 15) {
-                p.peqBands.mapIndexed { idx, b -> if (idx == bandIndex) b.copy(gainDb = snapped) else b }
+            val raw10 = EqBandHelper.resample15To10(base15)
+            val resampled10 = if (locked10.isNotEmpty() && p.bands.size == 10) {
+                List(10) { idx -> if (idx in locked10) p.bands[idx] else raw10.getOrElse(idx) { 0f } }
+            } else {
+                raw10
+            }
+            val rawPeq = if (p.peqBands.size == 15) {
+                p.peqBands.mapIndexed { idx, b -> if (idx == bandIndex && idx !in lockedPeq) b.copy(gainDb = snapped) else b }
             } else {
                 EqBandHelper.defaultPeqBandsFrom(resampled10)
+            }
+            val updatedPeq = if (lockedPeq.isNotEmpty()) {
+                EqBandHelper.mergeAiPeqWithLocks(
+                    currentPeq = p.peqBands,
+                    aiPeq = rawPeq,
+                    lockedIndices = lockedPeq,
+                    dolbySynergyActive = _uiState.value.isDolbySynergyActive
+                )
+            } else {
+                rawPeq
             }
             p.copy(
                 bands15 = base15,
@@ -1432,10 +1566,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 profileName = "Custom 15-Band EQ"
             )
         }
-        if (bandIndex !in _uiState.value.userLockedBands15) {
+        if (bandIndex !in _uiState.value.userLockedBands15 || !_uiState.value.userOverrodeFifteenBand) {
             _uiState.update {
-                it.copy(userLockedBands15 = it.userLockedBands15 + bandIndex)
+                it.copy(
+                    userLockedBands15 = it.userLockedBands15 + bandIndex,
+                    userOverrodeFifteenBand = true
+                )
             }
+            persistSettingsAsync()
         }
         recordManualTasteEdit(newBands10 = _uiState.value.profile.bands)
     }
@@ -1456,7 +1594,13 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 }
             )
         }
-        _uiState.update { it.copy(userLockedBands15 = it.userLockedBands15 - bandIndex) }
+        _uiState.update {
+            val remaining = it.userLockedBands15 - bandIndex
+            it.copy(
+                userLockedBands15 = remaining,
+                userOverrodeFifteenBand = remaining.isNotEmpty()
+            )
+        }
     }
 
     fun updatePeqBand(
@@ -1489,6 +1633,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     ) {
         cancelAiGeneration()
         updateActiveProfile { p ->
+            val locked10 = _uiState.value.userLockedBands10
+            val locked15 = _uiState.value.userLockedBands15
             val basePeq = (if (p.peqBands.isNotEmpty() && bandIndex in p.peqBands.indices) p.peqBands else EqBandHelper.defaultPeqBandsFrom(p.bands)).toMutableList()
             if (bandIndex !in basePeq.indices) return@updateActiveProfile p
             val old = basePeq[bandIndex]
@@ -1502,17 +1648,34 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 filterType = filterType ?: old.filterType,
                 enabled = enabled ?: old.enabled
             )
+            val raw10 = EqBandHelper.peqToBands10(basePeq)
+            val preserved10 = if (locked10.isNotEmpty() && p.bands.size == 10) {
+                List(10) { idx -> if (idx in locked10) p.bands[idx] else raw10.getOrElse(idx) { 0f } }
+            } else {
+                raw10
+            }
+            val raw15 = EqBandHelper.peqToBands15(basePeq)
+            val preserved15 = if (locked15.isNotEmpty() && p.bands15.size == 15) {
+                List(15) { idx -> if (idx in locked15) p.bands15[idx] else raw15.getOrElse(idx) { 0f } }
+            } else {
+                raw15
+            }
             p.copy(
                 peqBands = basePeq,
-                bands = EqBandHelper.peqToBands10(basePeq),
-                bands15 = EqBandHelper.peqToBands15(basePeq),
+                bands = preserved10,
+                bands15 = preserved15,
                 profileName = "Parametric EQ"
             )
         }
         if (lockBand && bandIndex >= 0) {
-            val wasLocked = bandIndex in _uiState.value.userLockedPeqBands
+            val wasLocked = bandIndex in _uiState.value.userLockedPeqBands && _uiState.value.userOverrodePeq
             if (!wasLocked) {
-                _uiState.update { it.copy(userLockedPeqBands = it.userLockedPeqBands + bandIndex) }
+                _uiState.update {
+                    it.copy(
+                        userLockedPeqBands = it.userLockedPeqBands + bandIndex,
+                        userOverrodePeq = true
+                    )
+                }
                 persistSettingsAsync()
             }
             if (gainDb != null) {
@@ -1525,7 +1688,13 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         val state = _uiState.value
         val wasLocked = bandIndex in state.userLockedPeqBands
         if (wasLocked) {
-            _uiState.update { it.copy(userLockedPeqBands = it.userLockedPeqBands - bandIndex) }
+            _uiState.update {
+                val remaining = it.userLockedPeqBands - bandIndex
+                it.copy(
+                    userLockedPeqBands = remaining,
+                    userOverrodePeq = remaining.isNotEmpty()
+                )
+            }
         }
         if (state.aiAccessEnabled && state.aiPeqEnabled) {
             refreshPeqFromAi()
@@ -1572,7 +1741,13 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 }
             )
         }
-        _uiState.update { it.copy(userLockedBands10 = it.userLockedBands10 - bandIndex) }
+        _uiState.update {
+            val remaining = it.userLockedBands10 - bandIndex
+            it.copy(
+                userLockedBands10 = remaining,
+                userOverrodeTenBand = remaining.isNotEmpty()
+            )
+        }
     }
 
     fun setPreamp(preampDb: Float) {
@@ -1582,8 +1757,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         if (kotlin.math.abs(clamped - _uiState.value.profile.preampDb) < 0.05f) return
         cancelAiGeneration()
         updateActiveProfile { it.copy(preampDb = clamped) }
-        if (!_uiState.value.userLockedPreamp) {
-            _uiState.update { it.copy(userLockedPreamp = true) }
+        if (!_uiState.value.userLockedPreamp || !_uiState.value.userOverrodeEnhancers) {
+            _uiState.update { it.copy(userLockedPreamp = true, userOverrodeEnhancers = true) }
+            persistSettingsAsync()
         }
     }
 
@@ -1612,6 +1788,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 userLockedPeqBands = emptySet(),
                 userLockedBands10 = emptySet(),
                 userLockedBands15 = emptySet(),
+                userOverrodeTenBand = false,
+                userOverrodeFifteenBand = false,
+                userOverrodePeq = false,
+                userOverrodeEnhancers = false,
                 userLockedPreamp = false,
                 userPinnedBassBoost = false,
                 userPinnedVocalClarity = false,
@@ -1650,6 +1830,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 userPinnedBassBoost = nextOn,
+                userOverrodeEnhancers = true,
                 snackbarMessage = if (nextOn) {
                     "Punch Bass ON (Pinned — AI will build around it)"
                 } else {
@@ -1666,6 +1847,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 userPinnedVocalClarity = nextOn,
+                userOverrodeEnhancers = true,
                 snackbarMessage = if (nextOn) {
                     "Vocal Clarity ON (Pinned — AI will build around it)"
                 } else {
@@ -1682,6 +1864,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 userPinnedTrebleAir = nextOn,
+                userOverrodeEnhancers = true,
                 snackbarMessage = if (nextOn) {
                     "High Air ON (Pinned — AI will build around it)"
                 } else {
@@ -1698,6 +1881,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 userPinnedSpeakerProtection = nextOn,
+                userOverrodeEnhancers = true,
                 snackbarMessage = if (nextOn) {
                     "Spk Protect ON (Pinned — AI will build around it)"
                 } else {
@@ -1829,6 +2013,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 userOverrodePresets = false,
+                userOverrodeTenBand = false,
+                userOverrodeFifteenBand = false,
+                userOverrodePeq = false,
                 userLockedBands10 = emptySet(),
                 userLockedBands15 = emptySet(),
                 userLockedPreamp = false,
@@ -1841,6 +2028,67 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         } else {
             persistSettingsAsync()
         }
+    }
+
+    fun unlockTenBandOverrides() {
+        _uiState.update {
+            it.copy(
+                userLockedBands10 = emptySet(),
+                userOverrodeTenBand = false,
+                snackbarMessage = "All 10-Band EQ sliders unlocked for AI"
+            )
+        }
+        if (_uiState.value.aiAccessEnabled && _uiState.value.aiTenBandEnabled) {
+            generateSongIqEq(silentSnackbar = true)
+        }
+        persistSettingsAsync()
+    }
+
+    fun unlockFifteenBandOverrides() {
+        _uiState.update {
+            it.copy(
+                userLockedBands15 = emptySet(),
+                userOverrodeFifteenBand = false,
+                snackbarMessage = "All 15-Band EQ sliders unlocked for AI"
+            )
+        }
+        if (_uiState.value.aiAccessEnabled && _uiState.value.aiFifteenBandEnabled) {
+            generateSongIqEq(silentSnackbar = true)
+        }
+        persistSettingsAsync()
+    }
+
+    fun unlockEnhancersOverrides() {
+        _uiState.update {
+            it.copy(
+                userOverrodeEnhancers = false,
+                userLockedPreamp = false,
+                userPinnedBassBoost = false,
+                userPinnedVocalClarity = false,
+                userPinnedTrebleAir = false,
+                userPinnedSpeakerProtection = false,
+                snackbarMessage = "Preamp & Quick Enhancers unlocked for AI"
+            )
+        }
+        if (_uiState.value.aiAccessEnabled && _uiState.value.aiEnhancersEnabled) {
+            generateSongIqEq(silentSnackbar = true)
+        }
+        persistSettingsAsync()
+    }
+
+    fun unlockSoundSeparationOverride() {
+        _uiState.update {
+            it.copy(
+                userOverrodeSoundSeparationMode = false,
+                soundSeparationMode = SoundSeparationMode.AUTO_AI,
+                snackbarMessage = "Sound Separation unlocked for Auto AI"
+            )
+        }
+        updateActiveProfile { it.copy(soundSeparationMode = SoundSeparationMode.AUTO_AI) }
+        if (_uiState.value.aiAccessEnabled && _uiState.value.aiSoundSeparationEnabled) {
+            generateSongIqEq(silentSnackbar = true)
+        }
+        persistSettingsAsync()
     }
 
     fun unlockMasterDspOverride() {
@@ -1973,6 +2221,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 userLockedPeqBands = emptySet(),
+                userOverrodePeq = false,
                 snackbarMessage = "All Parametric PEQ bands unlocked for AI"
             )
         }
@@ -1982,8 +2231,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
 
     fun unlockPeqBandOverride(bandIndex: Int) {
         _uiState.update {
+            val remaining = it.userLockedPeqBands - bandIndex
             it.copy(
-                userLockedPeqBands = it.userLockedPeqBands - bandIndex,
+                userLockedPeqBands = remaining,
+                userOverrodePeq = remaining.isNotEmpty(),
                 snackbarMessage = "PEQ Band B${bandIndex + 1} unlocked for AI"
             )
         }
@@ -1995,6 +2246,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { state ->
             val next = state.copy(
                 userOverrodePresets = false,
+                userOverrodeTenBand = false,
+                userOverrodeFifteenBand = false,
+                userOverrodePeq = false,
+                userOverrodeEnhancers = false,
                 userOverrodeMasterDsp = false,
                 userOverrodeIndustryRack = false,
                 userOverrodeMsImager = false,
@@ -2028,14 +2283,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             it.copy(
                 userOverrodeSpatial = false,
                 userOverrodeStereoLayout = false,
-                snackbarMessage = "3D Spatial & 1M Stereo unlocked for 360° Spatial Judge AI"
+                snackbarMessage = "3D Spatial & 1M Stereo unlocked for AI"
             )
         }
         persistSettingsAsync()
     }
 
     // -------------------------------------------------------------------------
-    // 3D Spatial Soundstage + [FLOW] 360° Speaker Map (AI + Manual Lock)
+    // 3D Spatial Soundstage + [FLOW] 360° Speaker Map
     // -------------------------------------------------------------------------
 
     fun setSpatializerEnabled(enabled: Boolean) {
@@ -2192,7 +2447,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun toggleCustomRouteNode(nodeKey: String) {
-        _uiState.update { it.copy(userOverrodeFlowMap = true, autoRouteMode = false) }
+        _uiState.update {
+            it.copy(
+                userOverrodeFlowMap = true,
+                autoRouteMode = false,
+                lockedFlowNodes = it.lockedFlowNodes + nodeKey
+            )
+        }
+        StudioAudioRuntime.updateLockedFlowNodes(_uiState.value.lockedFlowNodes)
         updateActiveProfile { p ->
             val next = if (p.customRoute.isEmpty()) {
                 SpeakerNode.allNodeKeys.toMutableList()
@@ -2435,6 +2697,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         val s = _uiState.value
         if (!s.master360OrbitEnabled || s.masterOrbitMode == MasterOrbitMode.STATIC_CENTER) return
         if (!s.aiAccessEnabled) return
+        if (StudioAudioRuntime.isBluetoothVideoPlaybackActive() || StudioAudioRuntime.shouldUseZeroJitterVideoSyncMode()) {
+            pushMaster360Runtime(s)
+            return
+        }
         val title = s.currentTrack.displayTitle.ifBlank { "Live Acoustic Stream" }
         val flavor = songIqEngine.classifyTrackFlavor(title)
         val anchor = s.profile.speakerPositions[SpeakerNode.MASTER.key] ?: SpeakerCoordinate(0.50f, 0.50f)
@@ -2735,6 +3001,19 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             }
         }
 
+        val stateBefore = _uiState.value
+        val isBtActive = StudioAudioRuntime.isBluetoothOutputActive() ||
+            StudioAudioRuntime.isBluetoothOutputKind(stateBefore.liveOutputKind) ||
+            effectiveTarget(stateBefore) == AudioTarget.BLUETOOTH
+        val isVideoApp = StudioAudioRuntime.isLowLatencyVideoAppPackage(pkg)
+
+        // During Bluetooth video/Reels playback, refresh motion runtime (pausing rapid [FLOW] 360 orbit modulation)
+        // and refresh Dolby state without auto-enabling stacking, while keeping Per-App Auto Profiles active.
+        if (isBtActive && isVideoApp) {
+            pushMaster360Runtime(stateBefore)
+            StudioAudioRuntime.refreshDolbyAtmosState(getApplication())
+        }
+
         if (applyPerAppProfileIfMatched(track)) {
             val titleKey = track.displayTitle
             if (titleKey.isNotBlank()) lastProcessedTrackKey = titleKey
@@ -2743,6 +3022,31 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
 
         val titleKey = track.displayTitle
         if (titleKey.isBlank() || titleKey == lastProcessedTrackKey) return
+
+        // On Bluetooth output during video/Reels apps (YouTube, Instagram, TikTok, Netflix, etc.),
+        // debounce rapid MediaSession track/Reel switches by 350 ms before running SongIqEngine / preset switches.
+        if (isBtActive && isVideoApp) {
+            cancelBtVideoTrackDebounce()
+            val genToken = cancelAiGeneration()
+            btVideoTrackDebounceJob = viewModelScope.launch(Dispatchers.Default) {
+                delay(StudioAudioRuntime.BLUETOOTH_VIDEO_SWITCH_DEBOUNCE_MS)
+                if (!isActive || aiGenerationSeq.get() != genToken) return@launch
+                btVideoTrackDebounceExecutedCount++
+                processTrackChangeForSongIq(track = track, titleKey = titleKey, debouncedToken = genToken)
+            }
+            return
+        }
+
+        cancelBtVideoTrackDebounce()
+        processTrackChangeForSongIq(track = track, titleKey = titleKey, debouncedToken = null)
+    }
+
+    private fun processTrackChangeForSongIq(
+        track: MediaTrackInfo,
+        titleKey: String,
+        debouncedToken: Long?
+    ) {
+        if (titleKey == lastProcessedTrackKey) return
         lastProcessedTrackKey = titleKey
         // Immediately reset genre hysteresis, shift history, instrument EMA locks, and critic window
         // on song change so stale positions/context from the previous song never bleed into the new track.
@@ -2757,7 +3061,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
 
         val target = effectiveTarget(state)
         val cacheKey = "${target.id}::$titleKey"
-        val genToken = cancelAiGeneration()
+        val genToken = debouncedToken ?: cancelAiGeneration()
         aiGenerationJob = viewModelScope.launch(Dispatchers.Default) {
             val cached = storage.getCachedSongProfile(cacheKey)
             if (!isActive || aiGenerationSeq.get() != genToken) return@launch
@@ -2789,7 +3093,11 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                     val canStereo = s.aiAccessEnabled && s.aiSpatial3dEnabled && !s.userOverrodeStereoLayout
                     val canFlow = s.aiAccessEnabled && s.aiFlowMapEnabled && s.flowAiMode && !s.userOverrodeFlowMap
                     val canPresets = s.aiAccessEnabled && s.aiPresetsEnabled && !s.userOverrodePresets
+                    val canTenBand = s.aiAccessEnabled && s.aiTenBandEnabled
+                    val canFifteenBand = s.aiAccessEnabled && s.aiFifteenBandEnabled
                     val canPeq = s.aiAccessEnabled && s.aiPeqEnabled
+                    val canEnhancers = s.aiAccessEnabled && s.aiEnhancersEnabled
+                    val canSoundSeparation = s.aiAccessEnabled && s.aiSoundSeparationEnabled && !s.userOverrodeSoundSeparationMode
                     val canAiSpeed = s.aiAccessEnabled && s.aiOrbitSpeedEnabled && !s.userOverrodeOrbitSpeed
                     val canAiRadius = s.aiAccessEnabled && s.aiOrbitRadiusEnabled && !s.userOverrodeOrbitRadius
 
@@ -2828,12 +3136,12 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         p.peqBands
                     }
                     val rawCached10 = when {
-                        lockEqFromPreset -> p.bands
+                        lockEqFromPreset || !canTenBand -> p.bands
                         p.eqMode == EqMode.PARAMETRIC && (!canPeq || s.userLockedPeqBands.isNotEmpty()) ->
                             EqBandHelper.peqToBands10(cachedPeq)
                         else -> cached.bands
                     }
-                    val cachedBands10 = if (!lockEqFromPreset && s.userLockedBands10.isNotEmpty()) {
+                    val cachedBands10 = if (!lockEqFromPreset && canTenBand && s.userLockedBands10.isNotEmpty()) {
                         List(10) { idx ->
                             if (idx in s.userLockedBands10) p.bands.getOrElse(idx) { 0f }
                             else rawCached10.getOrElse(idx) { 0f }
@@ -2842,12 +3150,12 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         rawCached10
                     }
                     val rawCached15 = when {
-                        lockEqFromPreset -> p.bands15
+                        lockEqFromPreset || !canFifteenBand -> p.bands15
                         p.eqMode == EqMode.PARAMETRIC && (!canPeq || s.userLockedPeqBands.isNotEmpty()) ->
                             EqBandHelper.peqToBands15(cachedPeq)
-                        else -> EqBandHelper.resample10To15(cachedBands10)
+                        else -> EqBandHelper.resample10To15(cached.bands)
                     }
-                    val cachedBands15 = if (!lockEqFromPreset && s.userLockedBands15.isNotEmpty()) {
+                    val cachedBands15 = if (!lockEqFromPreset && canFifteenBand && s.userLockedBands15.isNotEmpty()) {
                         val cur15 = if (p.bands15.size == 15) p.bands15 else EqBandHelper.resample10To15(p.bands)
                         List(15) { idx ->
                             if (idx in s.userLockedBands15) cur15.getOrElse(idx) { 0f }
@@ -2859,6 +3167,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                     val (cachedGenreFamily, _, _) = allGenreManifold100M.classifyGenre(
                         title = track.title,
                         artist = track.artist,
+                        album = "${track.genre} ${track.album}".trim(),
                         packageName = track.packageName
                     )
                     val cachedSepAuto = cachedGenreFamily.recommendedSeparationMode
@@ -2867,7 +3176,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         bands = cachedBands10,
                         bands15 = cachedBands15,
                         peqBands = cachedPeq,
-                        preampDb = if (lockEqFromPreset || s.userLockedPreamp) p.preampDb else cached.preampDb.coerceIn(-2.0f, 0.0f),
+                        preampDb = if (lockEqFromPreset || s.userLockedPreamp || !canEnhancers) p.preampDb else cached.preampDb.coerceIn(-2.0f, 0.0f),
                         masterDsp = if (canMaster) cached.masterDsp else p.masterDsp,
                         betaDsp = if (canBeta) cached.betaDsp else p.betaDsp,
                         stereoLayoutName = if (canStereo) cached.stereoLayoutName else p.stereoLayoutName,
@@ -2896,15 +3205,15 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         spatialDepth = if (canSpatial) cached.spatialDepth else p.spatialDepth,
                         spatialRoomSize = if (canSpatial) cached.spatialRoomSize else p.spatialRoomSize,
                         spatialDeHarshAmount = if (canSpatial) cached.spatialDeHarshAmount else p.spatialDeHarshAmount,
-                        bassBoost = if (s.userPinnedBassBoost) true else (cached.bassBoost ?: p.bassBoost),
-                        vocalClarity = if (s.userPinnedVocalClarity) true else (cached.vocalClarity ?: p.vocalClarity),
-                        trebleAir = if (s.userPinnedTrebleAir) true else (cached.trebleAir ?: p.trebleAir),
-                        speakerProtection = if (s.userPinnedSpeakerProtection) true else (cached.speakerProtection ?: p.speakerProtection),
+                        bassBoost = if (s.userPinnedBassBoost) true else if (canEnhancers) (cached.bassBoost ?: p.bassBoost) else p.bassBoost,
+                        vocalClarity = if (s.userPinnedVocalClarity) true else if (canEnhancers) (cached.vocalClarity ?: p.vocalClarity) else p.vocalClarity,
+                        trebleAir = if (s.userPinnedTrebleAir) true else if (canEnhancers) (cached.trebleAir ?: p.trebleAir) else p.trebleAir,
+                        speakerProtection = if (s.userPinnedSpeakerProtection) true else if (canEnhancers) (cached.speakerProtection ?: p.speakerProtection) else p.speakerProtection,
                         customRoute = freshFlow?.customRoute ?: p.customRoute,
                         speakerPositions = freshFlow?.speakerPositions ?: p.speakerPositions,
                         speakerNodeGains = freshFlow?.speakerNodeGains ?: p.speakerNodeGains,
                         speakerNodePercentages = freshFlow?.speakerNodePercentages ?: p.speakerNodePercentages,
-                        resolvedAutoSeparationMode = if (!s.userOverrodeSoundSeparationMode) cachedSepAuto else p.resolvedAutoSeparationMode,
+                        resolvedAutoSeparationMode = if (canSoundSeparation) cachedSepAuto else p.resolvedAutoSeparationMode,
                         microHaasDelayMs = if (canSpatial) cached.microHaasDelayMs else p.microHaasDelayMs,
                         phoneManifold5MPresetId = cached.phoneManifold5MPresetId
                     )
@@ -3019,6 +3328,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             state.masterOrbitMode == MasterOrbitMode.AI_SMART &&
             state.aiFlowMapEnabled &&
             !state.userOverrodeFlowMap &&
+            !StudioAudioRuntime.isBluetoothVideoPlaybackActive() &&
+            !StudioAudioRuntime.shouldUseZeroJitterVideoSyncMode() &&
             (nowMs - lastLiveTeleportMs) >= 2400L
         ) {
             val title = state.currentTrack.displayTitle.ifBlank { "Live Acoustic Stream" }
@@ -3069,11 +3380,12 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 var appliedLiveRefinement = false
                 _uiState.update { s ->
                     if (!s.aiAccessEnabled || s.bypass) return@update s
-                    val canApplyLiveEq = s.aiAutoEqEnabled && !s.userOverrodePresets
+                    val canApplyLiveEq = s.aiAutoEqEnabled && !s.userOverrodePresets &&
+                        (s.aiTenBandEnabled || s.aiFifteenBandEnabled || s.aiPeqEnabled)
                     val updatedProfile = if (canApplyLiveEq) {
                         val p = s.profile
                         val bandCap = if (s.isDolbySynergyActive) 3.5f else 8.5f
-                        val refined10 = List(10) { idx ->
+                        val candidate10 = List(10) { idx ->
                             val cur = p.bands.getOrElse(idx) { 0f }
                             if (idx in s.userLockedBands10) {
                                 cur
@@ -3082,12 +3394,17 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                                 (((cur + delta).coerceIn(-bandCap, bandCap)) * 100f).roundToInt() / 100f
                             }
                         }
-                        val refined15 = EqBandHelper.resample10To15(refined10).mapIndexed { idx, v ->
-                            if (idx in s.userLockedBands15) p.bands15.getOrElse(idx) { v } else v
+                        val refined10 = if (s.aiTenBandEnabled) candidate10 else p.bands
+                        val refined15 = if (s.aiFifteenBandEnabled) {
+                            EqBandHelper.resample10To15(candidate10).mapIndexed { idx, v ->
+                                if (idx in s.userLockedBands15) p.bands15.getOrElse(idx) { v } else v
+                            }
+                        } else {
+                            p.bands15
                         }
                         val refinedPeq = if (p.peqBands.size == 10 && s.aiPeqEnabled) {
                             p.peqBands.mapIndexed { idx, band ->
-                                if (idx in s.userLockedPeqBands) band else band.copy(gainDb = refined10[idx])
+                                if (idx in s.userLockedPeqBands) band else band.copy(gainDb = candidate10[idx])
                             }
                         } else {
                             p.peqBands
@@ -3299,7 +3616,11 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             val canStereo = state.aiAccessEnabled && state.aiSpatial3dEnabled && !state.userOverrodeStereoLayout
             val canFlow = state.aiAccessEnabled && state.aiFlowMapEnabled && state.flowAiMode && !state.userOverrodeFlowMap
             val canPresets = state.aiAccessEnabled && state.aiPresetsEnabled && !state.userOverrodePresets
+            val canTenBand = state.aiAccessEnabled && state.aiTenBandEnabled
+            val canFifteenBand = state.aiAccessEnabled && state.aiFifteenBandEnabled
             val canPeq = state.aiAccessEnabled && state.aiPeqEnabled
+            val canEnhancers = state.aiAccessEnabled && state.aiEnhancersEnabled
+            val canSoundSeparation = state.aiAccessEnabled && state.aiSoundSeparationEnabled && !state.userOverrodeSoundSeparationMode
 
             val resolvedProfileName = when {
                 keepSmartAuto && !state.userOverrodePresets -> result.profileLabel
@@ -3325,11 +3646,11 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             val preservePeqDerivedGraphic = p.eqMode == EqMode.PARAMETRIC &&
                 (!canPeq || state.userLockedPeqBands.isNotEmpty())
             val rawResolved10 = when {
-                lockEqFromPreset -> p.bands
+                lockEqFromPreset || !canTenBand -> p.bands
                 preservePeqDerivedGraphic -> EqBandHelper.peqToBands10(resolvedPeq)
                 else -> result.bands
             }
-            val resolvedBands10 = if (!lockEqFromPreset && state.userLockedBands10.isNotEmpty()) {
+            val resolvedBands10 = if (!lockEqFromPreset && canTenBand && state.userLockedBands10.isNotEmpty()) {
                 List(10) { idx ->
                     if (idx in state.userLockedBands10) p.bands.getOrElse(idx) { 0f }
                     else rawResolved10.getOrElse(idx) { 0f }
@@ -3338,11 +3659,11 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 rawResolved10
             }
             val rawResolved15 = when {
-                lockEqFromPreset -> p.bands15
+                lockEqFromPreset || !canFifteenBand -> p.bands15
                 preservePeqDerivedGraphic -> EqBandHelper.peqToBands15(resolvedPeq)
-                else -> result.bands15?.takeIf { it.size == 15 } ?: EqBandHelper.resample10To15(resolvedBands10)
+                else -> result.bands15?.takeIf { it.size == 15 } ?: EqBandHelper.resample10To15(result.bands)
             }
-            val resolvedBands15 = if (!lockEqFromPreset && state.userLockedBands15.isNotEmpty()) {
+            val resolvedBands15 = if (!lockEqFromPreset && canFifteenBand && state.userLockedBands15.isNotEmpty()) {
                 val cur15 = if (p.bands15.size == 15) p.bands15 else EqBandHelper.resample10To15(p.bands)
                 List(15) { idx ->
                     if (idx in state.userLockedBands15) cur15.getOrElse(idx) { 0f }
@@ -3352,8 +3673,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 rawResolved15
             }
 
-            val nextResolvedAutoSep = result.recommendedSeparationMode
-            val nextSepMode = if (state.aiAccessEnabled && !state.userOverrodeSoundSeparationMode) {
+            val nextResolvedAutoSep = if (canSoundSeparation) result.recommendedSeparationMode else p.resolvedAutoSeparationMode
+            val nextSepMode = if (canSoundSeparation) {
                 SoundSeparationMode.AUTO_AI
             } else {
                 p.soundSeparationMode
@@ -3384,13 +3705,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             } else {
                 p.speakerNodeGains
             }
+            val resolvedCustomRoute = if (canFlow) result.customRoute else p.customRoute
 
             val updated = p.copy(
                 profileName = resolvedProfileName,
                 bands = resolvedBands10,
                 bands15 = resolvedBands15,
                 peqBands = resolvedPeq,
-                preampDb = if (lockEqFromPreset || state.userLockedPreamp) p.preampDb else result.preampDb.coerceIn(-2.0f, 0.0f),
+                preampDb = if (lockEqFromPreset || state.userLockedPreamp || !canEnhancers) p.preampDb else result.preampDb.coerceIn(-2.0f, 0.0f),
                 masterDsp = if (canMaster) result.masterDsp else p.masterDsp,
                 betaDsp = if (canBeta) result.betaDsp else p.betaDsp,
                 msImagerEnabled = if (canMsImager) result.msImagerEnabled else p.msImagerEnabled,
@@ -3422,14 +3744,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 truePeakLimiterEnabled = if (canTruePeakLimiter) result.truePeakLimiterEnabled else p.truePeakLimiterEnabled,
                 limiterCeilingDb = if (canTruePeakLimiter) result.limiterCeilingDb else p.limiterCeilingDb,
                 lrBalance = if (canLrBalance) result.lrBalance.coerceIn(-0.06f, 0.06f) else p.lrBalance,
-                bassBoost = if (state.userPinnedBassBoost) true else result.bassBoost,
-                vocalClarity = if (state.userPinnedVocalClarity) true else result.vocalClarity,
-                trebleAir = if (state.userPinnedTrebleAir) true else result.trebleAir,
-                speakerProtection = if (state.userPinnedSpeakerProtection) true else result.speakerProtection,
+                bassBoost = if (state.userPinnedBassBoost) true else if (canEnhancers) result.bassBoost else p.bassBoost,
+                vocalClarity = if (state.userPinnedVocalClarity) true else if (canEnhancers) result.vocalClarity else p.vocalClarity,
+                trebleAir = if (state.userPinnedTrebleAir) true else if (canEnhancers) result.trebleAir else p.trebleAir,
+                speakerProtection = if (state.userPinnedSpeakerProtection) true else if (canEnhancers) result.speakerProtection else p.speakerProtection,
                 speakerPositions = if (canFlow) result.speakerPositions else p.speakerPositions,
                 speakerNodeGains = resolvedFlowGains,
                 speakerNodePercentages = resolvedFlowPercentages,
-                customRoute = if (canFlow) result.customRoute else p.customRoute,
+                customRoute = resolvedCustomRoute,
                 soundSeparationMode = nextSepMode,
                 resolvedAutoSeparationMode = nextResolvedAutoSep,
                 microHaasDelayMs = if (canSpatial) result.microHaasDelayMs else p.microHaasDelayMs,
@@ -4165,7 +4487,11 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             aiBetaDspEnabled = s.aiBetaDspEnabled,
             aiSpatial3dEnabled = s.aiSpatial3dEnabled,
             aiFlowMapEnabled = s.aiFlowMapEnabled,
+            aiTenBandEnabled = s.aiTenBandEnabled,
+            aiFifteenBandEnabled = s.aiFifteenBandEnabled,
             aiPeqEnabled = s.aiPeqEnabled,
+            aiEnhancersEnabled = s.aiEnhancersEnabled,
+            aiSoundSeparationEnabled = s.aiSoundSeparationEnabled,
             aiOrbitSpeedEnabled = s.aiOrbitSpeedEnabled,
             aiOrbitRadiusEnabled = s.aiOrbitRadiusEnabled,
             aiLrBalanceEnabled = s.aiLrBalanceEnabled,
@@ -4185,6 +4511,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             dolbyAtmosSynergyAuto = s.dolbyAtmosSynergyAuto,
             darkTheme = s.darkTheme,
             userOverrodePresets = s.userOverrodePresets,
+            userOverrodeTenBand = s.userOverrodeTenBand,
+            userOverrodeFifteenBand = s.userOverrodeFifteenBand,
+            userOverrodePeq = s.userOverrodePeq,
+            userOverrodeEnhancers = s.userOverrodeEnhancers,
             userOverrodeMasterDsp = s.userOverrodeMasterDsp,
             userOverrodeIndustryRack = s.userOverrodeIndustryRack,
             userOverrodeMsImager = s.userOverrodeMsImager,
@@ -4220,6 +4550,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         val wasActive = activeVmInstance.compareAndSet(this, null)
+        cancelBtVideoTrackDebounce()
         cancelAiGeneration()
         val shouldFlush = synchronized(persistLock) {
             persistDeviceMemoryJob?.cancel()

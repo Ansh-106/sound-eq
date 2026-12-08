@@ -50,7 +50,11 @@ class StudioStorageRepository(private val rootDir: File) {
         val aiBetaDspEnabled: Boolean = true,
         val aiSpatial3dEnabled: Boolean = true,
         val aiFlowMapEnabled: Boolean = true,
+        val aiTenBandEnabled: Boolean = true,
+        val aiFifteenBandEnabled: Boolean = true,
         val aiPeqEnabled: Boolean = true,
+        val aiEnhancersEnabled: Boolean = true,
+        val aiSoundSeparationEnabled: Boolean = true,
         val aiLrBalanceEnabled: Boolean = true,
         val aiMsImagerEnabled: Boolean = true,
         val aiSubExciterEnabled: Boolean = true,
@@ -70,6 +74,10 @@ class StudioStorageRepository(private val rootDir: File) {
         val dolbyAtmosSynergyAuto: Boolean = false,
         val darkTheme: Boolean = true,
         val userOverrodePresets: Boolean = false,
+        val userOverrodeTenBand: Boolean = false,
+        val userOverrodeFifteenBand: Boolean = false,
+        val userOverrodePeq: Boolean = false,
+        val userOverrodeEnhancers: Boolean = false,
         val userOverrodeMasterDsp: Boolean = false,
         val userOverrodeIndustryRack: Boolean = false,
         val userOverrodeMsImager: Boolean = false,
@@ -254,7 +262,11 @@ class StudioStorageRepository(private val rootDir: File) {
                 aiBetaDspEnabled = o.optBoolean("aiBetaDspEnabled", true),
                 aiSpatial3dEnabled = o.optBoolean("aiSpatial3dEnabled", true),
                 aiFlowMapEnabled = o.optBoolean("aiFlowMapEnabled", true),
+                aiTenBandEnabled = o.optBoolean("aiTenBandEnabled", true),
+                aiFifteenBandEnabled = o.optBoolean("aiFifteenBandEnabled", true),
                 aiPeqEnabled = o.optBoolean("aiPeqEnabled", true),
+                aiEnhancersEnabled = o.optBoolean("aiEnhancersEnabled", true),
+                aiSoundSeparationEnabled = o.optBoolean("aiSoundSeparationEnabled", true),
                 aiLrBalanceEnabled = o.optBoolean("aiLrBalanceEnabled", true),
                 aiMsImagerEnabled = o.optBoolean("aiMsImagerEnabled", true),
                 aiSubExciterEnabled = o.optBoolean("aiSubExciterEnabled", true),
@@ -274,6 +286,10 @@ class StudioStorageRepository(private val rootDir: File) {
                 dolbyAtmosSynergyAuto = o.optBoolean("dolbyAtmosSynergyAuto", false),
                 darkTheme = o.optBoolean("darkTheme", true),
                 userOverrodePresets = o.optBoolean("userOverrodePresets", false),
+                userOverrodeTenBand = o.optBoolean("userOverrodeTenBand", false),
+                userOverrodeFifteenBand = o.optBoolean("userOverrodeFifteenBand", false),
+                userOverrodePeq = o.optBoolean("userOverrodePeq", false),
+                userOverrodeEnhancers = o.optBoolean("userOverrodeEnhancers", false),
                 userOverrodeMasterDsp = o.optBoolean("userOverrodeMasterDsp", false),
                 userOverrodeIndustryRack = o.optBoolean("userOverrodeIndustryRack", false),
                 userOverrodeMsImager = o.optBoolean("userOverrodeMsImager", false),
@@ -364,7 +380,11 @@ class StudioStorageRepository(private val rootDir: File) {
             put("aiBetaDspEnabled", settings.aiBetaDspEnabled)
             put("aiSpatial3dEnabled", settings.aiSpatial3dEnabled)
             put("aiFlowMapEnabled", settings.aiFlowMapEnabled)
+            put("aiTenBandEnabled", settings.aiTenBandEnabled)
+            put("aiFifteenBandEnabled", settings.aiFifteenBandEnabled)
             put("aiPeqEnabled", settings.aiPeqEnabled)
+            put("aiEnhancersEnabled", settings.aiEnhancersEnabled)
+            put("aiSoundSeparationEnabled", settings.aiSoundSeparationEnabled)
             put("aiLrBalanceEnabled", settings.aiLrBalanceEnabled)
             put("aiMsImagerEnabled", settings.aiMsImagerEnabled)
             put("aiSubExciterEnabled", settings.aiSubExciterEnabled)
@@ -384,6 +404,10 @@ class StudioStorageRepository(private val rootDir: File) {
             put("dolbyAtmosSynergyAuto", settings.dolbyAtmosSynergyAuto)
             put("darkTheme", settings.darkTheme)
             put("userOverrodePresets", settings.userOverrodePresets)
+            put("userOverrodeTenBand", settings.userOverrodeTenBand)
+            put("userOverrodeFifteenBand", settings.userOverrodeFifteenBand)
+            put("userOverrodePeq", settings.userOverrodePeq)
+            put("userOverrodeEnhancers", settings.userOverrodeEnhancers)
             put("userOverrodeMasterDsp", settings.userOverrodeMasterDsp)
             put("userOverrodeIndustryRack", settings.userOverrodeIndustryRack)
             put("userOverrodeMsImager", settings.userOverrodeMsImager)

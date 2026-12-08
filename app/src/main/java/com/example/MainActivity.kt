@@ -686,8 +686,14 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                                 onResetBand15 = viewModel::resetBand15,
                                 onUpdatePeqBand = viewModel::updatePeqBand,
                                 onResetPeqBand = viewModel::resetPeqBand,
+                                onToggleAiTenBand = viewModel::setSectionAiTenBand,
+                                onUnlockTenBandOverrides = viewModel::unlockTenBandOverrides,
+                                onToggleAiFifteenBand = viewModel::setSectionAiFifteenBand,
+                                onUnlockFifteenBandOverrides = viewModel::unlockFifteenBandOverrides,
                                 onToggleAiPeq = viewModel::setSectionAiPeq,
                                 onUnlockPeqOverrides = viewModel::unlockAllPeqOverrides,
+                                onToggleAiEnhancers = viewModel::setSectionAiEnhancers,
+                                onUnlockEnhancersOverrides = viewModel::unlockEnhancersOverrides,
                                 onChangeDeviceType = viewModel::setManualDeviceTypeOverride,
                                 onResetDeviceTypeOverride = viewModel::clearManualDeviceTypeOverride,
                                 isLandscape = isLandscape
@@ -780,6 +786,8 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                                 onLiveMasterPositionTick = viewModel::publishCanvasMasterOrbitPosition,
                                 onToggleSoundSeparation = viewModel::setSoundSeparationEnabled,
                                 onSelectSoundSeparationMode = viewModel::setSoundSeparationMode,
+                                onToggleAiSoundSeparation = viewModel::setSectionAiSoundSeparation,
+                                onUnlockSoundSeparation = viewModel::unlockSoundSeparationOverride,
                                 isLandscape = isLandscape
                             )
 
@@ -817,6 +825,13 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                                 onUpsertPerAppRule = viewModel::upsertPerAppRule,
                                 onRemovePerAppRule = viewModel::removePerAppRule,
                                 onResetLearnedTaste = viewModel::resetLearnedTasteForActiveDevice,
+                                onToggleAiTenBand = viewModel::setSectionAiTenBand,
+                                onToggleAiFifteenBand = viewModel::setSectionAiFifteenBand,
+                                onToggleAiPeq = viewModel::setSectionAiPeq,
+                                onToggleAiEnhancers = viewModel::setSectionAiEnhancers,
+                                onToggleAiSoundSeparation = viewModel::setSectionAiSoundSeparation,
+                                onToggleAiPresets = viewModel::setSectionAiPresets,
+                                onUnlockAllAiOverrides = viewModel::unlockDspManualOverrides,
                                 isLandscape = isLandscape
                             )
                         }

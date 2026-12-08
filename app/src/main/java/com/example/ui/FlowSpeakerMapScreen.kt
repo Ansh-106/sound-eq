@@ -114,6 +114,8 @@ fun FlowSpeakerMapScreen(
     onLiveMasterPositionTick: (Float, Float) -> Unit = { _, _ -> },
     onToggleSoundSeparation: (Boolean) -> Unit = {},
     onSelectSoundSeparationMode: (SoundSeparationMode) -> Unit = {},
+    onToggleAiSoundSeparation: (Boolean) -> Unit = {},
+    onUnlockSoundSeparation: () -> Unit = {},
     modifier: Modifier = Modifier,
     isLandscape: Boolean = false
 ) {
@@ -252,42 +254,46 @@ fun FlowSpeakerMapScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                SectionAiHeaderControls(
+                    sectionKey = "sound_separation",
+                    title = if (state.soundSeparationEnabled && state.activeMusicGenreLabel.isNotBlank()) {
+                        "SOUND SEPARATION • ${state.activeMusicGenreLabel}"
+                    } else {
+                        "SOUND SEPARATION (SPATIAL SPLIT)"
+                    },
+                    subtitle = if (state.soundSeparationEnabled) {
+                        activeSummary
+                    } else {
+                        "4-zone multi-band stem separation disabled"
+                    },
+                    masterAiEnabled = state.aiAccessEnabled,
+                    sectionAiEnabled = state.aiSoundSeparationEnabled,
+                    manualLocked = state.userOverrodeSoundSeparationMode,
+                    onToggleSectionAi = onToggleAiSoundSeparation,
+                    onUnlockForAi = onUnlockSoundSeparation
+                )
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Text(
-                            text = if (state.soundSeparationEnabled && state.activeMusicGenreLabel.isNotBlank()) {
-                                "Sound Separation • ${state.activeMusicGenreLabel}"
-                            } else {
-                                "Sound Separation (Spatial Split)"
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = if (state.soundSeparationEnabled) {
-                                activeSummary
-                            } else {
-                                "4-zone multi-band stem separation disabled"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (state.soundSeparationEnabled) primaryColor else mutedColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Text(
+                        text = if (state.soundSeparationEnabled) {
+                            "Enable 4-Zone Spatial Stem Separation"
+                        } else {
+                            "4-Zone Spatial Stem Separation: OFF"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
                     Switch(
                         checked = state.soundSeparationEnabled,
                         onCheckedChange = onToggleSoundSeparation,
@@ -779,7 +785,6 @@ fun FlowSpeakerMapScreen(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     FlowModeToggleRow()
-                    SoundSeparationToggleRow()
                     BoxWithConstraints(
                         modifier = Modifier
                             .weight(1f)
@@ -819,7 +824,7 @@ fun FlowSpeakerMapScreen(
                 }
             }
 
-            // Right Pane (52%): Scrollable Telemetry, 360° Motion Controls, MMAP Geometry & 3-col Matrix
+            // Right Pane (52%): Scrollable Telemetry, Sound Separation, 360° Motion Controls, MMAP Geometry & 3-col Matrix
             LazyColumn(
                 modifier = Modifier
                     .weight(0.52f)
@@ -839,6 +844,10 @@ fun FlowSpeakerMapScreen(
                         borderColor = borderColor,
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
+
+                item(key = "flow_sound_sep") {
+                    SoundSeparationToggleRow()
                 }
 
                 item(key = "flow_motion_card") {

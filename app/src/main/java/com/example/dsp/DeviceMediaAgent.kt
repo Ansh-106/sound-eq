@@ -593,8 +593,10 @@ class DeviceMediaAgent(
                 )
             }
 
-            // Built-in phone speaker shortcut
-            if (detected.target == AudioTarget.PHONE_SPEAKER || rawType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+            // Built-in phone speaker shortcut (never trigger when target is BLUETOOTH or WIRED_USB)
+            if (detected.target == AudioTarget.PHONE_SPEAKER ||
+                (detected.kind == ConnectedOutputKind.PHONE_SPEAKER && rawType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+            ) {
                 return DeviceClassification(
                     category = DeviceCategory100M.PHONE_SPEAKER,
                     outputKind = ConnectedOutputKind.PHONE_SPEAKER,

@@ -249,9 +249,53 @@ object StudioEqPipeline {
         }
     }
 
+    const val BLUETOOTH_FLOW_TICK_INTERVAL_MS = 220L
+
+    @Volatile
+    var lastBtFlowDispatchUptimeMs: Long = 0L
+        private set
+
+    @Volatile
+    var bluetoothFlowTicksThrottledCount: Long = 0L
+        private set
+
+    @Volatile
+    var bluetoothFlowTicksDispatchedCount: Long = 0L
+        private set
+
+    @Volatile
+    private var lastBtFlowSepEnabled: Boolean? = null
+
+    @Volatile
+    private var lastBtFlowSpatialMode: SpatialRenderMode? = null
+
+    @Volatile
+    private var lastBtFlowAiAccessEnabled: Boolean? = null
+
+    private fun safeUptimeMillis(): Long = try {
+        android.os.SystemClock.uptimeMillis()
+    } catch (_: Throwable) {
+        System.nanoTime() / 1_000_000L
+    }
+
+    fun resetBluetoothFlowThrottleForTest() {
+        synchronized(dspSyncLock) {
+            lastBtFlowDispatchUptimeMs = 0L
+            bluetoothFlowTicksThrottledCount = 0L
+            bluetoothFlowTicksDispatchedCount = 0L
+            lastBtFlowSepEnabled = null
+            lastBtFlowSpatialMode = null
+            lastBtFlowAiAccessEnabled = null
+        }
+    }
+
     /**
-     * Single synchronized Layer-3 DSP dispatch path for 12.5 Hz `[FLOW]` spatial motion ticks
+     * Single synchronized Layer-3 DSP dispatch path for `[FLOW]` spatial motion ticks
      * and live FFT modulation updates.
+     *
+     * On Bluetooth output (`BLUETOOTH_SPEAKER` / `BLUETOOTH_HEADPHONES`), throttles routine
+     * `DynamicsProcessing` IPC writes from `80 ms` to `220 ms` (~4.5 Hz) so A2DP audio buffers
+     * stay completely glitch-free while preserving immediate response on manual jumps/changes.
      */
     fun dispatchSynchronizedFlowTick(
         masterX: Float,
@@ -259,12 +303,38 @@ object StudioEqPipeline {
         profile: DeviceProfile = StudioAudioRuntime.activeProfileSnapshot,
         effectiveTarget: AudioTarget = StudioAudioRuntime.activeEffectiveTarget,
         bypass: Boolean = StudioAudioRuntime.activeBypass,
-        clippingGuard: Boolean = StudioAudioRuntime.activeClippingGuard
-    ) {
-        if (bypass) return
+        clippingGuard: Boolean = StudioAudioRuntime.activeClippingGuard,
+        nowUptimeMs: Long = safeUptimeMillis(),
+        forceDispatch: Boolean = false
+    ): Boolean {
+        if (bypass) return false
         synchronized(dspSyncLock) {
             val dsp = StudioAudioRuntime.hardwareDsp
             val aiEnabled = _snapshot.value.aiAccessEnabled && StudioAudioRuntime.aiAccessEnabled
+            val isBluetooth = (effectiveTarget == AudioTarget.BLUETOOTH) ||
+                (effectiveTarget == AudioTarget.AUTO &&
+                    (StudioAudioRuntime.isBluetoothOutputActive() || StudioAudioRuntime.isBluetoothOutputKind(_snapshot.value.outputKind)))
+            if (isBluetooth && !forceDispatch) {
+                val jumpDist = kotlin.math.hypot(masterX - dsp.liveMasterX, masterY - dsp.liveMasterY)
+                val structuralChanged = (lastBtFlowSepEnabled != profile.soundSeparationEnabled) ||
+                    (lastBtFlowSpatialMode != profile.spatialMode) ||
+                    (lastBtFlowAiAccessEnabled != aiEnabled)
+                val elapsedMs = nowUptimeMs - lastBtFlowDispatchUptimeMs
+                if (lastBtFlowDispatchUptimeMs > 0L &&
+                    elapsedMs in 0L until BLUETOOTH_FLOW_TICK_INTERVAL_MS &&
+                    jumpDist < 0.20f &&
+                    !structuralChanged
+                ) {
+                    bluetoothFlowTicksThrottledCount++
+                    return false
+                }
+                lastBtFlowDispatchUptimeMs = nowUptimeMs
+                lastBtFlowSepEnabled = profile.soundSeparationEnabled
+                lastBtFlowSpatialMode = profile.spatialMode
+                lastBtFlowAiAccessEnabled = aiEnabled
+                bluetoothFlowTicksDispatchedCount++
+            }
+
             if (aiEnabled && profile.soundSeparationEnabled &&
                 StudioAudioRuntime.instrumentDecoder.dominantInstrumentConfidence <
                 com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE
@@ -288,6 +358,7 @@ object StudioEqPipeline {
                 bypass = bypass,
                 clippingGuard = clippingGuard
             )
+            return true
         }
     }
 }

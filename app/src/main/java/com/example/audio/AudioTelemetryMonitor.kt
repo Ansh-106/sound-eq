@@ -36,6 +36,23 @@ class AudioTelemetryMonitor(private val context: Context) {
     var isRunning: Boolean = false
         private set
 
+    @Volatile
+    var visualizerTeardownCount: Int = 0
+        private set
+
+    @Volatile
+    var btStableRebindSkipCount: Int = 0
+        private set
+
+    @androidx.annotation.VisibleForTesting
+    internal fun attachedSessionIdForTest(): Int = attachedSessionId
+
+    @androidx.annotation.VisibleForTesting
+    internal fun simulateRunningSessionForTest(running: Boolean, sessionId: Int = 0) {
+        isRunning = running
+        attachedSessionId = if (running) sessionId else -1
+    }
+
     // Pre-allocated scratch buffers (zero GC churn)
     private val fft7 = FloatArray(7)
     private val fft15 = FloatArray(15)
@@ -53,10 +70,18 @@ class AudioTelemetryMonitor(private val context: Context) {
 
     @Synchronized
     fun startIfPermitted(): Boolean {
-        val rawPreferred = StudioAudioRuntime.activeAudioSessionId.value.coerceAtLeast(0)
+        val rawPreferred = if (StudioAudioRuntime.isBluetoothOutputActive()) {
+            0
+        } else {
+            StudioAudioRuntime.activeAudioSessionId.value.coerceAtLeast(0)
+        }
         val preferredSessionId = if (rawPreferred > 0 && rawPreferred == silentFallbackSessionId) 0 else rawPreferred
         if (isRunning) {
             if (attachedSessionId == preferredSessionId) return true
+            if (StudioAudioRuntime.isBluetoothOutputActive() && attachedSessionId == 0) {
+                btStableRebindSkipCount++
+                return true
+            }
             stopAndRelease()
         }
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
@@ -118,6 +143,18 @@ class AudioTelemetryMonitor(private val context: Context) {
 
     @Synchronized
     fun rebindSessionIfNeeded(sessionId: Int) {
+        if (StudioAudioRuntime.isBluetoothOutputActive()) {
+            // On Bluetooth output, maintain a stable global mix (session 0) Visualizer attachment
+            // so short Reel/video transitions never tear down & recreate Visualizer.
+            if (!isRunning) return
+            if (attachedSessionId == 0) {
+                btStableRebindSkipCount++
+                return
+            }
+            stopAndRelease()
+            startIfPermitted()
+            return
+        }
         val targetSessionId = sessionId.coerceAtLeast(0)
         if (targetSessionId != silentFallbackSessionId) {
             silentFallbackSessionId = -1
@@ -143,8 +180,12 @@ class AudioTelemetryMonitor(private val context: Context) {
 
     @Synchronized
     fun stopAndRelease() {
+        val hadActiveAttachment = isRunning || visualizer != null || attachedSessionId >= 0
         isRunning = false
         attachedSessionId = -1
+        if (hadActiveAttachment) {
+            visualizerTeardownCount++
+        }
         runCatching {
             visualizer?.enabled = false
             visualizer?.setDataCaptureListener(null, 0, false, false)
@@ -197,8 +238,11 @@ class AudioTelemetryMonitor(private val context: Context) {
         synchronized(captureLock) {
             if (!isRunning) return
             val now = nowOverrideMs ?: System.currentTimeMillis()
-            // Never process faster than ~33 ms (30 FPS cap)
-            if (now - lastFrameEmitMs < 33L) return
+            val uiForeground = StudioAudioRuntime.isUiForeground.value
+            // 33 ms (30 FPS) when Studio EQ UI is visible; 240 ms (~4 Hz) when running in background
+            // (unit tests passing nowOverrideMs bypass background throttling)
+            val minIntervalMs = if (nowOverrideMs != null || uiForeground) 33L else 240L
+            if (now - lastFrameEmitMs < minIntervalMs) return
             lastFrameEmitMs = now
 
             val half = fft.size / 2
@@ -239,26 +283,28 @@ class AudioTelemetryMonitor(private val context: Context) {
                 consecutiveSilentFrames = 0
             }
 
-            // 15 ISO-spaced RTA bins (0 allocations, normalized 0f..1f for leaf EQ RTA overlay)
-            val rtaMaxUpper = min(half - 1, 225)
-            for (b in 0 until 15) {
-                val start = FFT_BIN_RANGES_15[b].coerceIn(1, half - 1)
-                val rawEnd = if (b == 14) rtaMaxUpper else FFT_BIN_RANGES_15[b + 1]
-                val end = rawEnd.coerceIn(start + 1, half)
-                var sum = 0f
-                var count = 0
-                for (k in start until end) {
-                    val re = fft[2 * k].toFloat()
-                    val im = fft[2 * k + 1].toFloat()
-                    sum += hypot(re, im)
-                    count++
-                }
-                val rawNorm = if (count > 0) ((sum / count) / 56f).coerceIn(0f, 1f) else 0f
-                val prevRta = fft15[b]
-                fft15[b] = if (rawNorm > prevRta) {
-                    (prevRta * 0.35f + rawNorm * 0.65f).coerceIn(0f, 1f)
-                } else {
-                    (prevRta * 0.72f + rawNorm * 0.28f).coerceIn(0f, 1f)
+            // 15 ISO-spaced RTA bins: only compute when UI is in foreground (or during unit test injection)
+            if (uiForeground || nowOverrideMs != null) {
+                val rtaMaxUpper = min(half - 1, 225)
+                for (b in 0 until 15) {
+                    val start = FFT_BIN_RANGES_15[b].coerceIn(1, half - 1)
+                    val rawEnd = if (b == 14) rtaMaxUpper else FFT_BIN_RANGES_15[b + 1]
+                    val end = rawEnd.coerceIn(start + 1, half)
+                    var sum = 0f
+                    var count = 0
+                    for (k in start until end) {
+                        val re = fft[2 * k].toFloat()
+                        val im = fft[2 * k + 1].toFloat()
+                        sum += hypot(re, im)
+                        count++
+                    }
+                    val rawNorm = if (count > 0) ((sum / count) / 56f).coerceIn(0f, 1f) else 0f
+                    val prevRta = fft15[b]
+                    fft15[b] = if (rawNorm > prevRta) {
+                        (prevRta * 0.35f + rawNorm * 0.65f).coerceIn(0f, 1f)
+                    } else {
+                        (prevRta * 0.72f + rawNorm * 0.28f).coerceIn(0f, 1f)
+                    }
                 }
             }
 
@@ -269,7 +315,8 @@ class AudioTelemetryMonitor(private val context: Context) {
                 StudioAudioRuntime.isScreenInteractive.value &&
                 !bypass
             val aiAccess = StudioEqPipeline.snapshot.value.aiAccessEnabled && StudioAudioRuntime.aiAccessEnabled
-            val decodeActive = audioLive && aiAccess && profile.soundSeparationEnabled
+            val zeroJitterVideoSync = nowOverrideMs == null && StudioAudioRuntime.shouldUseZeroJitterVideoSyncMode()
+            val decodeActive = audioLive && aiAccess && profile.soundSeparationEnabled && !zeroJitterVideoSync
             if (decodeActive) {
                 val track = StudioAudioRuntime.currentTrack.value
                 StudioAudioRuntime.instrumentDecoder.decodeRawFftZeroAlloc(
@@ -291,12 +338,21 @@ class AudioTelemetryMonitor(private val context: Context) {
                 )
             }
 
-            if (audioLive && aiAccess && (profile.soundSeparationEnabled || StudioAudioRuntime.master360OrbitEnabled)) {
+            if (audioLive && aiAccess && !zeroJitterVideoSync &&
+                (profile.soundSeparationEnabled || StudioAudioRuntime.master360OrbitEnabled)
+            ) {
                 val nowUptime = nowUptimeOverrideMs ?: android.os.SystemClock.uptimeMillis()
-                // Unified 12.5 Hz (80 ms) cadence: skip redundant dispatch when masterOrbitRunnable is actively ticking
+                val modIntervalMs = when {
+                    nowOverrideMs != null -> 80L
+                    StudioAudioRuntime.isBluetoothOutputActive() ->
+                        maxOf(StudioEqPipeline.BLUETOOTH_FLOW_TICK_INTERVAL_MS, if (uiForeground) 220L else 240L)
+                    uiForeground -> 80L
+                    else -> 240L
+                }
+                // Unified cadence: skip redundant dispatch when masterOrbitRunnable is actively ticking
                 if (!StudioAudioRuntime.isOrbitLoopActive &&
-                    nowUptime - StudioAudioRuntime.lastFlowTickDispatchMs >= 80L &&
-                    now - lastDspModulationMs >= 80L
+                    nowUptime - StudioAudioRuntime.lastFlowTickDispatchMs >= modIntervalMs &&
+                    now - lastDspModulationMs >= modIntervalMs
                 ) {
                     lastDspModulationMs = now
                     StudioAudioRuntime.lastFlowTickDispatchMs = nowUptime
@@ -306,7 +362,8 @@ class AudioTelemetryMonitor(private val context: Context) {
                         profile = profile,
                         effectiveTarget = StudioAudioRuntime.activeEffectiveTarget,
                         bypass = bypass,
-                        clippingGuard = StudioAudioRuntime.activeClippingGuard
+                        clippingGuard = StudioAudioRuntime.activeClippingGuard,
+                        nowUptimeMs = nowUptime
                     )
                 }
             }

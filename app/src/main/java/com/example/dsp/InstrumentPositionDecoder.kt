@@ -693,7 +693,7 @@ class InstrumentPositionDecoder {
         val genreBansuriBoost = when (pahariSubGenre) {
             PahariMusicManifold100M.PahariSubGenre.BANSURI_FOLK_INSTRUMENTAL,
             PahariMusicManifold100M.PahariSubGenre.FAST_NATI_DANCE -> 0.08f
-            else -> if (trackTitle.contains("bansuri", ignoreCase = true) || trackTitle.contains("flute", ignoreCase = true)) 0.08f else 0f
+            else -> if (containsIgnoreCaseZeroAlloc(trackTitle, "bansuri") || containsIgnoreCaseZeroAlloc(trackTitle, "flute")) 0.08f else 0f
         }
 
         // --- Score 1: Kick / Dhol / Sub-Bass OR Movie Explosion / LFE Rumble (< 160 Hz) ---
@@ -1703,6 +1703,21 @@ class InstrumentPositionDecoder {
             "pandora", "audiomack", "bandcamp", "poweramp", "blackplayer", "musicolet", "applemusic"
         )
 
+        private fun containsIgnoreCaseZeroAlloc(haystack: String, needle: String): Boolean {
+            val nLen = needle.length
+            if (nLen == 0) return true
+            val limit = haystack.length - nLen
+            if (limit < 0) return false
+            var i = 0
+            while (i <= limit) {
+                if (haystack.regionMatches(i, needle, 0, nLen, ignoreCase = true)) {
+                    return true
+                }
+                i++
+            }
+            return false
+        }
+
         /**
          * Zero-allocation Movie / Cinema content detector based on active playback mode,
          * video app package name, or media title cues.
@@ -1716,18 +1731,18 @@ class InstrumentPositionDecoder {
         ): Boolean {
             if (packageName.isNotEmpty()) {
                 for (kw in MOVIE_PACKAGE_KEYWORDS) {
-                    if (packageName.contains(kw, ignoreCase = true)) return true
+                    if (containsIgnoreCaseZeroAlloc(packageName, kw)) return true
                 }
             }
             if (trackTitle.isNotEmpty()) {
                 for (kw in MOVIE_TITLE_KEYWORDS) {
-                    if (trackTitle.contains(kw, ignoreCase = true)) return true
+                    if (containsIgnoreCaseZeroAlloc(trackTitle, kw)) return true
                 }
             }
             if (soundSeparationMode == SoundSeparationMode.CINEMA_SPATIAL) {
                 if (packageName.isNotEmpty()) {
                     for (kw in MUSIC_ONLY_PACKAGE_KEYWORDS) {
-                        if (packageName.contains(kw, ignoreCase = true)) return false
+                        if (containsIgnoreCaseZeroAlloc(packageName, kw)) return false
                     }
                 }
                 return true

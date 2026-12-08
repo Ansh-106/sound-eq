@@ -613,7 +613,7 @@ class SongIqEngine(
             }
 
             delta = max(absSum / 7f, (relSum / 7f) * 0.35f)
-            val cleanTitleForSection = stripYoutubeBoilerplate(track.displayTitle)
+            val cleanTitleForSection = stripYoutubeBoilerplate(track.genreFirstMetaText.ifBlank { track.displayTitle })
             sectionDecision = sectionDirector.evaluateLiveSection(
                 fft7 = recentAvg,
                 spectralDelta = spectralDelta,
@@ -1547,7 +1547,13 @@ class SongIqEngine(
         sectionTransitionReason: String = ""
     ): AdaptationResult {
         val resolvedKind = resolveOutputKind(effectiveTarget, outputKind)
-        val appCategory1B = AbsoluteSoundManifold1B.classifyAppCategory(track.packageName, track.displayTitle)
+        val genreFirstMeta = track.genreFirstMetaText.ifBlank { track.displayTitle }
+        val genreEnrichedTitle = buildString {
+            if (track.genre.isNotBlank()) append(track.genre).append(' ')
+            if (track.title.isNotBlank()) append(track.title).append(' ')
+            if (track.album.isNotBlank()) append(track.album)
+        }.trim().ifBlank { track.title }
+        val appCategory1B = AbsoluteSoundManifold1B.classifyAppCategory(track.packageName, genreFirstMeta)
         val deviceCat1B = deviceCategory100M ?: AbsoluteSoundManifold1B.inferDeviceCategory(resolvedKind, effectiveTarget)
         val unified1B = absoluteManifold1B.queryUnified(
             fft7 = fft7,
@@ -1563,12 +1569,12 @@ class SongIqEngine(
             userPinnedSpeakerProtection = userPinnedSpeakerProtection,
             currentBands10 = currentProfile.bands,
             currentPreampDb = currentProfile.preampDb,
-            trackTitle = track.title,
+            trackTitle = genreEnrichedTitle,
             trackArtist = track.artist,
             musicVolumeRatio = StudioAudioRuntime.liveMusicVolumeRatio.value
         )
         val pahariMatch = pahariManifold.matchTrackIfPahari(
-            trackTitle = track.title,
+            trackTitle = genreEnrichedTitle,
             artist = track.artist,
             fft7 = fft7,
             effectiveTarget = effectiveTarget,
@@ -1576,7 +1582,7 @@ class SongIqEngine(
         )
         val allGenreMatch = if (pahariMatch == null) {
             allGenreManifold.resolveGenreManifold(
-                title = track.title,
+                title = genreEnrichedTitle,
                 artist = track.artist,
                 packageName = track.packageName,
                 bpmEstimate = estimatedBpm,
@@ -1601,8 +1607,8 @@ class SongIqEngine(
             (pahariMatch?.lookupTimeMs ?: 0f) +
             (allGenreMatch?.lookupTimeMs ?: 0f)
 
-        // Stage 1: Track & Route Classifier AI
-        val titleMeta = track.displayTitle.ifBlank { "Live Acoustic Stream" }
+        // Stage 1: Track & Route Classifier AI (Genre-first inspection from YouTube, YT Music, Spotify & streaming apps)
+        val titleMeta = genreFirstMeta.ifBlank { "Live Acoustic Stream" }
         val trackFlavor = pahariMatch?.subGenre?.label
             ?: (if (allGenreMatch != null && allGenreMatch.isExplicitGenreMatch) allGenreMatch.genreFamily.displayName else classifyTrackFlavor(titleMeta))
         val trackSeedBands: FloatArray = pahariMatch?.bands10?.toFloatArray()
@@ -1777,6 +1783,7 @@ class SongIqEngine(
         // Evaluate ALL 236 Built-In Presets (25 Industry/Master/1M Stereo + 211 World Genres) + ALL User Presets
         // whenever Presets AI is allowed & unlocked (respecting hiddenBuiltInPresetIds).
         var matchedPresetDecision: StudioPreset? = null
+        var fallbackCatalogPresetId: String? = null
         if (canPresets) {
             val bestPresetPair = scoreCatalogAndUserPresets(
                 fft7 = fft7,
@@ -1800,6 +1807,7 @@ class SongIqEngine(
                 estimatedBpm = estimatedBpm,
                 precomputedClassification = liveSongClassification
             )
+            fallbackCatalogPresetId = bestPresetPair?.first?.id
             val bestIsExplicitWorldGenre = bestPresetPair != null &&
                 bestPresetPair.first.id.startsWith("wg_") &&
                 bestPresetPair.second >= 93.0f
@@ -1809,6 +1817,13 @@ class SongIqEngine(
             ) {
                 matchedPresetBands = pahariMatch.bands10
                 matchedPresetName = pahariMatch.subGenre.presetTitle
+                if (bestPresetPair != null) {
+                    sectionDirector.recordActivePreset(
+                        presetId = bestPresetPair.first.id,
+                        section = liveSongClassification.section,
+                        isInitialTrackMatch = !isMidShift
+                    )
+                }
                 winningScore = max(winningScore, 98.2f).coerceAtMost(100f)
                 winningSource = DspSource.BANK_11M
                 winningCandidate = winningCandidate.copy(
@@ -1837,6 +1852,7 @@ class SongIqEngine(
                     winningCandidate = winningCandidate.copy(
                         masterDsp = preset.masterDsp,
                         betaDsp = preset.betaDsp,
+                        limiterCeilingDb = preset.limiterCeilingDb,
                         preampDb = preset.preampDb.coerceIn(-2.0f, 0.0f)
                     )
                 } else {
@@ -1850,6 +1866,7 @@ class SongIqEngine(
                         subExciterAmt = preset.subExciterAmount,
                         multibandGlueAmt = preset.multibandGlueAmount,
                         transientPunchAmt = preset.transientPunchAmount,
+                        limiterCeilingDb = preset.limiterCeilingDb,
                         preampDb = preset.preampDb.coerceIn(-2.0f, 0.0f)
                     )
                 }
@@ -1898,7 +1915,7 @@ class SongIqEngine(
             trackTitle = titleMeta,
             outputKind = resolvedKind
         )
-        val balancedDynamics = if (pahariMatch != null) {
+        val balancedDynamics = if (pahariMatch != null && matchedPresetDecision == null) {
             rawBalancedDynamics.copy(
                 subExciterAmt = pahariMatch.subExciterAmount,
                 multibandGlueAmt = pahariMatch.multibandGlueAmount,
@@ -1938,7 +1955,7 @@ class SongIqEngine(
             val presetVal = matchedPresetBands?.getOrElse(i) { seedVal } ?: seedVal
             val uniVal = unified1B.bands10[i]
             var combined = when {
-                pahariMatch != null -> {
+                pahariMatch != null && matchedPresetDecision == null -> {
                     0.72f * pahariMatch.bands10[i] + 0.14f * uniVal + 0.14f * lutVal
                 }
                 canPresets && matchedPresetBands != null -> {
@@ -2039,29 +2056,7 @@ class SongIqEngine(
             }
         }
 
-        // Strict zero-volume-drop preamp clamp (-2.0..0.0 dB), giving extra headroom when Punch Bass is pinned ON
         val maxPos = finalBands.maxOrNull()?.coerceAtLeast(0f) ?: 0f
-        val computedPreamp = ((-maxPos * 0.35f).coerceIn(-2.0f, 0.0f) * 10f).roundToInt() / 10f
-        val rawClampedPreamp = minOf(computedPreamp, balancedDynamics.preampDb).coerceIn(-2.0f, 0.0f)
-        val baseClampedPreamp = if (userPinnedBassBoost) {
-            minOf(rawClampedPreamp, -0.8f).coerceIn(-2.0f, 0.0f)
-        } else {
-            rawClampedPreamp
-        }
-
-        // Perceptual loudness-matched fast shift & anti-ducking preamp clamp (<= 0.4 dB drop on fast shifts, ±0.3 dB perceived loudness)
-        val (matchedBandList, clampedPreamp) = if (isMidShift && currentProfile.bands.size == 10) {
-            matchPerceptualLoudnessAndClampPreamp(
-                currentBands = currentProfile.bands,
-                targetBands = finalBands.toList(),
-                currentPreampDb = currentProfile.preampDb,
-                targetPreampDb = baseClampedPreamp,
-                rampMs = recommendedRampMs,
-                dolbySynergyActive = dolbySynergyActive
-            )
-        } else {
-            finalBands.toList() to baseClampedPreamp
-        }
 
         fun smoothValue(cur: Float, tgt: Float): Float =
             if (isMidShift) (((invAlpha * cur + alpha * tgt) * 100f).roundToInt() / 100f) else tgt
@@ -2113,8 +2108,71 @@ class SongIqEngine(
         }
         val chosenTransientPunchAmt = if (canMultibandGlue) smoothValue(currentProfile.transientPunchAmount, balancedDynamics.transientPunchAmt).coerceIn(0f, 1f) else currentProfile.transientPunchAmount
 
-        val chosenLimiterEnabled = if (canTruePeakLimiter) balancedDynamics.truePeakLimiterEnabled else currentProfile.truePeakLimiterEnabled
-        val chosenLimiterCeilingDb = if (canTruePeakLimiter) balancedDynamics.limiterCeilingDb else currentProfile.limiterCeilingDb
+        // Stage 2B: Intelligent True-Peak Limiter AI Controller (DynamicsProcessing.Limiter mastery)
+        val limiterAiDecision = PresetLibraryAiIntelligence.evaluateTruePeakLimiterAi(
+            songType = liveSongClassification.songType,
+            section = liveSongClassification.section,
+            masterDsp = chosenMaster,
+            effectiveTarget = effectiveTarget,
+            outputKind = resolvedKind,
+            streamingPlatform = liveSongClassification.streamingPlatform,
+            bassEnergy = bassEnergy,
+            crestRatio = crestRatio,
+            subExciterEnabled = chosenSubExciterEnabled,
+            subExciterAmount = chosenSubExciterAmt,
+            transientPunchAmount = chosenTransientPunchAmt,
+            spatialEnabled = chosenSpatialEnabled,
+            spatialWidth = chosenSpatialWidth,
+            maxPositiveBandDb = maxPos,
+            userPinnedBassBoost = userPinnedBassBoost,
+            presetCeilingDb = matchedPresetDecision?.limiterCeilingDb
+                ?: pahariMatch?.limiterCeilingDb
+                ?: winningCandidate.limiterCeilingDb,
+            musicVolumeRatio = StudioAudioRuntime.liveMusicVolumeRatio.value,
+            dolbySynergyActive = dolbySynergyActive
+        )
+
+        val chosenLimiterEnabled = if (canTruePeakLimiter) {
+            limiterAiDecision.truePeakLimiterEnabled
+        } else {
+            currentProfile.truePeakLimiterEnabled
+        }
+        val chosenLimiterCeilingDb = if (canTruePeakLimiter) {
+            if (isMidShift) {
+                (((smoothValue(currentProfile.limiterCeilingDb, limiterAiDecision.limiterCeilingDb)) * 10f).roundToInt() / 10f)
+                    .coerceIn(-2.0f, -0.1f)
+            } else {
+                limiterAiDecision.limiterCeilingDb.coerceIn(-2.0f, -0.1f)
+            }
+        } else {
+            currentProfile.limiterCeilingDb
+        }
+
+        // Strict zero-volume-drop preamp clamp (-2.0..0.0 dB), coordinated with True-Peak Limiter AI headroom
+        val computedPreamp = ((-maxPos * 0.35f).coerceIn(-2.0f, 0.0f) * 10f).roundToInt() / 10f
+        val rawClampedPreamp = minOf(
+            computedPreamp,
+            minOf(balancedDynamics.preampDb, limiterAiDecision.preampDb)
+        ).coerceIn(-2.0f, 0.0f)
+        val baseClampedPreamp = if (userPinnedBassBoost) {
+            minOf(rawClampedPreamp, -0.8f).coerceIn(-2.0f, 0.0f)
+        } else {
+            rawClampedPreamp
+        }
+
+        // Perceptual loudness-matched fast shift & anti-ducking preamp clamp (<= 0.4 dB drop on fast shifts, ±0.3 dB perceived loudness)
+        val (matchedBandList, clampedPreamp) = if (isMidShift && currentProfile.bands.size == 10) {
+            matchPerceptualLoudnessAndClampPreamp(
+                currentBands = currentProfile.bands,
+                targetBands = finalBands.toList(),
+                currentPreampDb = currentProfile.preampDb,
+                targetPreampDb = baseClampedPreamp,
+                rampMs = recommendedRampMs,
+                dolbySynergyActive = dolbySynergyActive
+            )
+        } else {
+            finalBands.toList() to baseClampedPreamp
+        }
 
         val chosenLrBalance = if (canLrBalance) {
             smoothValue(currentProfile.lrBalance.coerceIn(-0.06f, 0.06f), spatialDecision.lrMicroBalance).coerceIn(-0.06f, 0.06f)
@@ -2365,7 +2423,7 @@ class SongIqEngine(
             allGenreFamily = allGenreMatch?.genreFamily,
             allGenrePresetId100M = allGenreMatch?.presetId100M,
             recommendedSeparationMode = resolvedRecommendedSepMode,
-            matchedPresetId = matchedPresetDecision?.id,
+            matchedPresetId = matchedPresetDecision?.id ?: fallbackCatalogPresetId,
             detectedSongType = liveSongClassification.songType,
             detectedSection = liveSongClassification.section,
             sectionTransitionReason = sectionTransitionReason,
