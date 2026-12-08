@@ -566,7 +566,11 @@ object StudioAudioRuntime {
         val safeId = sessionId.coerceAtLeast(0)
         // On Bluetooth output, maintain a stable global mix (session 0) attachment so short Reel/video
         // AudioEffect open/close broadcasts never tear down & recreate DynamicsProcessing.
-        if (isBluetoothOutputActive() && hardwareDsp.isAttached && !hardwareDsp.usingLegacyFallback) {
+        if (isBluetoothOutputActive() &&
+            hardwareDsp.isAttached &&
+            !hardwareDsp.usingLegacyFallback &&
+            hardwareDsp.attachedSessionId == 0
+        ) {
             return
         }
         if (safeId == _activeAudioSessionId.value && hardwareDsp.isAttached) return

@@ -616,7 +616,7 @@ class AllGenreMusicManifold100M(
             .coerceIn(0, ROWS_PER_SEED - 1)
 
         val globalRow = seedIdx * ROWS_PER_SEED + rowIdx
-        val nextRow = (globalRow + 1) % TOTAL_ROWS
+        val nextRow = seedIdx * ROWS_PER_SEED + ((rowIdx + 1) % ROWS_PER_SEED)
         val subStateIndex = (metaHash % SUB_STATES_PER_ROW)
         val alpha = subStateIndex.toFloat() / SUB_STATES_PER_ROW.toFloat()
         val presetId100M = (globalRow.toLong() * SUB_STATES_PER_ROW.toLong() + subStateIndex.toLong())

@@ -1016,12 +1016,15 @@ class StudioStorageRepository(private val rootDir: File) {
     }
 
     private fun writeAtomically(file: File, content: String) {
-        if (content.length > MAX_JSON_BYTES) return
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_JSON_BYTES) return
         runCatching {
             val tmp = safeChild("${file.name}.tmp")
-            tmp.writeText(content, Charsets.UTF_8)
-            if (file.exists()) file.delete()
-            tmp.renameTo(file)
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
         }
     }
 
