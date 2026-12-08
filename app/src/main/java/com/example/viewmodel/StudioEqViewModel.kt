@@ -528,7 +528,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
 
         val stateBefore = _uiState.value
         val prelimClass = DeviceMediaAgent.classifyDevice(detected, stateBefore.manualDeviceTypeOverrides)
-        if (lastAppliedOutputDevice?.deviceName != detected.deviceName || lastAppliedOutputDevice?.target != detected.target) {
+        if (prevDevice?.deviceName != detected.deviceName || prevDevice?.target != detected.target) {
             acousticCritic.resetWindow()
         }
 
@@ -1655,6 +1655,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 userOverrodeFifteenBand = remaining.isNotEmpty()
             )
         }
+        persistSettingsAsync()
     }
 
     fun updatePeqBand(
@@ -1802,6 +1803,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 userOverrodeTenBand = remaining.isNotEmpty()
             )
         }
+        persistSettingsAsync()
     }
 
     fun setPreamp(preampDb: Float) {

@@ -800,7 +800,7 @@ class HardwareDspController {
         val desiredCount = desiredPreEqBandCount(profile)
         // On Bluetooth output, never release/recreate DynamicsProcessing across track, video, Reel, or EQ-mode switches:
         // keep the active HAL instance attached and apply gain/band updates smoothly in place.
-        val keepBtDpAliveInPlace = isBtTarget && isAttached && !usingLegacyFallback
+        val keepBtDpAliveInPlace = isBtTarget && isAttached && !usingLegacyFallback && attachedSessionId == 0
         val needsReattach = !isAttached ||
             (!keepBtDpAliveInPlace && (attachedSessionId != targetSession || (!usingLegacyFallback && attachedPreEqBandCount != desiredCount)))
         if (needsReattach) {
@@ -1172,9 +1172,9 @@ class HardwareDspController {
         }
         dp.setPreEqAllChannelsTo(flatPre)
 
-        val mbcOff = DynamicsProcessing.Mbc(true, false, 3)
-        val mbcCutoffs = floatArrayOf(140f, 3800f, 20000f)
-        for (b in 0 until 3) {
+        val mbcOff = DynamicsProcessing.Mbc(true, false, 4)
+        val mbcCutoffs = floatArrayOf(160f, 600f, 3500f, 16000f)
+        for (b in 0 until 4) {
             mbcOff.setBand(
                 b,
                 DynamicsProcessing.MbcBand(false, mbcCutoffs[b], 15f, 100f, 1.0f, 0f, 6f, -70f, 1.0f, 0f, 0f)
