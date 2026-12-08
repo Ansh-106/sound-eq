@@ -350,9 +350,11 @@ class AudioTelemetryMonitor(private val context: Context) {
                     else -> 240L
                 }
                 // Unified cadence: skip redundant dispatch when masterOrbitRunnable is actively ticking
+                val uptimeDelta = nowUptime - StudioAudioRuntime.lastFlowTickDispatchMs
+                val wallDelta = now - lastDspModulationMs
                 if (!StudioAudioRuntime.isOrbitLoopActive &&
-                    nowUptime - StudioAudioRuntime.lastFlowTickDispatchMs >= modIntervalMs &&
-                    now - lastDspModulationMs >= modIntervalMs
+                    (uptimeDelta < 0L || uptimeDelta >= modIntervalMs) &&
+                    (wallDelta < 0L || wallDelta >= modIntervalMs)
                 ) {
                     lastDspModulationMs = now
                     StudioAudioRuntime.lastFlowTickDispatchMs = nowUptime
@@ -368,7 +370,11 @@ class AudioTelemetryMonitor(private val context: Context) {
                 }
             }
 
-            computeSpeakerTelemetry(profile, bypass, overallEnergy / 7f, decodeActive)
+            // Battery/CPU optimization: when UI is in background (e.g., Instagram/Spotify/YouTube),
+            // keep FFT + InstrumentPositionDecoder + Hardware DSP 100% live but skip 13-node UI meter ln() math.
+            if (uiForeground || nowOverrideMs != null) {
+                computeSpeakerTelemetry(profile, bypass, overallEnergy / 7f, decodeActive)
+            }
 
             peakDbSnapshot = speakerDbs[0]
             System.arraycopy(smoothedLevels, 0, publishLevels, 0, smoothedLevels.size)

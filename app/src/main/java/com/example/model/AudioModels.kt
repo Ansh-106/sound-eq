@@ -1164,6 +1164,7 @@ data class StudioEqUiState(
     val liveRmsEnergy: Float = 0.5f,
     val lastShiftRampMs: Int = 350,
     val dolbyAtmosSynergyAuto: Boolean = false,
+    val dolbySynergyAutoEngaged: Boolean = false,
     val dolbyAtmosDetected: Boolean = false,
     val dolbyAtmosName: String = "",
     val darkTheme: Boolean = true,

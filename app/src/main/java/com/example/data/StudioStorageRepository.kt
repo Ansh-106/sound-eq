@@ -153,10 +153,15 @@ class StudioStorageRepository(private val rootDir: File) {
     data class DeviceTasteResidual(
         val bandDeltas: List<Float> = List(10) { 0f },
         val spatialWidthDelta: Float = 0f,
-        val sampleCount: Int = 0
+        val sampleCount: Int = 0,
+        val trainedSepWeights: List<Float> = emptyList()
     ) {
         val hasLearnedTaste: Boolean
-            get() = sampleCount > 0 && (bandDeltas.any { abs(it) >= 0.04f } || abs(spatialWidthDelta) >= 0.01f)
+            get() = sampleCount > 0 && (
+                bandDeltas.any { abs(it) >= 0.04f } ||
+                    abs(spatialWidthDelta) >= 0.01f ||
+                    trainedSepWeights.any { abs(it - 1.0f) >= 0.02f }
+                )
     }
 
     private val canonicalRoot: File = rootDir.canonicalFile.also { if (!it.exists()) it.mkdirs() }
@@ -923,11 +928,20 @@ class StudioStorageRepository(private val rootDir: File) {
                 val widthDelta = safeFloat(entry.optDouble("w", 0.0), 0f)
                     .coerceIn(-TASTE_WIDTH_DELTA_MAX, TASTE_WIDTH_DELTA_MAX)
                 val count = entry.optInt("n", 0).coerceIn(0, 999)
+                val twArr = entry.optJSONArray("tw")
+                val trainedWeights = if (twArr != null && twArr.length() >= 5) {
+                    List(5) { idx ->
+                        safeFloat(twArr.optDouble(idx, 1.0), 1.0f).coerceIn(0.85f, 1.25f)
+                    }
+                } else {
+                    emptyList()
+                }
                 if (count > 0) {
                     out[devKey] = DeviceTasteResidual(
                         bandDeltas = deltas,
                         spatialWidthDelta = widthDelta,
-                        sampleCount = count
+                        sampleCount = count,
+                        trainedSepWeights = trainedWeights
                     )
                 }
             }
@@ -982,6 +996,14 @@ class StudioStorageRepository(private val rootDir: File) {
                     put("b", bArr)
                     put("w", safeW)
                     put("n", res.sampleCount.coerceIn(1, 999))
+                    if (res.trainedSepWeights.size == 5) {
+                        val twArr = JSONArray()
+                        for (i in 0 until 5) {
+                            val clamped = res.trainedSepWeights[i].let { if (it.isFinite()) it.coerceIn(0.85f, 1.25f) else 1.0f }
+                            twArr.put((clamped * 100f).roundToInt() / 100.0)
+                        }
+                        put("tw", twArr)
+                    }
                 }
             )
         }
@@ -1047,7 +1069,8 @@ class StudioStorageRepository(private val rootDir: File) {
             return DeviceTasteResidual(
                 bandDeltas = nextBands,
                 spatialWidthDelta = nextWidth,
-                sampleCount = ((existing?.sampleCount ?: 0) + 1).coerceAtMost(999)
+                sampleCount = ((existing?.sampleCount ?: 0) + 1).coerceAtMost(999),
+                trainedSepWeights = existing?.trainedSepWeights ?: emptyList()
             )
         }
 

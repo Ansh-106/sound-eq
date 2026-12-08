@@ -11,16 +11,20 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.database.ContentObserver
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
+import android.media.Spatializer
 import android.media.audiofx.AudioEffect
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -63,6 +67,15 @@ class StudioAudioService : Service() {
     private var isOrbitLoopRunning: Boolean = false
 
     private var isDeviceCallbackRegistered: Boolean = false
+    private var isDolbyObserverRegistered: Boolean = false
+    private var spatializerStateListener: Any? = null
+    private var lastDolbyPollMs: Long = 0L
+
+    private val dolbySettingsObserver = object : ContentObserver(mainHandler) {
+        override fun onChange(selfChange: Boolean, uri: Uri?) {
+            StudioAudioRuntime.refreshDolbyAtmosState(applicationContext)
+        }
+    }
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -139,7 +152,17 @@ class StudioAudioService : Service() {
             val musicActive = audioManager?.isMusicActive == true
             val heldActive = StudioAudioRuntime.evaluateQuietPassageHold(musicActive)
             evaluateTelemetryState(heldActive)
-            mainHandler.postDelayed(this, ACTIVE_POLL_INTERVAL_MS)
+            val nowMs = android.os.SystemClock.uptimeMillis()
+            if (nowMs - lastDolbyPollMs >= DOLBY_POLL_INTERVAL_MS) {
+                lastDolbyPollMs = nowMs
+                StudioAudioRuntime.refreshDolbyAtmosState(applicationContext)
+            }
+            val nextDelayMs = if (!heldActive && !StudioAudioRuntime.isUiForeground.value) {
+                IDLE_BACKGROUND_POLL_INTERVAL_MS
+            } else {
+                ACTIVE_POLL_INTERVAL_MS
+            }
+            mainHandler.postDelayed(this, nextDelayMs)
         }
     }
 
@@ -397,6 +420,61 @@ class StudioAudioService : Service() {
             isDeviceCallbackRegistered = true
         }
         audioManager?.registerAudioPlaybackCallback(audioPlaybackCallback, mainHandler)
+        registerLiveDolbyAtmosObservers()
+    }
+
+    private fun registerLiveDolbyAtmosObservers() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && spatializerStateListener == null) {
+            runCatching {
+                val sp = audioManager?.spatializer
+                if (sp != null) {
+                    val listener = object : Spatializer.OnSpatializerStateChangedListener {
+                        override fun onSpatializerEnabledChanged(spat: Spatializer, enabled: Boolean) {
+                            StudioAudioRuntime.refreshDolbyAtmosState(applicationContext)
+                        }
+
+                        override fun onSpatializerAvailableChanged(spat: Spatializer, available: Boolean) {
+                            StudioAudioRuntime.refreshDolbyAtmosState(applicationContext)
+                        }
+                    }
+                    sp.addOnSpatializerStateChangedListener({ r -> mainHandler.post(r) }, listener)
+                    spatializerStateListener = listener
+                }
+            }
+        }
+        if (!isDolbyObserverRegistered) {
+            val resolver = runCatching { contentResolver }.getOrNull()
+            if (resolver != null) {
+                for (key in com.example.dsp.HardwareDspController.DOLBY_SYSTEM_SETTING_KEYS) {
+                    runCatching {
+                        resolver.registerContentObserver(
+                            Settings.System.getUriFor(key),
+                            false,
+                            dolbySettingsObserver
+                        )
+                    }
+                }
+                for (key in com.example.dsp.HardwareDspController.DOLBY_GLOBAL_SETTING_KEYS) {
+                    runCatching {
+                        resolver.registerContentObserver(
+                            Settings.Global.getUriFor(key),
+                            false,
+                            dolbySettingsObserver
+                        )
+                    }
+                }
+                for (key in com.example.dsp.HardwareDspController.DOLBY_SYSTEM_SETTING_KEYS) {
+                    runCatching {
+                        resolver.registerContentObserver(
+                            Settings.Secure.getUriFor(key),
+                            false,
+                            dolbySettingsObserver
+                        )
+                    }
+                }
+                isDolbyObserverRegistered = true
+            }
+        }
     }
 
     private fun unregisterSystemCallbacks() {
@@ -411,6 +489,17 @@ class StudioAudioService : Service() {
         if (isDeviceCallbackRegistered) {
             runCatching { audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback) }
             isDeviceCallbackRegistered = false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val listener = spatializerStateListener as? Spatializer.OnSpatializerStateChangedListener
+            if (listener != null) {
+                runCatching { audioManager?.spatializer?.removeOnSpatializerStateChangedListener(listener) }
+            }
+            spatializerStateListener = null
+        }
+        if (isDolbyObserverRegistered) {
+            runCatching { contentResolver.unregisterContentObserver(dolbySettingsObserver) }
+            isDolbyObserverRegistered = false
         }
         runCatching { audioManager?.unregisterAudioPlaybackCallback(audioPlaybackCallback) }
     }
@@ -488,6 +577,8 @@ class StudioAudioService : Service() {
         private const val CHANNEL_ID = "studio_eq_dsp_channel"
         private const val NOTIFICATION_ID = 4102
         private const val ACTIVE_POLL_INTERVAL_MS = 1000L
+        private const val IDLE_BACKGROUND_POLL_INTERVAL_MS = 2500L
+        private const val DOLBY_POLL_INTERVAL_MS = 3000L
         private const val ORBIT_TICK_INTERVAL_MS = 80L
         private const val BACKGROUND_ORBIT_TICK_INTERVAL_MS = 200L
         const val ACTION_STOP = "com.example.audio.ACTION_STOP_DSP_SERVICE"

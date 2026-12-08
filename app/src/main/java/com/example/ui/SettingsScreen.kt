@@ -746,18 +746,24 @@ fun SettingsScreen(
                                 Spacer(Modifier.width(10.dp))
                                 Column {
                                     Text(
-                                        text = if (state.dolbyAtmosSynergyAuto) {
-                                            "Dolby Atmos Synergy: ON"
-                                        } else {
-                                            "Dolby Atmos Synergy: OFF"
+                                        text = when {
+                                            state.dolbyAtmosSynergyAuto && state.dolbySynergyAutoEngaged ->
+                                                "Dolby Atmos Synergy: AUTO-ON"
+                                            state.dolbyAtmosSynergyAuto ->
+                                                "Dolby Atmos Synergy: ON"
+                                            else ->
+                                                "Dolby Atmos Synergy: AUTO STANDBY"
                                         },
                                         style = MaterialTheme.typography.titleSmall
                                     )
                                     Text(
-                                        text = if (state.isDolbySynergyActive) {
-                                            "Cooperative ±3.5 dB EQ • Mono <140Hz • Anti-double-3D scaling (65%)"
-                                        } else {
-                                            "Synergy disabled — Full standalone ±12 dB EQ & 3D spatial range"
+                                        text = when {
+                                            state.isDolbySynergyActive && state.dolbySynergyAutoEngaged ->
+                                                "Phone Dolby Atmos detected — Cooperative ±3.5 dB EQ • Mono <140Hz • Anti-double-3D"
+                                            state.isDolbySynergyActive ->
+                                                "Cooperative ±3.5 dB EQ • Mono <140Hz • Anti-double-3D scaling (65%)"
+                                            else ->
+                                                "Full Studio EQ Power active (wider 360° stage & punch) — auto-activates when phone Dolby Atmos turns ON"
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -791,7 +797,11 @@ fun SettingsScreen(
                                             .background(studioColors.liveEmerald)
                                     )
                                     Text(
-                                        text = "Dolby Atmos Synergy • Active",
+                                        text = if (state.dolbySynergyAutoEngaged) {
+                                            "Dolby Atmos Synergy • Auto-ON (${state.dolbyAtmosName.ifBlank { "Phone Dolby Atmos" }})"
+                                        } else {
+                                            "Dolby Atmos Synergy • Active"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.primary,

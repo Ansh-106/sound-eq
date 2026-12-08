@@ -32,26 +32,79 @@ class SelfImprovingAcousticCritic {
         val vocalClarityIndex: Float = 0.85f,  // 0..1 (higher = clearer voice/dialogue)
         val airDetailIndex: Float = 0.80f,     // 0..1 (higher = crisp open air)
         val dynamicBalanceIndex: Float = 0.85f,// 0..1 (higher = balanced spectrum)
-        val selfImprovementCycles: Int = 0
+        val selfImprovementCycles: Int = 0,
+        val separationClarityIndex: Float = 0.88f,
+        val trainingEpochs: Int = 0,
+        val emaRewardScore: Float = 86.0f
+    )
+
+    data class TrainedAiWeights(
+        val vocalWeight: Float = 1.0f,
+        val subBassWeight: Float = 1.0f,
+        val bassDrumWeight: Float = 1.0f,
+        val melodyWeight: Float = 1.0f,
+        val airPercussionWeight: Float = 1.0f,
+        val mudGain: Float = 1.0f,
+        val harshGain: Float = 1.0f,
+        val vocalGain: Float = 1.0f,
+        val airGain: Float = 1.0f,
+        val subGain: Float = 1.0f,
+        val trainingEpochs: Int = 0,
+        val emaRewardScore: Float = 86.0f
     )
 
     data class SelfRefinementProposal(
         val bandMicroDeltas10: FloatArray,     // Strictly bounded ±0.12 dB per self-optimization cycle
         val spatialWidthMicroDelta: Float,     // Strictly bounded ±0.02 per cycle
         val qualitySnapshot: AcousticQualitySnapshot,
-        val reason: String
+        val reason: String,
+        val trainedSepWeights5: List<Float> = emptyList()
     )
 
-    // Pre-allocated rolling window accumulators (zero GC allocations per frame)
+    // Pre-allocated rolling window accumulators & trainable weight vectors (zero GC allocations per frame)
     private val bandSums7 = FloatArray(7)
     private val proposedDeltas10 = FloatArray(10)
+    private val sepWeights5 = FloatArray(5) { 1.0f } // 0=vocal, 1=subBass, 2=bassDrum, 3=melody, 4=airPerc
+    private val objGains5 = FloatArray(5) { 1.0f }   // 0=mud, 1=harsh, 2=vocal, 3=air, 4=sub
     private var frameCount: Int = 0
     private var lastRefinementMs: Long = 0L
     private var totalSelfImprovementCycles: Int = 0
+    private var trainingEpochs: Int = 0
+    private var emaRewardScore: Float = 86.0f
 
     @Volatile
     var latestSnapshot: AcousticQualitySnapshot = AcousticQualitySnapshot()
         private set
+
+    @Synchronized
+    fun currentTrainedWeights(): TrainedAiWeights = TrainedAiWeights(
+        vocalWeight = sepWeights5[0],
+        subBassWeight = sepWeights5[1],
+        bassDrumWeight = sepWeights5[2],
+        melodyWeight = sepWeights5[3],
+        airPercussionWeight = sepWeights5[4],
+        mudGain = objGains5[0],
+        harshGain = objGains5[1],
+        vocalGain = objGains5[2],
+        airGain = objGains5[3],
+        subGain = objGains5[4],
+        trainingEpochs = trainingEpochs,
+        emaRewardScore = emaRewardScore
+    )
+
+    @Synchronized
+    fun loadTrainedSeparationWeights(weights5: List<Float>) {
+        if (weights5.size < 5) return
+        for (i in 0 until 5) {
+            val v = weights5[i]
+            sepWeights5[i] = if (v.isFinite()) v.coerceIn(SEP_WEIGHT_MIN, SEP_WEIGHT_MAX) else 1.0f
+        }
+    }
+
+    @Synchronized
+    fun exportTrainedSeparationWeights5(): List<Float> = List(5) { i ->
+        ((sepWeights5[i] * 100f).roundToInt() / 100f).coerceIn(SEP_WEIGHT_MIN, SEP_WEIGHT_MAX)
+    }
 
     /**
      * Resets the current observation window (e.g. on output device change, track reset, or taste reset).
@@ -61,6 +114,19 @@ class SelfImprovingAcousticCritic {
         bandSums7.fill(0f)
         proposedDeltas10.fill(0f)
         frameCount = 0
+    }
+
+    /**
+     * Resets both observation window AND learned AI neural/separation weights back to neutral `1.0f`.
+     */
+    @Synchronized
+    fun resetTrainedWeights() {
+        resetWindow()
+        sepWeights5.fill(1.0f)
+        objGains5.fill(1.0f)
+        trainingEpochs = 0
+        emaRewardScore = 86.0f
+        latestSnapshot = AcousticQualitySnapshot()
     }
 
     /**
@@ -145,15 +211,64 @@ class SelfImprovingAcousticCritic {
                 dynamicBalanceIndex * 16f
             ).roundToInt().coerceIn(35, 100)
 
+        val bassToMudContrast = ((bass / max(lowMid, 0.08f) - 0.65f) / 0.80f).coerceIn(0f, 1f)
+        val separationClarityIndex = (
+            (1.0f - mudIndex) * 0.34f +
+                vocalClarityIndex * 0.28f +
+                bassToMudContrast * 0.18f +
+                airDetailIndex * 0.20f
+            ).coerceIn(0f, 1f)
+
+        // 1B) Online Reward-Gradient AI Self-Training: adapts both psychoacoustic responsiveness
+        //     gains (`objGains5`) and 7-stem hardware separation weights (`sepWeights5`) zero-alloc.
+        val isPhoneSpeaker = effectiveTarget == AudioTarget.PHONE_SPEAKER
+        val subRatio = ((sub + bass) * 0.5f) / mean
+        val rewardScore = (rawScore * 0.75f + separationClarityIndex * 25f).coerceIn(30f, 100f)
+        val lr = if (rewardScore >= emaRewardScore) 0.035f else 0.055f
+
+        if (mudIndex > 0.22f) {
+            objGains5[0] = (objGains5[0] + lr * mudIndex).coerceIn(OBJ_GAIN_MIN, OBJ_GAIN_MAX)
+            sepWeights5[0] = (sepWeights5[0] + lr * 0.45f * mudIndex).coerceIn(SEP_WEIGHT_MIN, SEP_WEIGHT_MAX)
+            sepWeights5[3] = (sepWeights5[3] + lr * 0.55f * mudIndex).coerceIn(SEP_WEIGHT_MIN, SEP_WEIGHT_MAX)
+        } else {
+            objGains5[0] = (objGains5[0] * 0.985f + 1.0f * 0.015f).coerceIn(OBJ_GAIN_MIN, OBJ_GAIN_MAX)
+        }
+        if (harshnessIndex > 0.24f) {
+            objGains5[1] = (objGains5[1] + lr * harshnessIndex).coerceIn(OBJ_GAIN_MIN, OBJ_GAIN_MAX)
+            sepWeights5[4] = (sepWeights5[4] - lr * 0.40f * harshnessIndex).coerceIn(SEP_WEIGHT_MIN, SEP_WEIGHT_MAX)
+        } else if (airDetailIndex < 0.55f) {
+            objGains5[3] = (objGains5[3] + lr * (0.60f - airDetailIndex)).coerceIn(OBJ_GAIN_MIN, OBJ_GAIN_MAX)
+            sepWeights5[4] = (sepWeights5[4] + lr * 0.65f * (0.60f - airDetailIndex)).coerceIn(SEP_WEIGHT_MIN, SEP_WEIGHT_MAX)
+        }
+        if (vocalClarityIndex < 0.62f) {
+            val gap = (0.66f - vocalClarityIndex).coerceIn(0f, 0.66f)
+            objGains5[2] = (objGains5[2] + lr * gap).coerceIn(OBJ_GAIN_MIN, OBJ_GAIN_MAX)
+            sepWeights5[0] = (sepWeights5[0] + lr * 0.75f * gap).coerceIn(SEP_WEIGHT_MIN, SEP_WEIGHT_MAX)
+        }
+        if (!isPhoneSpeaker && subRatio < 0.76f) {
+            val gap = (0.80f - subRatio).coerceIn(0f, 0.80f)
+            objGains5[4] = (objGains5[4] + lr * gap).coerceIn(OBJ_GAIN_MIN, OBJ_GAIN_MAX)
+            sepWeights5[1] = (sepWeights5[1] + lr * 0.70f * gap).coerceIn(SEP_WEIGHT_MIN, SEP_WEIGHT_MAX)
+            sepWeights5[2] = (sepWeights5[2] + lr * 0.55f * gap).coerceIn(SEP_WEIGHT_MIN, SEP_WEIGHT_MAX)
+        } else if (subRatio > 1.50f) {
+            sepWeights5[1] = (sepWeights5[1] - lr * 0.55f).coerceIn(SEP_WEIGHT_MIN, SEP_WEIGHT_MAX)
+            sepWeights5[2] = (sepWeights5[2] + lr * 0.25f).coerceIn(SEP_WEIGHT_MIN, SEP_WEIGHT_MAX)
+        }
+        if (bassToMudContrast < 0.55f) {
+            sepWeights5[2] = (sepWeights5[2] + lr * 0.45f * (0.60f - bassToMudContrast)).coerceIn(SEP_WEIGHT_MIN, SEP_WEIGHT_MAX)
+            sepWeights5[3] = (sepWeights5[3] + lr * 0.35f * (0.60f - bassToMudContrast)).coerceIn(SEP_WEIGHT_MIN, SEP_WEIGHT_MAX)
+        }
+        emaRewardScore = (emaRewardScore * 0.78f + rewardScore * 0.22f).coerceIn(30f, 100f)
+        trainingEpochs++
+
         // 2) Synthesize strictly bounded micro-refinements (±0.12 dB per step, never exceeding ±1.5 dB total)
         proposedDeltas10.fill(0f)
-        val isPhoneSpeaker = effectiveTarget == AudioTarget.PHONE_SPEAKER
         var primaryReason = "Acoustic balance optimal ($rawScore/100)"
         var maxChange = 0f
 
         // A. Mud-freedom refinement (Band 3 = 250 Hz, slight Band 2 = 125 Hz)
         if (mudIndex > 0.22f) {
-            val cut = -(mudIndex * MAX_STEP_DB).coerceIn(0.03f, MAX_STEP_DB)
+            val cut = -(mudIndex * MAX_STEP_DB * objGains5[0]).coerceIn(0.03f, MAX_STEP_DB)
             proposedDeltas10[3] += cut
             proposedDeltas10[2] += cut * 0.45f
             if (abs(cut) > maxChange) {
@@ -164,7 +279,7 @@ class SelfImprovingAcousticCritic {
 
         // B. De-harshness / fatigue control (Band 7 = 4 kHz, Band 8 = 8 kHz)
         if (harshnessIndex > 0.24f) {
-            val trim = -(harshnessIndex * MAX_STEP_DB).coerceIn(0.03f, MAX_STEP_DB)
+            val trim = -(harshnessIndex * MAX_STEP_DB * objGains5[1]).coerceIn(0.03f, MAX_STEP_DB)
             proposedDeltas10[7] += trim
             proposedDeltas10[8] += trim * 0.65f
             if (abs(trim) > maxChange) {
@@ -175,7 +290,7 @@ class SelfImprovingAcousticCritic {
 
         // C. Vocal intelligibility restoration (Band 5 = 1 kHz, Band 6 = 2 kHz)
         if (vocalClarityIndex < 0.58f) {
-            val lift = ((0.62f - vocalClarityIndex) * 0.20f).coerceIn(0.02f, MAX_STEP_DB * 0.85f)
+            val lift = ((0.62f - vocalClarityIndex) * 0.20f * objGains5[2]).coerceIn(0.02f, MAX_STEP_DB * 0.85f)
             proposedDeltas10[5] += lift
             proposedDeltas10[6] += lift * 0.70f
             if (abs(lift) > maxChange) {
@@ -186,7 +301,7 @@ class SelfImprovingAcousticCritic {
 
         // D. Upper-air detail & openness (Band 9 = 16 kHz) when treble is dark and NOT harsh
         if (airDetailIndex < 0.52f && harshnessIndex < 0.20f) {
-            val sparkle = ((0.56f - airDetailIndex) * 0.20f).coerceIn(0.02f, MAX_STEP_DB * 0.80f)
+            val sparkle = ((0.56f - airDetailIndex) * 0.20f * objGains5[3]).coerceIn(0.02f, MAX_STEP_DB * 0.80f)
             proposedDeltas10[9] += sparkle
             if (abs(sparkle) > maxChange) {
                 maxChange = abs(sparkle)
@@ -195,9 +310,8 @@ class SelfImprovingAcousticCritic {
         }
 
         // E. Sub-bass foundation (Bands 0–1 = 31–62 Hz) — strictly skipped on PHONE_SPEAKER micro-drivers!
-        val subRatio = ((sub + bass) * 0.5f) / mean
         if (!isPhoneSpeaker && subRatio < 0.72f) {
-            val warm = ((0.76f - subRatio) * 0.22f).coerceIn(0.02f, MAX_STEP_DB * 0.80f)
+            val warm = ((0.76f - subRatio) * 0.22f * objGains5[4]).coerceIn(0.02f, MAX_STEP_DB * 0.80f)
             proposedDeltas10[0] += warm * 0.75f
             proposedDeltas10[1] += warm
             if (abs(warm) > maxChange) {
@@ -253,7 +367,10 @@ class SelfImprovingAcousticCritic {
             vocalClarityIndex = vocalClarityIndex,
             airDetailIndex = airDetailIndex,
             dynamicBalanceIndex = dynamicBalanceIndex,
-            selfImprovementCycles = totalSelfImprovementCycles
+            selfImprovementCycles = totalSelfImprovementCycles,
+            separationClarityIndex = separationClarityIndex,
+            trainingEpochs = trainingEpochs,
+            emaRewardScore = emaRewardScore
         )
         latestSnapshot = snap
 
@@ -265,8 +382,53 @@ class SelfImprovingAcousticCritic {
             bandMicroDeltas10 = proposedDeltas10.copyOf(),
             spatialWidthMicroDelta = widthMicroDelta,
             qualitySnapshot = snap,
-            reason = primaryReason
+            reason = primaryReason,
+            trainedSepWeights5 = exportTrainedSeparationWeights5()
         )
+    }
+
+    /**
+     * Runs a deterministic offline self-training epoch across a list of acoustic spectra so the AI
+     * refines its per-device residual and separation weights iteratively without cloud calls.
+     */
+    @Synchronized
+    fun runSelfTrainingEpoch(
+        trainingSpectra7: List<FloatArray>,
+        effectiveTarget: AudioTarget,
+        initialProfileBands10: List<Float>,
+        initialResidual: StudioStorageRepository.DeviceTasteResidual? = null,
+        lockedBands10: Set<Int> = emptySet(),
+        startTimeMs: Long = 10_000L
+    ): Pair<StudioStorageRepository.DeviceTasteResidual, TrainedAiWeights> {
+        var residual = initialResidual ?: StudioStorageRepository.DeviceTasteResidual()
+        val workingBands = initialProfileBands10.takeIf { it.size == 10 }?.toMutableList() ?: MutableList(10) { 0f }
+        var now = startTimeMs
+        for (spectrum in trainingSpectra7) {
+            if (spectrum.size < 7) continue
+            resetWindow()
+            var proposal: SelfRefinementProposal? = null
+            for (f in 0 until MIN_FRAMES_PER_WINDOW) {
+                proposal = observeSpectrumFrame(
+                    fft7 = spectrum,
+                    effectiveTarget = effectiveTarget,
+                    currentProfileBands10 = workingBands,
+                    existingResidual = residual,
+                    lockedBands10 = lockedBands10,
+                    nowMs = now
+                )
+                now += 40L
+            }
+            if (proposal != null) {
+                residual = foldSelfRefinement(residual, proposal)
+                for (i in 0 until 10) {
+                    if (i !in lockedBands10) {
+                        workingBands[i] = (workingBands[i] + proposal.bandMicroDeltas10[i]).coerceIn(-8.5f, 8.5f)
+                    }
+                }
+            }
+            now += REFINEMENT_COOLDOWN_MS + 100L
+        }
+        return residual to currentTrainedWeights()
     }
 
     companion object {
@@ -276,6 +438,10 @@ class SelfImprovingAcousticCritic {
         const val MIN_ACTIVE_FRAME_ENERGY: Float = 0.14f
         const val MAX_STEP_DB: Float = 0.12f
         const val AUTONOMOUS_CEILING_DB: Float = 1.50f
+        const val SEP_WEIGHT_MIN: Float = 0.85f
+        const val SEP_WEIGHT_MAX: Float = 1.25f
+        const val OBJ_GAIN_MIN: Float = 0.80f
+        const val OBJ_GAIN_MAX: Float = 1.30f
 
         /**
          * Folds an autonomous acoustic self-refinement gently into an existing per-device
@@ -294,10 +460,16 @@ class SelfImprovingAcousticCritic {
             val nextWidth = (prevWidth + proposal.spatialWidthMicroDelta)
                 .let { if (it.isFinite()) it.coerceIn(-StudioStorageRepository.TASTE_WIDTH_DELTA_MAX, StudioStorageRepository.TASTE_WIDTH_DELTA_MAX) else prevWidth }
             val nextCount = ((existing?.sampleCount ?: 0) + 1).coerceAtMost(999)
+            val nextWeights = if (proposal.trainedSepWeights5.size == 5) {
+                proposal.trainedSepWeights5
+            } else {
+                existing?.trainedSepWeights ?: emptyList()
+            }
             return StudioStorageRepository.DeviceTasteResidual(
                 bandDeltas = nextBands,
                 spatialWidthDelta = nextWidth,
-                sampleCount = nextCount
+                sampleCount = nextCount,
+                trainedSepWeights = nextWeights
             )
         }
     }

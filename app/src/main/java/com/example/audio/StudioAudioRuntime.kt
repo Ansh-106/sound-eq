@@ -276,6 +276,18 @@ object StudioAudioRuntime {
     private val _dolbyAtmosName = MutableStateFlow("None")
     val dolbyAtmosName: StateFlow<String> = _dolbyAtmosName.asStateFlow()
 
+    private val _dolbySynergyEnabled = MutableStateFlow(false)
+    val dolbySynergyEnabled: StateFlow<Boolean> = _dolbySynergyEnabled.asStateFlow()
+
+    private val _dolbySynergyAutoEngaged = MutableStateFlow(false)
+    val dolbySynergyAutoEngaged: StateFlow<Boolean> = _dolbySynergyAutoEngaged.asStateFlow()
+
+    @Volatile
+    private var userManuallyDisabledDolbyAuto: Boolean = false
+
+    @Volatile
+    private var lastObservedSystemDolbyOn: Boolean = false
+
     private val _isLowRamDevice = MutableStateFlow(false)
     val isLowRamDevice: StateFlow<Boolean> = _isLowRamDevice.asStateFlow()
 
@@ -1066,20 +1078,68 @@ object StudioAudioRuntime {
         if (isBluetoothVideoPlaybackActive() && !hardwareDsp.dolbySynergyAutoEnabled) {
             _dolbyAtmosDetected.value = false
             _dolbyAtmosName.value = "Paused for BT Video Sync"
+            _dolbySynergyEnabled.value = false
+            _dolbySynergyAutoEngaged.value = false
             _dspEngineModeLabel.value = hardwareDsp.engineModeLabel
             _engineDiagnostics.value = hardwareDsp.buildDiagnosticSnapshot()
             return false to "Paused for BT Video Sync"
         }
         val (detected, name) = hardwareDsp.detectDolbyAtmosOrSpatializer(context)
+        var synergyToggledBySystem = false
+
+        if (detected) {
+            // Fresh phone Dolby Atmos OFF -> ON transition clears any prior manual OFF override
+            // so turning phone Dolby Atmos ON always auto-engages Dolby Atmos Synergy.
+            if (!lastObservedSystemDolbyOn) {
+                userManuallyDisabledDolbyAuto = false
+            }
+            if (!userManuallyDisabledDolbyAuto && !hardwareDsp.dolbySynergyAutoEnabled) {
+                hardwareDsp.dolbySynergyAutoEnabled = true
+                _dolbySynergyAutoEngaged.value = true
+                synergyToggledBySystem = true
+            }
+        } else {
+            userManuallyDisabledDolbyAuto = false
+            if (_dolbySynergyAutoEngaged.value && hardwareDsp.dolbySynergyAutoEnabled) {
+                // Phone Dolby Atmos turned OFF -> automatically unlock Full Studio EQ mode!
+                hardwareDsp.dolbySynergyAutoEnabled = false
+                _dolbySynergyAutoEngaged.value = false
+                synergyToggledBySystem = true
+            } else if (!hardwareDsp.dolbySynergyAutoEnabled) {
+                _dolbySynergyAutoEngaged.value = false
+            }
+        }
+
+        lastObservedSystemDolbyOn = detected
         _dolbyAtmosDetected.value = detected
         _dolbyAtmosName.value = name
+        _dolbySynergyEnabled.value = hardwareDsp.dolbySynergyAutoEnabled
         _dspEngineModeLabel.value = hardwareDsp.engineModeLabel
         _engineDiagnostics.value = hardwareDsp.buildDiagnosticSnapshot()
+
+        if (synergyToggledBySystem && hardwareDsp.isAttached) {
+            applyHardwareProfile(
+                profile = activeProfileSnapshot,
+                effectiveTarget = activeEffectiveTarget,
+                bypass = activeBypass,
+                clippingGuard = activeClippingGuard,
+                audioSessionId = _activeAudioSessionId.value
+            )
+        }
         return detected to name
     }
 
     fun setDolbySynergyAuto(enabled: Boolean, context: Context? = null) {
+        if (!enabled) {
+            userManuallyDisabledDolbyAuto = _dolbyAtmosDetected.value || lastObservedSystemDolbyOn
+            _dolbySynergyAutoEngaged.value = false
+        } else {
+            userManuallyDisabledDolbyAuto = false
+            // Explicit manual ON stays enabled even if phone Dolby Atmos is currently OFF
+            _dolbySynergyAutoEngaged.value = false
+        }
         hardwareDsp.dolbySynergyAutoEnabled = enabled
+        _dolbySynergyEnabled.value = enabled
         refreshDolbyAtmosState(context)
         if (hardwareDsp.isAttached) {
             applyHardwareProfile(
@@ -1090,6 +1150,13 @@ object StudioAudioRuntime {
                 audioSessionId = _activeAudioSessionId.value
             )
         }
+    }
+
+    fun resetDolbyAutoSyncState() {
+        userManuallyDisabledDolbyAuto = false
+        lastObservedSystemDolbyOn = false
+        _dolbySynergyAutoEngaged.value = false
+        _dolbySynergyEnabled.value = hardwareDsp.dolbySynergyAutoEnabled
     }
 
     fun updateAudioActive(active: Boolean) {

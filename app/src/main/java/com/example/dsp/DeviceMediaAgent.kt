@@ -91,14 +91,21 @@ class DeviceMediaAgent(
         lockedPeqBands: Set<Int> = emptySet(),
         activeTarget: AudioTarget = AudioTarget.AUTO,
         forceApply: Boolean = false,
-        learnedTasteResidual: com.example.data.StudioStorageRepository.DeviceTasteResidual? = null
+        learnedTasteResidual: com.example.data.StudioStorageRepository.DeviceTasteResidual? = null,
+        phoneHardwareHint: String? = null
     ): AgentDecision {
         val classification = classifyDevice(detected, manualOverrides)
+        val resolvedPhoneHint = when {
+            classification.outputKind != ConnectedOutputKind.PHONE_SPEAKER -> ""
+            phoneHardwareHint != null -> phoneHardwareHint
+            else -> "${Build.MANUFACTURER.orEmpty()} ${Build.MODEL.orEmpty()}".trim()
+        }
         val match100M = deviceManifold100M.matchOnConnect(
             productName = detected.deviceName,
             rawDeviceType = detected.rawType,
             outputKind = classification.outputKind,
-            preferredCategory = classification.category
+            preferredCategory = classification.category,
+            phoneHardwareHint = resolvedPhoneHint
         )
         val overridePrefix = if (classification.isManualOverride) "Manual Type • " else ""
         val badgeText = "$overridePrefix${match100M.deviceName} • ${classification.uiTypeLabel} ${match100M.formattedPresetId}"
@@ -333,6 +340,8 @@ class DeviceMediaAgent(
             "zeb-", "zebronics", "tribit", "marshall", "portronics", "speaker"
         )
 
+        private val SPEAKER_WORD_BOUNDARY_REGEX = Regex("(?:^|[^a-z0-9])speaker(?:s)?(?:[^a-z0-9]|$)")
+
         private val BUS_PA_BOUNDARY_REGEX = Regex(
             "(?:^|[^a-z0-9])(bus|coach|tourist coach|sleeper bus|ahuja|public address|pa system|pa horn|line array)(?:[^a-z0-9]|$)"
         )
@@ -346,7 +355,7 @@ class DeviceMediaAgent(
         )
 
         private val OVER_EAR_BOUNDARY_REGEX = Regex(
-            "(?:^|[^a-z0-9])(wh-1000|wh1000|qc35|qc45|bose qc|sennheiser|hd600|hd650|m50x|beyerdynamic|akg|iem|in-ear|headphone|headphones)(?:[^a-z0-9]|$)|ath-"
+            "(?:^|[^a-z0-9])(wh-1000[a-z0-9]*|wh1000[a-z0-9]*|airpods max|qc35|qc45|bose qc|sennheiser|hd600|hd650|m50x|beyerdynamic|dt ?770|dt ?880|dt ?990|akg|hyperx|arctis|blackshark|iem|in-ear|headphone|headphones)(?:[^a-z0-9]|$)|ath-"
         )
 
         private val STALE_CAR_PROFILE_REGEX = Regex(
@@ -497,7 +506,7 @@ class DeviceMediaAgent(
                 if (tok == "zeb-") {
                     if (normalizedName.contains("zeb-")) return true
                 } else if (tok == "speaker") {
-                    if (Regex("(?:^|[^a-z0-9])speaker(?:s)?(?:[^a-z0-9]|$)").containsMatchIn(normalizedName)) {
+                    if (SPEAKER_WORD_BOUNDARY_REGEX.containsMatchIn(normalizedName)) {
                         return true
                     }
                 } else if (normalizedName.contains(tok)) {

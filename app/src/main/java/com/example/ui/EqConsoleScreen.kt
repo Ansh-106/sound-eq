@@ -486,7 +486,11 @@ fun EqConsoleScreen(
                             size = 6.dp
                         )
                         Text(
-                            text = "Dolby Atmos Synergy • Active",
+                            text = if (state.dolbySynergyAutoEngaged) {
+                                "Dolby Atmos Synergy • Auto-ON (${state.dolbyAtmosName.ifBlank { "Phone Dolby" }})"
+                            } else {
+                                "Dolby Atmos Synergy • Active"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = primaryColor,

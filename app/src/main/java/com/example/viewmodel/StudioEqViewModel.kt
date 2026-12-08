@@ -174,6 +174,23 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         return deviceTasteResiduals[activeTasteDeviceKey(state)]
     }
 
+    private fun restoreTrainedWeightsForDeviceKey(deviceKey: String) {
+        val saved = deviceTasteResiduals[deviceKey]?.trainedSepWeights
+        if (saved != null && saved.size == 5) {
+            acousticCritic.loadTrainedSeparationWeights(saved)
+            StudioAudioRuntime.hardwareDsp.updateTrainedSeparationWeightsZeroAlloc(
+                vocal = saved[0],
+                subBass = saved[1],
+                bassDrum = saved[2],
+                melody = saved[3],
+                airPercussion = saved[4]
+            )
+        } else {
+            acousticCritic.resetTrainedWeights()
+            StudioAudioRuntime.hardwareDsp.updateTrainedSeparationWeightsZeroAlloc()
+        }
+    }
+
     private fun persistTasteResidualsAsync() {
         hasPendingTasteWrite = true
         val snapshot = deviceTasteResiduals.toMap()
@@ -220,7 +237,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         val state = _uiState.value
         val devKey = activeTasteDeviceKey(state)
         val removed = deviceTasteResiduals.remove(devKey) != null
-        acousticCritic.resetWindow()
+        acousticCritic.resetTrainedWeights()
+        StudioAudioRuntime.hardwareDsp.updateTrainedSeparationWeightsZeroAlloc()
         _uiState.update {
             it.copy(
                 learnedTasteSampleCount = 0,
@@ -324,6 +342,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
 
         StudioAudioRuntime.hardwareDsp.dolbySynergyAutoEnabled = settings.dolbyAtmosSynergyAuto
         val (initialDolbyDetected, initialDolbyName) = StudioAudioRuntime.refreshDolbyAtmosState(getApplication())
+        val effectiveInitialDolbySynergy = StudioAudioRuntime.hardwareDsp.dolbySynergyAutoEnabled
+        val initialDolbyAutoEngaged = StudioAudioRuntime.dolbySynergyAutoEngaged.value
 
         _uiState.value = StudioEqUiState(
             activeTarget = settings.activeTarget,
@@ -362,7 +382,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             clippingGuard = settings.clippingGuard,
             midShiftSensitivity = settings.midShiftSensitivity,
             userOverrodeMidShift = settings.userOverrodeMidShift,
-            dolbyAtmosSynergyAuto = settings.dolbyAtmosSynergyAuto,
+            dolbyAtmosSynergyAuto = effectiveInitialDolbySynergy,
+            dolbySynergyAutoEngaged = initialDolbyAutoEngaged,
             dolbyAtmosDetected = initialDolbyDetected,
             dolbyAtmosName = initialDolbyName,
             darkTheme = settings.darkTheme,
@@ -414,6 +435,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         StudioAudioRuntime.aiAutoEqActive = effectiveAiAuto
         StudioAudioRuntime.updateLockedFlowNodes(settings.lockedFlowNodes)
         pushMaster360Runtime(_uiState.value)
+        restoreTrainedWeightsForDeviceKey(DeviceMediaAgent.normalizeDeviceKey("Phone Internal Speaker"))
 
         StudioAudioRuntime.onLiveSpectrumFrame = { fft7 ->
             dispatchLiveSpectrumFrame(fft7)
@@ -460,12 +482,16 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     private fun detectInitialAudioOutput() {
         val ctx = getApplication<Application>()
         val alreadyReceivedLiveDevice = lastAppliedOutputDevice != null
-        StudioAudioRuntime.registerRealTimeDeviceMonitor(ctx, refreshNow = !alreadyReceivedLiveDevice)
+        StudioAudioRuntime.registerRealTimeDeviceMonitor(ctx, refreshNow = false)
         val am = ctx.getSystemService(AudioManager::class.java)
         if (!alreadyReceivedLiveDevice) {
             val detected = if (am != null) {
                 val outputs = StudioAudioRuntime.queryActiveMediaOutputDevices(am)
-                StudioAudioRuntime.detectPrimaryOutputDetails(outputs, ctx)
+                if (outputs.isEmpty() && StudioAudioRuntime.liveOutputDevice.value.kind != ConnectedOutputKind.PHONE_SPEAKER) {
+                    StudioAudioRuntime.liveOutputDevice.value
+                } else {
+                    StudioAudioRuntime.detectPrimaryOutputDetails(outputs, ctx)
+                }
             } else {
                 StudioAudioRuntime.liveOutputDevice.value
             }
@@ -473,8 +499,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 StudioAudioRuntime.updateDetectedOutput(detected)
             }
         }
-        if (am != null) {
-            StudioAudioRuntime.updateAudioActive(am.isMusicActive)
+        if (am != null && am.isMusicActive) {
+            StudioAudioRuntime.updateAudioActive(true)
         }
     }
 
@@ -585,6 +611,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             .take(48)
         lastAiBaselineBands10[tasteKeyForDetected] = decision.baseProfile.bands
         lastAiBaselineSpatialWidth[tasteKeyForDetected] = decision.baseProfile.spatialWidth
+        if (routeChanged || forceApply) {
+            restoreTrainedWeightsForDeviceKey(tasteKeyForDetected)
+        }
 
         _uiState.update {
             it.copy(
@@ -885,6 +914,31 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             StudioAudioRuntime.dolbyAtmosName.collect { name ->
                 _uiState.update { it.copy(dolbyAtmosName = name) }
+            }
+        }
+        viewModelScope.launch {
+            StudioAudioRuntime.dolbySynergyEnabled.collect { enabled ->
+                if (activeVmInstance.get() !== this@StudioEqViewModel) return@collect
+                val prev = _uiState.value.dolbyAtmosSynergyAuto
+                val autoEngaged = StudioAudioRuntime.dolbySynergyAutoEngaged.value
+                _uiState.update {
+                    it.copy(
+                        dolbyAtmosSynergyAuto = enabled,
+                        dolbySynergyAutoEngaged = autoEngaged
+                    )
+                }
+                if (prev != enabled) {
+                    if (enabled && _uiState.value.aiAccessEnabled) {
+                        generateSongIqEq(silentSnackbar = true)
+                    } else {
+                        pushProfileToHardware()
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            StudioAudioRuntime.dolbySynergyAutoEngaged.collect { autoEngaged ->
+                _uiState.update { it.copy(dolbySynergyAutoEngaged = autoEngaged) }
             }
         }
         viewModelScope.launch {
@@ -3377,6 +3431,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                     proposal = selfProposal
                 )
                 putBoundedDeviceMap(deviceTasteResiduals, devKey, nextResidual)
+                val tw = acousticCritic.currentTrainedWeights()
+                StudioAudioRuntime.hardwareDsp.updateTrainedSeparationWeightsZeroAlloc(
+                    vocal = tw.vocalWeight,
+                    subBass = tw.subBassWeight,
+                    bassDrum = tw.bassDrumWeight,
+                    melody = tw.melodyWeight,
+                    airPercussion = tw.airPercussionWeight
+                )
                 var appliedLiveRefinement = false
                 _uiState.update { s ->
                     if (!s.aiAccessEnabled || s.bypass) return@update s
@@ -4228,13 +4290,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         val (detected, name) = StudioAudioRuntime.refreshDolbyAtmosState(ctx)
         _uiState.update {
             it.copy(
-                dolbyAtmosSynergyAuto = enabled,
+                dolbyAtmosSynergyAuto = StudioAudioRuntime.hardwareDsp.dolbySynergyAutoEnabled,
+                dolbySynergyAutoEngaged = StudioAudioRuntime.dolbySynergyAutoEngaged.value,
                 dolbyAtmosDetected = detected,
                 dolbyAtmosName = name,
                 snackbarMessage = if (enabled) {
                     "Dolby Atmos Synergy: ON (±3.5 dB Cooperative Mode)"
                 } else {
-                    "Dolby Atmos Synergy: OFF (Full Studio EQ Range)"
+                    "Dolby Atmos Synergy: OFF (Full Studio EQ Power Mode)"
                 }
             )
         }
@@ -4405,6 +4468,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true
         }.getOrDefault(false)
         val (dolbyDetected, dolbyName) = StudioAudioRuntime.refreshDolbyAtmosState(ctx)
+        val syncedDolbySynergy = StudioAudioRuntime.hardwareDsp.dolbySynergyAutoEnabled
+        val syncedDolbyAutoEngaged = StudioAudioRuntime.dolbySynergyAutoEngaged.value
 
         val rt = Runtime.getRuntime()
         val rawUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024f * 1024f)
@@ -4417,6 +4482,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 hasNotificationListenerAccess = hasNotifListener,
                 hasPostNotificationsPermission = hasPostNotif,
                 isIgnoringBatteryOptimizations = ignoringBatteryOpt,
+                dolbyAtmosSynergyAuto = syncedDolbySynergy,
+                dolbySynergyAutoEngaged = syncedDolbyAutoEngaged,
                 dolbyAtmosDetected = dolbyDetected,
                 dolbyAtmosName = dolbyName,
                 estimatedRamMb = (usedMb * 10f).roundToInt() / 10f

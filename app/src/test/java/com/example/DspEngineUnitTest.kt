@@ -2080,7 +2080,7 @@ class DspEngineUnitTest {
             captureSize = 512,
             sampleRateHz = 48_000
         )
-        repeat(20) { idx ->
+        repeat(1000) { idx ->
             decoder.decodeRawFftZeroAlloc(
                 fft = rawFft,
                 samplingRate = 48_000,

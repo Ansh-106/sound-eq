@@ -127,7 +127,31 @@ class InstrumentPositionDecoder {
         val airSpreadFactor: Float,
         val activeRoleSummary: String,
         val polyphonicDensity: Float = 0f,
-        val isMovieContext: Boolean = false
+        val isMovieContext: Boolean = false,
+        val subBass808Confidence: Float = 0f,
+        val bassDrumKickConfidence: Float = 0f,
+        val snareClapConfidence: Float = 0f
+    )
+
+    data class DecodedStemEntry(
+        val stemKey: String,
+        val label: String,
+        val confidence: Float,
+        val primaryNode: SpeakerNode,
+        val posX: Float,
+        val posY: Float
+    )
+
+    data class DecodedStemSeparationSnapshot(
+        val subBass808: DecodedStemEntry,
+        val bassDrumKick: DecodedStemEntry,
+        val leadVocals: DecodedStemEntry,
+        val leadMelody: DecodedStemEntry,
+        val percussionAir: DecodedStemEntry,
+        val padsHarmonium: DecodedStemEntry,
+        val snareClap: DecodedStemEntry,
+        val activeStemCount: Int,
+        val polyphonicDensity: Float
     )
 
     // Pre-allocated zero-GC scratch arrays (< 6 KB total)
@@ -226,6 +250,24 @@ class InstrumentPositionDecoder {
     var livePadsPanBiasLr: Float = 0f
         private set
 
+    // Fine-grained 7-stem separation weights (zero-alloc primitives read directly by HardwareDspController)
+    @Volatile
+    var liveSubBass808Weight: Float = 0f
+        private set
+
+    @Volatile
+    var liveBassDrumKickWeight: Float = 0f
+        private set
+
+    @Volatile
+    var liveSnareClapWeight: Float = 0f
+        private set
+
+    private var smoothedSubBass808Conf: Float = 0f
+    private var smoothedBassDrumKickConf: Float = 0f
+    private var smoothedSnareClapConf: Float = 0f
+    private val stemScratch = FloatArray(32)
+
     private var lastDecodeTimestampMs: Long = 0L
     private var prevMelCentroidNorm: Float = -1f
     private var smoothedMelCentroidNorm: Float = 0.50f
@@ -266,6 +308,12 @@ class InstrumentPositionDecoder {
         livePadsHarmoniumWeight = 0f
         livePercussionPanBiasLr = 0f
         livePadsPanBiasLr = 0f
+        liveSubBass808Weight = 0f
+        liveBassDrumKickWeight = 0f
+        liveSnareClapWeight = 0f
+        smoothedSubBass808Conf = 0f
+        smoothedBassDrumKickConf = 0f
+        smoothedSnareClapConf = 0f
         isMovieContextActive = false
         dominantInstrumentRole = null
         dominantInstrumentConfidence = 0f
@@ -377,6 +425,9 @@ class InstrumentPositionDecoder {
                 activePersistenceMs[i] = 0L
                 gateOpenFlags[i] = false
             }
+            smoothedSubBass808Conf = (smoothedSubBass808Conf * 0.55f).coerceIn(0f, 0.40f)
+            smoothedBassDrumKickConf = (smoothedBassDrumKickConf * 0.55f).coerceIn(0f, 0.40f)
+            smoothedSnareClapConf = (smoothedSnareClapConf * 0.55f).coerceIn(0f, 0.40f)
             copyCurrToPrevBins(half)
             updateOutputsFromState()
             return
@@ -389,70 +440,86 @@ class InstrumentPositionDecoder {
         val normGain = (1.45f / refLevel).coerceIn(0.65f, 14.0f)
         lastAppliedNormalizationGain = normGain
 
-        var totalEnergy = 0.0001f
-        for (k in 1 until half) {
-            val scaled = binMagnitudes[k] * normGain
-            binMagnitudes[k] = scaled
-            totalEnergy += scaled
-
-            // Real-Time Harmonic-Percussive Separation (HPSS) per FFT bin (zero allocations)
-            val prev = if (hasPrevBins) prevBinMagnitudes[k] else 0f
-            val posDelta = (scaled - prev).coerceAtLeast(0f)
-            val pVal = if (hasPrevBins) {
-                positiveSpectralFlux[k] * 0.35f + posDelta * 0.65f
-            } else {
-                scaled * 0.20f
-            }
-            positiveSpectralFlux[k] = pVal
-
-            val sustainedSample = if (hasPrevBins) min(scaled, prev) else scaled * 0.72f
-            val hVal = if (hasPrevBins) {
-                temporalHarmonicEma[k] * 0.62f + sustainedSample * 0.38f
-            } else {
-                sustainedSample
-            }
-            temporalHarmonicEma[k] = hVal
-
-            val hPow = hVal * hVal
-            val pBoost = pVal * 2.35f
-            val pPow = pBoost * pBoost
-            val maskDenom = hPow + pPow + 1e-5f
-            harmonicMask[k] = (hPow / maskDenom).coerceIn(0.04f, 0.98f)
-            percussiveMask[k] = (pPow / maskDenom).coerceIn(0.02f, 0.96f)
-        }
-
-        // Compute 6-zone polyphonicDensity (0f..1f) to detect busy / dense multi-instrument passages
-        val kZ0End = max(2, (165f / binHz).roundToInt()).coerceAtMost(half - 1)
-        val kZ1Start = max(2, (200f / binHz).roundToInt()).coerceAtMost(half - 2)
-        val kZ1End = max(kZ1Start + 1, (500f / binHz).roundToInt()).coerceAtMost(half - 1)
-        val kZ2Start = max(kZ1End, (500f / binHz).roundToInt()).coerceAtMost(half - 2)
-        val kZ2End = max(kZ2Start + 1, (1200f / binHz).roundToInt()).coerceAtMost(half - 1)
-        val kZ3Start = max(kZ2End, (1200f / binHz).roundToInt()).coerceAtMost(half - 2)
-        val kZ3End = max(kZ3Start + 1, (2800f / binHz).roundToInt()).coerceAtMost(half - 1)
-        val kZ4Start = max(kZ3End, (2800f / binHz).roundToInt()).coerceAtMost(half - 2)
-        val kZ4End = max(kZ4Start + 1, (5500f / binHz).roundToInt()).coerceAtMost(half - 1)
-        val kZ5Start = max(kZ4End, (5500f / binHz).roundToInt()).coerceAtMost(half - 2)
-        val kZ5End = max(kZ5Start + 1, (16500f / binHz).roundToInt()).coerceAtMost(half - 1)
-
-        var activeZoneCount = 0
-        if (isZoneActive(1, kZ0End, peakThresh = 0.24f, meanThresh = 0.06f)) activeZoneCount++
-        if (isZoneActive(kZ1Start, kZ1End, peakThresh = 0.20f, meanThresh = 0.09f)) activeZoneCount++
-        if (isZoneActive(kZ2Start, kZ2End, peakThresh = 0.22f, meanThresh = 0.08f)) activeZoneCount++
-        if (isZoneActive(kZ3Start, kZ3End, peakThresh = 0.22f, meanThresh = 0.06f)) activeZoneCount++
-        if (isZoneActive(kZ4Start, kZ4End, peakThresh = 0.22f, meanThresh = 0.05f)) activeZoneCount++
-        if (isZoneActive(kZ5Start, kZ5End, peakThresh = 0.20f, meanThresh = 0.03f)) activeZoneCount++
-
-        val rawPolyDensity = (activeZoneCount / 6.0f).coerceIn(0f, 1f)
-        livePolyphonicDensity = if (hasPrevBins) {
-            (livePolyphonicDensity * 0.35f + rawPolyDensity * 0.65f).coerceIn(0f, 1f)
-        } else {
-            rawPolyDensity
-        }
+        val totalEnergy = computeHpssAndPolyphonicDensityZeroAlloc(half = half, binHz = binHz, normGain = normGain)
         val isDenseMix = livePolyphonicDensity > DENSE_MIX_THRESHOLD
 
-        // 1. Zone 1: Kick / Dhol / Sub-Bass (< 160 Hz, Transient / Percussive Mask + low-end punch)
+        // Genre / Pahari context priors (subtle boost when track metadata or Pahari sub-genre matches)
+        val genreKickBoost = when (pahariSubGenre) {
+            PahariMusicManifold100M.PahariSubGenre.FAST_NATI_DANCE,
+            PahariMusicManifold100M.PahariSubGenre.MODERN_PAHADI_TRAP -> 0.08f
+            else -> 0f
+        }
+        val genreVocalBoost = when (pahariSubGenre) {
+            PahariMusicManifold100M.PahariSubGenre.PAHARI_MUJRA_BALLAD -> 0.08f
+            else -> 0.03f
+        }
+        val genreBansuriBoost = when (pahariSubGenre) {
+            PahariMusicManifold100M.PahariSubGenre.BANSURI_FOLK_INSTRUMENTAL,
+            PahariMusicManifold100M.PahariSubGenre.FAST_NATI_DANCE -> 0.08f
+            else -> if (containsIgnoreCaseZeroAlloc(trackTitle, "bansuri") || containsIgnoreCaseZeroAlloc(trackTitle, "flute")) 0.08f else 0f
+        }
+
+        scoreLowPadAndAirZeroAlloc(
+            half = half,
+            binHz = binHz,
+            totalEnergy = totalEnergy,
+            isDenseMix = isDenseMix,
+            isMovieContext = isMovieContext,
+            genreKickBoost = genreKickBoost
+        )
+        scoreVocalFormantsZeroAlloc(
+            half = half,
+            binHz = binHz,
+            totalEnergy = totalEnergy,
+            isDenseMix = isDenseMix,
+            isMovieContext = isMovieContext,
+            genreVocalBoost = genreVocalBoost
+        )
+        val melCentroidNorm = scoreMelodyAndPadsZeroAlloc(
+            half = half,
+            binHz = binHz,
+            totalEnergy = totalEnergy,
+            isDenseMix = isDenseMix,
+            isMovieContext = isMovieContext,
+            genreBansuriBoost = genreBansuriBoost
+        )
+        scoreFineGrainedSubStemsZeroAlloc(
+            totalEnergy = totalEnergy,
+            genreKickBoost = genreKickBoost
+        )
+        val lowOnsetNorm = stemScratch[17]
+        val airOnsetNorm = stemScratch[18]
+
+        if (isDenseMix) {
+            applyDenseMixCompetitiveContrastZeroAlloc()
+        }
+
+        applyTemporalPersistenceAndPositionEma(
+            dtMs = dtMs,
+            lowOnsetNorm = lowOnsetNorm,
+            airOnsetNorm = airOnsetNorm,
+            melCentroidNorm = melCentroidNorm,
+            isDenseMix = isDenseMix
+        )
+
+        copyCurrToPrevBins(half)
+        updateOutputsFromState()
+    }
+
+    /**
+     * Compact zero-allocation scorer for Zone 1 (Kick/Dhol/Sub), Zone 4 (Percussion/Air),
+     * and Zone 5 (Pads/Harmonium bed features stored into [stemScratch] slots 11..18).
+     */
+    private fun scoreLowPadAndAirZeroAlloc(
+        half: Int,
+        binHz: Float,
+        totalEnergy: Float,
+        isDenseMix: Boolean,
+        isMovieContext: Boolean,
+        genreKickBoost: Float
+    ) {
         val kLowStart = 1
-        val kLowEnd = kZ0End
+        val kLowEnd = max(2, (165f / binHz).roundToInt()).coerceAtMost(half - 1)
         var lowSum = 0f
         var lowMax = 0f
         var lowFlux = 0f
@@ -470,81 +537,178 @@ class InstrumentPositionDecoder {
         val lowMean = if (lowCount > 0) lowSum / lowCount else 0f
         val lowPercRatio = (lowPercSum / max(lowSum, 0.01f)).coerceIn(0f, 1.5f)
 
-        // 2. Zone 5: Pads / Harmonium / Synth Bed (250 - 2500 Hz wide, flat sustained harmonic bed)
         val kPadStart = max(2, (250f / binHz).roundToInt()).coerceAtMost(half - 3)
         val kPadEnd = max(kPadStart + 2, (2500f / binHz).roundToInt()).coerceAtMost(half - 2)
         val kPadLegacyEnd = max(kPadStart + 1, (1200f / binHz).roundToInt()).coerceAtMost(half - 1)
         var padSum = 0f
         var padFlux = 0f
         var padCount = 0
-        for (k in kPadStart..kPadLegacyEnd) {
-            val m = binMagnitudes[k]
-            padSum += m
-            val prev = if (hasPrevBins) prevBinMagnitudes[k] else m
-            padFlux += abs(m - prev)
-            padCount++
-        }
-        val padMean = if (padCount > 0) padSum / padCount else 0f
-
-        // Measure neighbor-supported sustained harmonic bed across 250 - 2500 Hz (excludes isolated vocal/flute spikes)
         var sustainedBroadBins = 0
+        var sustainedLowBroadBins = 0
+        var padLowBroadCount = 0
         var padBedEnergySum = 0f
         var padWideCount = 0
         var padHarmFluxSum = 0f
         var padHarmSum = 0f
         for (k in kPadStart..kPadEnd) {
-            val hm = binMagnitudes[k] * harmonicMask[k]
+            val m = binMagnitudes[k]
+            if (k <= kPadLegacyEnd) {
+                padSum += m
+                val prev = if (hasPrevBins) prevBinMagnitudes[k] else m
+                padFlux += abs(m - prev)
+                padCount++
+                padLowBroadCount++
+            }
+            val hm = m * harmonicMask[k]
             val leftHm = binMagnitudes[max(1, k - 1)] * harmonicMask[max(1, k - 1)]
             val rightHm = binMagnitudes[min(half - 1, k + 1)] * harmonicMask[min(half - 1, k + 1)]
             val neighborFloor = min(leftHm, rightHm)
             padHarmSum += hm
             padHarmFluxSum += positiveSpectralFlux[k]
-            // Cap contribution at neighbor floor so narrow vocal/flute peaks never masquerade as a pad bed
-            val bedContribution = min(hm, neighborFloor * 1.35f)
-            padBedEnergySum += bedContribution
+            padBedEnergySum += min(hm, neighborFloor * 1.35f)
             if (neighborFloor >= 0.10f && positiveSpectralFlux[k] <= hm * 0.40f + 0.04f) {
                 sustainedBroadBins++
+                if (k <= kPadLegacyEnd) sustainedLowBroadBins++
             }
             padWideCount++
         }
+        val padMean = if (padCount > 0) padSum / padCount else 0f
         val padCoverage = if (padWideCount > 0) sustainedBroadBins.toFloat() / padWideCount.toFloat() else 0f
+        val padLowCoverage = if (padLowBroadCount > 0) sustainedLowBroadBins.toFloat() / padLowBroadCount.toFloat() else 0f
         val padBedMean = if (padWideCount > 0) padBedEnergySum / padWideCount else 0f
         val padHarmFluxRatio = (padHarmFluxSum / max(padHarmSum, 0.01f)).coerceIn(0f, 2f)
 
-        // 3. Zone 2: Lead Vocals (300 - 3500 Hz, strictly Harmonic / Sustained Mask so drum/clap transients never trigger)
+        val kAirStart = max(2, (5500f / binHz).roundToInt()).coerceAtMost(half - 2)
+        val kAirEnd = max(kAirStart + 1, (16500f / binHz).roundToInt()).coerceAtMost(half - 1)
+        var airSum = 0f
+        var airMax = 0f
+        var airFlux = 0f
+        var airPercSum = 0f
+        var airBins = 0
+        for (k in kAirStart..kAirEnd) {
+            val m = binMagnitudes[k]
+            airSum += m
+            if (m > airMax) airMax = m
+            val prev = if (hasPrevBins) prevBinMagnitudes[k] else 0f
+            if (m > prev) airFlux += (m - prev)
+            airPercSum += m * percussiveMask[k] + positiveSpectralFlux[k] * 0.80f
+            airBins++
+        }
+        val airMean = if (airBins > 0) airSum / airBins else 0f
+        val airPercRatio = (airPercSum / max(airSum, 0.01f)).coerceIn(0f, 1.5f)
+        val activeHalf = min(kAirEnd, half - 1).coerceAtLeast(16)
+        val globalMean = totalEnergy / activeHalf
+
+        // Score 1: Kick / Dhol / Sub-Bass OR Movie Explosion / LFE Rumble
+        val lowEnergyShare = (lowSum / totalEnergy).coerceIn(0f, 1f)
+        val lowCrest = (lowMax / max(globalMean, 0.001f)).coerceIn(0f, 12f)
+        val lowOnsetNorm = (lowFlux / max(lowSum, 0.01f)).coerceIn(0f, 1f)
+        val hasDenseKick = isDenseMix && lowMax >= 0.34f &&
+            (lowOnsetNorm >= 0.10f || lowPercRatio >= 0.25f || lowCrest >= 1.85f)
+        val hasMovieLfeExplosion = isMovieContext && lowMax >= 0.24f &&
+            (lowEnergyShare >= 0.15f || lowCrest >= 1.75f || lowOnsetNorm >= 0.14f)
+        val kickScore = when {
+            lowMax >= 0.25f && lowEnergyShare >= 0.20f ->
+                (0.45f + lowEnergyShare * 0.42f + min(lowCrest / 8f, 0.18f) + lowOnsetNorm * 0.15f + genreKickBoost).coerceIn(0f, 0.99f)
+            hasDenseKick ->
+                (0.48f + min(lowMax / 1.55f, 0.24f) + min(lowPercRatio * 0.18f + lowOnsetNorm * 0.14f, 0.20f) + min(lowCrest / 10f, 0.12f) + genreKickBoost).coerceIn(0f, 0.94f)
+            hasMovieLfeExplosion ->
+                (0.49f + min(lowMax / 1.45f, 0.24f) + min(lowEnergyShare * 0.55f, 0.18f) + min(lowCrest / 9f + lowOnsetNorm * 0.12f, 0.16f)).coerceIn(0f, 0.96f)
+            else -> (lowEnergyShare * 1.1f).coerceIn(0f, 0.55f)
+        }
+
+        // Score 4: Percussion / Jhanjhar / Hi-Hats OR Movie Rain / Surround Air
+        val airEnergyShare = (airSum / totalEnergy).coerceIn(0f, 1f)
+        val airOnsetNorm = (airFlux / max(airSum, 0.01f)).coerceIn(0f, 1f)
+        val airCrest = (airMax / max(globalMean, 0.001f)).coerceIn(0f, 12f)
+        val hasDensePercussion = isDenseMix && airMax >= 0.28f &&
+            (airOnsetNorm >= 0.10f || airPercRatio >= 0.25f || airCrest >= 1.65f)
+        val hasMovieAtmosphere = isMovieContext && airMax >= 0.16f &&
+            (airEnergyShare >= 0.14f || airMean >= 0.12f)
+        val percussionScore = when {
+            airMax >= 0.18f && (airEnergyShare >= 0.20f || airMean >= lowMean * 0.75f) ->
+                (0.47f + airEnergyShare * 0.42f + airOnsetNorm * 0.14f + min(airCrest / 8f, 0.16f)).coerceIn(0f, 0.99f)
+            hasDensePercussion ->
+                (0.48f + min(airMax / 1.55f, 0.22f) + min(airPercRatio * 0.20f + airOnsetNorm * 0.16f, 0.22f) + min(airCrest / 10f, 0.12f)).coerceIn(0f, 0.94f)
+            hasMovieAtmosphere ->
+                (0.48f + min(airEnergyShare * 0.55f + airMean * 0.35f, 0.28f) + min(airMax / 1.45f, 0.18f) + airOnsetNorm * 0.10f).coerceIn(0f, 0.94f)
+            else -> (airEnergyShare * 1.1f).coerceIn(0f, 0.55f)
+        }
+
+        rawConfidences[InstrumentRole.KICK_DHOL_SUB.id] = kickScore
+        rawConfidences[InstrumentRole.PERCUSSION_JHANJHAR_AIR.id] = percussionScore
+        stemScratch[11] = padMean
+        stemScratch[12] = (padSum / totalEnergy).coerceIn(0f, 1f)
+        stemScratch[13] = (padFlux / max(padSum, 0.01f)).coerceIn(0f, 2f)
+        stemScratch[14] = padCoverage
+        stemScratch[15] = padLowCoverage
+        stemScratch[16] = padBedMean
+        stemScratch[17] = lowOnsetNorm
+        stemScratch[18] = airOnsetNorm
+        stemScratch[19] = padHarmFluxRatio
+    }
+
+    /**
+     * Compact zero-allocation scorer for Zone 2 (Lead Vocals / Movie Dialogue).
+     * Stores shared vocal formant metrics into [stemScratch] slots 20..26 for melody & sub-stem scoring.
+     */
+    private fun scoreVocalFormantsZeroAlloc(
+        half: Int,
+        binHz: Float,
+        totalEnergy: Float,
+        isDenseMix: Boolean,
+        isMovieContext: Boolean,
+        genreVocalBoost: Float
+    ) {
+        val padMean = stemScratch[11]
+        val padEnergyShare = stemScratch[12]
+        val padFluxRatio = stemScratch[13]
+        val padCoverage = stemScratch[14]
+        val padLowCoverage = stemScratch[15]
+        val padHarmFluxRatio = stemScratch[19]
+
         val kVocStart = max(3, (300f / binHz).roundToInt()).coerceAtMost(half - 3)
         val kVocF0End = max(kVocStart + 1, (1150f / binHz).roundToInt()).coerceAtMost(half - 2)
         val kVocEnd = max(kVocF0End + 1, (3500f / binHz).roundToInt()).coerceAtMost(half - 1)
+        val kMelUpperStart = max(9, (1900f / binHz).roundToInt()).coerceAtMost(half - 2)
+        val kMelEnd = max(kMelUpperStart + 1, (5500f / binHz).roundToInt()).coerceAtMost(half - 1)
+
         var vocF0Sum = 0f
         var vocF0Max = 0f
         var vocF0PeakBin = kVocStart
         var vocF0HarmMaskAtPeak = 0f
-        for (k in kVocStart..kVocF0End) {
-            val hm = binMagnitudes[k] * harmonicMask[k]
-            vocF0Sum += hm
-            if (hm > vocF0Max) {
-                vocF0Max = hm
-                vocF0PeakBin = k
-                vocF0HarmMaskAtPeak = harmonicMask[k]
-            }
-        }
         var vocHarmSum = 0f
         var vocHarmMax = 0f
-        for (k in (kVocF0End + 1)..kVocEnd) {
+        var melUpperMax = 0f
+        var logSumVoc = 0.0
+        var arithSumVoc = 0f
+        var vocBins = 0
+        for (k in kVocStart..kVocEnd) {
             val hm = binMagnitudes[k] * harmonicMask[k]
-            vocHarmSum += hm
-            if (hm > vocHarmMax) vocHarmMax = hm
+            if (k <= kVocF0End) {
+                vocF0Sum += hm
+                if (hm > vocF0Max) {
+                    vocF0Max = hm
+                    vocF0PeakBin = k
+                    vocF0HarmMaskAtPeak = harmonicMask[k]
+                }
+            } else {
+                vocHarmSum += hm
+                if (hm > vocHarmMax) vocHarmMax = hm
+            }
+            if (k >= kMelUpperStart && hm > melUpperMax) melUpperMax = hm
+            val safeM = max(hm, 0.0005f)
+            logSumVoc += ln(safeM.toDouble())
+            arithSumVoc += safeM
+            vocBins++
         }
-        // Local spectral prominence of vocal F0 above any underlying sustained pad bed
-        val vocF0LocalFloor = computeLocalNeighborhoodMeanHarmonic(
-            centerBin = vocF0PeakBin,
-            minBin = kVocStart,
-            maxBin = kVocF0End,
-            half = half
-        )
-        val vocF0Prominence = vocF0Max / max(vocF0LocalFloor, 0.04f)
+        for (k in (kVocEnd + 1)..kMelEnd) {
+            val hm = binMagnitudes[k] * harmonicMask[k]
+            if (hm > melUpperMax) melUpperMax = hm
+        }
 
-        // Check 2nd harmonic alignment around 2 * vocF0PeakBin (±1 bin) on harmonic-masked spectrum
+        val vocF0LocalFloor = computeLocalNeighborhoodMeanHarmonic(vocF0PeakBin, kVocStart, kVocF0End, half)
+        val vocF0Prominence = vocF0Max / max(vocF0LocalFloor, 0.04f)
         val expected2f0Bin = (vocF0PeakBin * 2).coerceIn(kVocStart + 1, kVocEnd)
         var harmonic2Peak = 0f
         var harmonic2Bin = expected2f0Bin
@@ -555,29 +719,92 @@ class InstrumentPositionDecoder {
                 harmonic2Bin = k
             }
         }
-        val harm2LocalFloor = computeLocalNeighborhoodMeanHarmonic(
-            centerBin = harmonic2Bin,
-            minBin = kVocStart,
-            maxBin = kVocEnd,
-            half = half
-        )
+        val harm2LocalFloor = computeLocalNeighborhoodMeanHarmonic(harmonic2Bin, kVocStart, kVocEnd, half)
         val harm2Prominence = harmonic2Peak / max(harm2LocalFloor, 0.04f)
-
-        // Compute spectral flatness across harmonic-masked 300 - 3500 Hz
-        var logSumVoc = 0.0
-        var arithSumVoc = 0f
-        var vocBins = 0
-        for (k in kVocStart..kVocEnd) {
-            val m = max(binMagnitudes[k] * harmonicMask[k], 0.0005f)
-            logSumVoc += ln(m.toDouble())
-            arithSumVoc += m
-            vocBins++
-        }
         val vocArithMean = if (vocBins > 0) arithSumVoc / vocBins else 0.0005f
         val vocGeomMean = if (vocBins > 0) kotlin.math.exp(logSumVoc / vocBins).toFloat() else 0.0005f
         val vocFlatness = (vocGeomMean / max(vocArithMean, 0.0005f)).coerceIn(0f, 1f)
 
-        // 4. Zone 3: Flute / Bansuri / Lead Melody OR Movie Action SFX / Foley (1.0 - 5.5 kHz)
+        val vocEnergyShare = ((vocF0Sum + vocHarmSum) / totalEnergy).coerceIn(0f, 1f)
+        val vocToPadCrest = vocF0Max / max(padMean, 0.01f)
+        val isBroadSustainedPadBed = !isDenseMix &&
+            !isMovieContext &&
+            padMean >= 0.14f &&
+            padFluxRatio <= 0.38f &&
+            padHarmFluxRatio <= 0.38f &&
+            padEnergyShare >= 0.24f &&
+            (padLowCoverage >= 0.62f || padCoverage >= 0.42f) &&
+            vocToPadCrest < 1.80f &&
+            vocF0Prominence < 2.25f
+        val hasHarmonicPair = !isBroadSustainedPadBed &&
+            vocF0Max >= 0.20f &&
+            vocF0HarmMaskAtPeak >= 0.38f &&
+            harmonic2Peak >= vocF0Max * 0.26f &&
+            vocF0Prominence >= 1.45f
+        val harmonicCoupling = when {
+            hasHarmonicPair -> min(harmonic2Peak / max(vocF0Max, 0.01f), 1.2f) * 0.35f + 0.23f
+            !isBroadSustainedPadBed && vocF0Max >= 0.28f && vocHarmMax >= 0.20f && vocF0HarmMaskAtPeak >= 0.40f && vocF0Prominence >= 1.50f -> 0.24f
+            else -> 0f
+        }
+        val harmonicityFactor = (1.0f - vocFlatness).coerceIn(0f, 1f)
+        val chestPresenceRatio = (vocF0Max / max(melUpperMax, 0.01f)).coerceIn(0f, 2.0f)
+        val hasDenseVocal = isDenseMix && hasHarmonicPair && vocF0Max >= 0.30f &&
+            vocF0Prominence >= 1.55f && harm2Prominence >= 1.35f
+        val hasMovieDialogue = isMovieContext && vocF0Max >= 0.20f &&
+            vocF0HarmMaskAtPeak >= 0.30f &&
+            vocF0Prominence >= 1.32f &&
+            chestPresenceRatio >= 0.30f &&
+            (vocEnergyShare >= 0.15f || (vocHarmMax >= 0.18f && harmonicityFactor >= 0.26f))
+        val vocalScore = when {
+            isBroadSustainedPadBed -> (vocEnergyShare * 0.55f).coerceIn(0f, 0.52f)
+            !isDenseMix && vocF0Max >= 0.22f && vocF0HarmMaskAtPeak >= 0.38f && chestPresenceRatio >= 0.35f && vocEnergyShare >= 0.20f ->
+                (0.39f + vocEnergyShare * 0.30f + harmonicCoupling + harmonicityFactor * 0.22f + genreVocalBoost).coerceIn(0f, 0.99f)
+            hasDenseVocal ->
+                (0.38f + harmonicCoupling * 0.65f + ((vocF0Prominence - 1.4f) / 4.5f).coerceIn(0.06f, 0.24f) +
+                    min(vocF0Max / 1.55f, 0.16f) + harmonicityFactor * 0.12f + genreVocalBoost).coerceIn(0f, 0.95f)
+            hasMovieDialogue ->
+                (0.46f + vocEnergyShare * 0.28f + min((vocF0Prominence - 1.2f) / 3.8f, 0.22f).coerceAtLeast(0.05f) +
+                    min(vocHarmMax / 1.4f, 0.15f) + harmonicityFactor * 0.16f).coerceIn(0f, 0.96f)
+            else -> (vocEnergyShare * 0.72f * min(chestPresenceRatio, 1f) * vocF0HarmMaskAtPeak).coerceIn(0f, 0.56f)
+        }
+
+        rawConfidences[InstrumentRole.LEAD_VOCALS.id] = vocalScore
+        stemScratch[20] = vocF0Max
+        stemScratch[21] = vocF0Prominence
+        stemScratch[22] = expected2f0Bin.toFloat()
+        stemScratch[23] = if (hasHarmonicPair) 1f else 0f
+        stemScratch[24] = if (isBroadSustainedPadBed) 1f else 0f
+        stemScratch[25] = vocalScore
+        stemScratch[26] = melUpperMax
+    }
+
+    /**
+     * Compact zero-allocation scorer for Zone 3 (Flute/Bansuri/Lead Melody) and Zone 5 (Pads/Harmonium).
+     * Returns `melCentroidNorm` (`0f..1f`).
+     */
+    private fun scoreMelodyAndPadsZeroAlloc(
+        half: Int,
+        binHz: Float,
+        totalEnergy: Float,
+        isDenseMix: Boolean,
+        isMovieContext: Boolean,
+        genreBansuriBoost: Float
+    ): Float {
+        val padMean = stemScratch[11]
+        val padEnergyShare = stemScratch[12]
+        val padFluxRatio = stemScratch[13]
+        val padCoverage = stemScratch[14]
+        val padLowCoverage = stemScratch[15]
+        val padBedMean = stemScratch[16]
+        val padHarmFluxRatio = stemScratch[19]
+        val vocF0Max = stemScratch[20]
+        val vocF0Prominence = stemScratch[21]
+        val expected2f0Bin = stemScratch[22].toInt()
+        val hasHarmonicPair = stemScratch[23] > 0.5f
+        val isBroadSustainedPadBed = stemScratch[24] > 0.5f
+        val vocalScore = stemScratch[25]
+        val melUpperMax = stemScratch[26]
+
         val kMelStart = max(8, (1000f / binHz).roundToInt()).coerceAtMost(half - 3)
         val kMelDenseStart = max(kMelStart, (1250f / binHz).roundToInt()).coerceAtMost(half - 3)
         val kMelUpperStart = max(kMelStart + 1, (1900f / binHz).roundToInt()).coerceAtMost(half - 2)
@@ -586,7 +813,6 @@ class InstrumentPositionDecoder {
         var melWeightedBinSum = 0f
         var melMax = 0f
         var melPeakBin = kMelStart
-        var melUpperMax = 0f
         var melDistinctPeak = 0f
         var melDistinctBin = kMelDenseStart
         var melRawSum = 0f
@@ -614,10 +840,6 @@ class InstrumentPositionDecoder {
                 melMax = hm
                 melPeakBin = k
             }
-            if (k >= kMelUpperStart && hm > melUpperMax) {
-                melUpperMax = hm
-            }
-            // In dense mixes, find narrow harmonic melody peak outside vocal 2*f0 (±1 bin)
             val isVocal2f0Bin = abs(k - expected2f0Bin) <= 1 && vocF0Prominence >= 1.55f
             if (k >= kMelDenseStart && !isVocal2f0Bin && hm > melDistinctPeak) {
                 melDistinctPeak = hm
@@ -642,140 +864,26 @@ class InstrumentPositionDecoder {
         val melCentroidNorm = if ((melSum > 0.001f || (isMovieContext && melRawSum > 0.001f)) && kMelEnd > kMelStart) {
             val denomW = if (isMovieContext) max(melRawSum * 0.72f, melSum) else melSum
             val weightedNorm = (((melWeightedBinSum / max(denomW, 0.001f)) - kMelStart) / (kMelEnd - kMelStart).toFloat()).coerceIn(0f, 1f)
-            if (isMovieContext && melPercPeakVal >= 0.34f && melPercRatio >= 0.28f) {
-                // Anchor Movie Action SFX (gunshots/footsteps/foley sweeps) to their exact transient frequency centroid
-                (((melPercPeakBin - kMelStart).toFloat() / (kMelEnd - kMelStart).toFloat()) * 0.75f + weightedNorm * 0.25f)
-                    .coerceIn(0f, 1f)
-            } else if (isDenseMix && melDistinctPeak >= 0.30f && melLocalPeakToFloor >= 2.0f) {
-                // Anchor dense-mix melody trajectory to the distinct narrow flute/lead peak instead of background pad centroid
-                (((melDistinctBin - kMelStart).toFloat() / (kMelEnd - kMelStart).toFloat()) * 0.72f + weightedNorm * 0.28f)
-                    .coerceIn(0f, 1f)
-            } else {
-                weightedNorm
+            when {
+                isMovieContext && melPercPeakVal >= 0.34f && melPercRatio >= 0.28f ->
+                    ((((melPercPeakBin - kMelStart).toFloat() / (kMelEnd - kMelStart).toFloat()) * 0.75f + weightedNorm * 0.25f).coerceIn(0f, 1f))
+                isDenseMix && melDistinctPeak >= 0.30f && melLocalPeakToFloor >= 2.0f ->
+                    ((((melDistinctBin - kMelStart).toFloat() / (kMelEnd - kMelStart).toFloat()) * 0.72f + weightedNorm * 0.28f).coerceIn(0f, 1f))
+                else -> weightedNorm
             }
         } else {
             0.50f
         }
 
-        // 5. Zone 4: Percussion / Jhanjhar / Hi-Hats (> 5.5 kHz -> 5.5 - 16.5 kHz, Transient / Percussive Mask)
-        val kAirStart = kZ5Start
-        val kAirEnd = kZ5End
-        var airSum = 0f
-        var airMax = 0f
-        var airFlux = 0f
-        var airPercSum = 0f
-        var airBins = 0
-        for (k in kAirStart..kAirEnd) {
-            val m = binMagnitudes[k]
-            airSum += m
-            if (m > airMax) airMax = m
-            val prev = if (hasPrevBins) prevBinMagnitudes[k] else 0f
-            if (m > prev) airFlux += (m - prev)
-            airPercSum += m * percussiveMask[k] + positiveSpectralFlux[k] * 0.80f
-            airBins++
-        }
-        val airMean = if (airBins > 0) airSum / airBins else 0f
-        val airPercRatio = (airPercSum / max(airSum, 0.01f)).coerceIn(0f, 1.5f)
-
-        val activeHalf = min(kAirEnd, half - 1).coerceAtLeast(16)
-        val globalMean = totalEnergy / activeHalf
-
-        // Genre / Pahari context priors (subtle boost when track metadata or Pahari sub-genre matches)
-        val genreKickBoost = when (pahariSubGenre) {
-            PahariMusicManifold100M.PahariSubGenre.FAST_NATI_DANCE,
-            PahariMusicManifold100M.PahariSubGenre.MODERN_PAHADI_TRAP -> 0.08f
-            else -> 0f
-        }
-        val genreVocalBoost = when (pahariSubGenre) {
-            PahariMusicManifold100M.PahariSubGenre.PAHARI_MUJRA_BALLAD -> 0.08f
-            else -> 0.03f
-        }
-        val genreBansuriBoost = when (pahariSubGenre) {
-            PahariMusicManifold100M.PahariSubGenre.BANSURI_FOLK_INSTRUMENTAL,
-            PahariMusicManifold100M.PahariSubGenre.FAST_NATI_DANCE -> 0.08f
-            else -> if (containsIgnoreCaseZeroAlloc(trackTitle, "bansuri") || containsIgnoreCaseZeroAlloc(trackTitle, "flute")) 0.08f else 0f
-        }
-
-        // --- Score 1: Kick / Dhol / Sub-Bass OR Movie Explosion / LFE Rumble (< 160 Hz) ---
-        val lowEnergyShare = (lowSum / totalEnergy).coerceIn(0f, 1f)
-        val lowCrest = (lowMax / max(globalMean, 0.001f)).coerceIn(0f, 12f)
-        val lowOnsetNorm = (lowFlux / max(lowSum, 0.01f)).coerceIn(0f, 1f)
-        val hasDenseKick = isDenseMix && lowMax >= 0.34f &&
-            (lowOnsetNorm >= 0.10f || lowPercRatio >= 0.25f || lowCrest >= 1.85f)
-        val hasMovieLfeExplosion = isMovieContext && lowMax >= 0.24f &&
-            (lowEnergyShare >= 0.15f || lowCrest >= 1.75f || lowOnsetNorm >= 0.14f)
-        val kickScore = when {
-            lowMax >= 0.25f && lowEnergyShare >= 0.20f -> {
-                (0.45f + lowEnergyShare * 0.42f + min(lowCrest / 8f, 0.18f) + lowOnsetNorm * 0.15f + genreKickBoost)
-                    .coerceIn(0f, 0.99f)
-            }
-            hasDenseKick -> {
-                val peakTerm = min(lowMax / 1.55f, 0.24f)
-                val transientTerm = min(lowPercRatio * 0.18f + lowOnsetNorm * 0.14f, 0.20f)
-                val crestTerm = min(lowCrest / 10f, 0.12f)
-                (0.48f + peakTerm + transientTerm + crestTerm + genreKickBoost).coerceIn(0f, 0.94f)
-            }
-            hasMovieLfeExplosion -> {
-                val peakTerm = min(lowMax / 1.45f, 0.24f)
-                val shareTerm = min(lowEnergyShare * 0.55f, 0.18f)
-                val rumbleTerm = min(lowCrest / 9f + lowOnsetNorm * 0.12f, 0.16f)
-                (0.49f + peakTerm + shareTerm + rumbleTerm).coerceIn(0f, 0.96f)
-            }
-            else -> {
-                (lowEnergyShare * 1.1f).coerceIn(0f, 0.55f)
-            }
-        }
-
-        // --- Score 2: Lead Vocals OR Movie Dialogue / Speech (300 - 3.5 kHz) ---
-        val vocEnergyShare = ((vocF0Sum + vocHarmSum) / totalEnergy).coerceIn(0f, 1f)
-        val hasHarmonicPair = vocF0Max >= 0.20f &&
-            vocF0HarmMaskAtPeak >= 0.38f &&
-            harmonic2Peak >= vocF0Max * 0.26f &&
-            vocF0Prominence >= 1.45f
-        val harmonicCoupling = if (hasHarmonicPair) {
-            min(harmonic2Peak / max(vocF0Max, 0.01f), 1.2f) * 0.35f + 0.23f
-        } else if (vocF0Max >= 0.28f && vocHarmMax >= 0.20f && vocF0HarmMaskAtPeak >= 0.40f && vocF0Prominence >= 1.50f) {
-            0.24f
-        } else {
-            0f
-        }
-        val harmonicityFactor = (1.0f - vocFlatness).coerceIn(0f, 1f)
-        val chestPresenceRatio = (vocF0Max / max(melUpperMax, 0.01f)).coerceIn(0f, 2.0f)
-        val hasDenseVocal = isDenseMix && hasHarmonicPair && vocF0Max >= 0.30f &&
-            vocF0Prominence >= 1.55f && harm2Prominence >= 1.35f
-        val hasMovieDialogue = isMovieContext && vocF0Max >= 0.20f &&
-            vocF0HarmMaskAtPeak >= 0.30f &&
-            vocF0Prominence >= 1.32f &&
-            chestPresenceRatio >= 0.30f &&
-            (vocEnergyShare >= 0.15f || (vocHarmMax >= 0.18f && harmonicityFactor >= 0.26f))
-        val vocalScore = when {
-            !isDenseMix && vocF0Max >= 0.22f && vocF0HarmMaskAtPeak >= 0.38f && chestPresenceRatio >= 0.35f && vocEnergyShare >= 0.20f -> {
-                (0.39f + vocEnergyShare * 0.30f + harmonicCoupling + harmonicityFactor * 0.22f + genreVocalBoost)
-                    .coerceIn(0f, 0.99f)
-            }
-            hasDenseVocal -> {
-                val promBonus = ((vocF0Prominence - 1.4f) / 4.5f).coerceIn(0.06f, 0.24f)
-                val peakTerm = min(vocF0Max / 1.55f, 0.16f)
-                (0.38f + harmonicCoupling * 0.65f + promBonus + peakTerm + harmonicityFactor * 0.12f + genreVocalBoost)
-                    .coerceIn(0f, 0.95f)
-            }
-            hasMovieDialogue -> {
-                val speechFormantTerm = min((vocF0Prominence - 1.2f) / 3.8f, 0.22f).coerceAtLeast(0.05f)
-                val clarityTerm = min(vocHarmMax / 1.4f, 0.15f)
-                (0.46f + vocEnergyShare * 0.28f + speechFormantTerm + clarityTerm + harmonicityFactor * 0.16f)
-                    .coerceIn(0f, 0.96f)
-            }
-            else -> {
-                (vocEnergyShare * 0.72f * min(chestPresenceRatio, 1f) * vocF0HarmMaskAtPeak).coerceIn(0f, 0.56f)
-            }
-        }
-
-        // --- Score 3: Flute / Bansuri / Lead Melody OR Movie Action SFX / Foley (1.0 - 5.5 kHz) ---
         val melEnergyShare = (melSum / totalEnergy).coerceIn(0f, 1f)
         val melRawEnergyShare = (melRawSum / totalEnergy).coerceIn(0f, 1f)
-        // Reject human voice 2nd/3rd harmonics & F2 formants during solo vocals/dialogue so
-        // pure singing/speech stays dead-center with full vocal protection instead of spawning phantom melody/SFX.
-        val isVocalOvertoneDominated = hasHarmonicPair &&
+        val hasDistinctNonVocalMelody = isDenseMix &&
+            melDistinctPeak >= vocF0Max * 0.72f &&
+            melLocalPeakToFloor >= 1.85f &&
+            (rawConfidences[InstrumentRole.KICK_DHOL_SUB.id] >= 0.60f ||
+                rawConfidences[InstrumentRole.PERCUSSION_JHANJHAR_AIR.id] >= 0.60f)
+        val isVocalOvertoneDominated = !hasDistinctNonVocalMelody &&
+            hasHarmonicPair &&
             vocalScore >= 0.72f &&
             vocF0Max >= 0.25f &&
             melUpperMax < vocF0Max * 0.90f &&
@@ -783,111 +891,229 @@ class InstrumentPositionDecoder {
             melFluxNorm < 0.18f
         val isPureUpperMelody = !isVocalOvertoneDominated &&
             (melUpperMax >= vocF0Max * 1.15f || (melPeakToFloor >= 3.0f && melUpperMax >= vocF0Max * 0.85f))
-        val hasDenseMelody = isDenseMix && melDistinctPeak >= 0.30f &&
-            melHarmMaskAtPeak >= 0.40f && melLocalPeakToFloor >= 2.05f
+        val hasDenseMelody = isDenseMix && !isVocalOvertoneDominated && melDistinctPeak >= 0.28f &&
+            melHarmMaskAtPeak >= 0.38f && (melLocalPeakToFloor >= 1.65f || melPeakToFloor >= 2.20f)
         val hasMovieActionSfx = isMovieContext && !isVocalOvertoneDominated && melRawMax >= 0.26f &&
             (melRawEnergyShare >= 0.15f || melRawCrest >= 2.15f) &&
             (melPercRatio >= 0.22f || melFluxNorm >= 0.18f || (melUpperMax >= 0.24f && melUpperMax >= vocF0Max * 0.85f && melPeakToFloor >= 2.1f))
         val rawBansuriScore = when {
-            !isDenseMix && melMax >= 0.24f && melHarmMaskAtPeak >= 0.38f && melPeakToFloor >= 2.3f && isPureUpperMelody && melEnergyShare >= 0.18f -> {
-                val tonalBonus = ((melPeakToFloor - 2.0f) / 6.0f).coerceIn(0.08f, 0.34f)
-                (0.46f + melEnergyShare * 0.34f + tonalBonus + genreBansuriBoost).coerceIn(0f, 0.99f)
-            }
-            hasDenseMelody -> {
-                val tonalBonus = ((melLocalPeakToFloor - 1.9f) / 5.5f).coerceIn(0.08f, 0.28f)
-                val peakTerm = min(melDistinctPeak / 1.50f, 0.20f)
-                (0.48f + tonalBonus + peakTerm + genreBansuriBoost).coerceIn(0f, 0.94f)
-            }
-            hasMovieActionSfx -> {
-                val sfxImpact = min(melPercRatio * 0.20f + melFluxNorm * 0.18f, 0.24f)
-                val sfxPeak = min(melRawMax / 1.45f, 0.20f)
-                val sfxCrest = min((melRawCrest - 1.6f) / 6.0f, 0.14f).coerceAtLeast(0.04f)
-                (0.48f + sfxImpact + sfxPeak + sfxCrest).coerceIn(0f, 0.95f)
-            }
-            else -> {
-                (melEnergyShare * 0.80f * melHarmMaskAtPeak).coerceIn(0f, 0.60f)
-            }
+            !isDenseMix && melMax >= 0.24f && melHarmMaskAtPeak >= 0.38f && melPeakToFloor >= 2.3f && isPureUpperMelody && melEnergyShare >= 0.18f ->
+                (0.46f + melEnergyShare * 0.34f + ((melPeakToFloor - 2.0f) / 6.0f).coerceIn(0.08f, 0.34f) + genreBansuriBoost).coerceIn(0f, 0.99f)
+            hasDenseMelody ->
+                (0.48f + ((max(melLocalPeakToFloor, melPeakToFloor * 0.85f) - 1.6f) / 5.0f).coerceIn(0.10f, 0.28f) +
+                    min(melDistinctPeak / 1.45f, 0.22f) + genreBansuriBoost).coerceIn(0f, 0.94f)
+            hasMovieActionSfx ->
+                (0.48f + min(melPercRatio * 0.20f + melFluxNorm * 0.18f, 0.24f) + min(melRawMax / 1.45f, 0.20f) +
+                    min((melRawCrest - 1.6f) / 6.0f, 0.14f).coerceAtLeast(0.04f)).coerceIn(0f, 0.95f)
+            else -> (melEnergyShare * 0.80f * melHarmMaskAtPeak).coerceIn(0f, 0.60f)
         }
         val bansuriScore = if (isVocalOvertoneDominated) (rawBansuriScore * 0.48f) else rawBansuriScore
 
-        // --- Score 4: Percussion / Jhanjhar / Hi-Hats OR Movie Rain / Ambience / Surround Air (> 5.5 kHz) ---
-        val airEnergyShare = (airSum / totalEnergy).coerceIn(0f, 1f)
-        val airOnsetNorm = (airFlux / max(airSum, 0.01f)).coerceIn(0f, 1f)
-        val airCrest = (airMax / max(globalMean, 0.001f)).coerceIn(0f, 12f)
-        val hasDensePercussion = isDenseMix && airMax >= 0.28f &&
-            (airOnsetNorm >= 0.10f || airPercRatio >= 0.25f || airCrest >= 1.65f)
-        val hasMovieAtmosphere = isMovieContext && airMax >= 0.16f &&
-            (airEnergyShare >= 0.14f || airMean >= 0.12f)
-        val percussionScore = when {
-            airMax >= 0.18f && (airEnergyShare >= 0.20f || airMean >= lowMean * 0.75f) -> {
-                (0.47f + airEnergyShare * 0.42f + airOnsetNorm * 0.14f + min(airCrest / 8f, 0.16f))
-                    .coerceIn(0f, 0.99f)
-            }
-            hasDensePercussion -> {
-                val peakTerm = min(airMax / 1.55f, 0.22f)
-                val transientTerm = min(airPercRatio * 0.20f + airOnsetNorm * 0.16f, 0.22f)
-                val crestTerm = min(airCrest / 10f, 0.12f)
-                (0.48f + peakTerm + transientTerm + crestTerm).coerceIn(0f, 0.94f)
-            }
-            hasMovieAtmosphere -> {
-                val atmosTerm = min(airEnergyShare * 0.55f + airMean * 0.35f, 0.28f)
-                val peakTerm = min(airMax / 1.45f, 0.18f)
-                (0.48f + atmosTerm + peakTerm + airOnsetNorm * 0.10f).coerceIn(0f, 0.94f)
-            }
-            else -> {
-                (airEnergyShare * 1.1f).coerceIn(0f, 0.55f)
-            }
-        }
-
-        // --- Score 5: Pads / Harmonium / Synth Bed OR Movie Orchestral Score (250 - 2500 Hz) ---
-        val padEnergyShare = (padSum / totalEnergy).coerceIn(0f, 1f)
-        val padFluxRatio = (padFlux / max(padSum, 0.01f)).coerceIn(0f, 2f)
         val isSustainedLowFlux = padFluxRatio <= 0.38f && padMean >= 0.14f
-        val hasDenseSustainedPad = isDenseMix && padCoverage >= 0.40f &&
-            padBedMean >= 0.11f && padHarmFluxRatio <= 0.36f
-        val hasMovieScoreBed = isMovieContext && padCoverage >= 0.34f &&
-            padBedMean >= 0.10f && padHarmFluxRatio <= 0.42f
+        val hasDenseSustainedPad = isDenseMix && padCoverage >= 0.40f && padBedMean >= 0.11f && padHarmFluxRatio <= 0.36f
+        val hasMovieScoreBed = isMovieContext && padCoverage >= 0.34f && padBedMean >= 0.10f && padHarmFluxRatio <= 0.42f
         val padScore = when {
-            !isDenseMix && isSustainedLowFlux && padEnergyShare >= 0.22f && !hasHarmonicPair -> {
+            isBroadSustainedPadBed ->
+                (0.50f + padEnergyShare * 0.28f + min(max(padLowCoverage, padCoverage) * 0.28f, 0.24f) + (1.0f - padFluxRatio) * 0.14f).coerceIn(0f, 0.96f)
+            !isDenseMix && isSustainedLowFlux && padEnergyShare >= 0.22f && !hasHarmonicPair ->
                 (0.44f + padEnergyShare * 0.38f + (1.0f - padFluxRatio) * 0.18f).coerceIn(0f, 0.95f)
-            }
-            hasDenseSustainedPad -> {
-                val coverageTerm = ((padCoverage - 0.32f) * 0.48f).coerceIn(0.04f, 0.24f)
-                val bedTerm = min(padBedMean / 0.65f, 0.16f)
-                val steadyTerm = ((1.0f - padHarmFluxRatio) * 0.12f).coerceIn(0f, 0.12f)
-                // Keep background pad bed cleanly detected yet below foreground peaks so foreground roles win priority
-                (0.42f + coverageTerm + bedTerm + steadyTerm).coerceIn(0f, 0.84f)
-            }
-            hasMovieScoreBed -> {
-                val coverageTerm = ((padCoverage - 0.28f) * 0.48f).coerceIn(0.05f, 0.24f)
-                val bedTerm = min(padBedMean / 0.60f, 0.18f)
-                (0.44f + coverageTerm + bedTerm + (1.0f - padHarmFluxRatio) * 0.12f).coerceIn(0f, 0.86f)
-            }
-            else -> {
-                (padEnergyShare * 0.62f * min(padCoverage * 1.5f, 1f)).coerceIn(0f, 0.55f)
-            }
+            hasDenseSustainedPad ->
+                (0.42f + ((padCoverage - 0.32f) * 0.48f).coerceIn(0.04f, 0.24f) + min(padBedMean / 0.65f, 0.16f) +
+                    ((1.0f - padHarmFluxRatio) * 0.12f).coerceIn(0f, 0.12f)).coerceIn(0f, 0.84f)
+            hasMovieScoreBed ->
+                (0.44f + ((padCoverage - 0.28f) * 0.48f).coerceIn(0.05f, 0.24f) + min(padBedMean / 0.60f, 0.18f) +
+                    (1.0f - padHarmFluxRatio) * 0.12f).coerceIn(0f, 0.86f)
+            else -> (padEnergyShare * 0.62f * min(padCoverage * 1.5f, 1f)).coerceIn(0f, 0.55f)
         }
 
-        rawConfidences[InstrumentRole.KICK_DHOL_SUB.id] = kickScore
-        rawConfidences[InstrumentRole.LEAD_VOCALS.id] = vocalScore
         rawConfidences[InstrumentRole.BANSURI_FLUTE_MELODY.id] = bansuriScore
-        rawConfidences[InstrumentRole.PERCUSSION_JHANJHAR_AIR.id] = percussionScore
         rawConfidences[InstrumentRole.PADS_HARMONIUM_REVERB.id] = padScore
+        return melCentroidNorm
+    }
 
-        if (isDenseMix) {
-            applyDenseMixCompetitiveContrastZeroAlloc()
+    /**
+     * Compact zero-allocation scalar scorer for the 3 fine-grained sub-stems
+     * (Sub-Bass 808, Bass Drum Kick, Snare/Clap) from [stemScratch] slots 0..10.
+     */
+    private fun scoreFineGrainedSubStemsZeroAlloc(totalEnergy: Float, genreKickBoost: Float) {
+        val isBroadSustainedPadBed = stemScratch[24] > 0.5f
+        val sub808Sum = stemScratch[0]
+        val sub808Max = stemScratch[1]
+        val sub808HarmSum = stemScratch[2]
+        val kickPunchSum = stemScratch[3]
+        val kickPunchMax = stemScratch[4]
+        val kickPunchPercSum = stemScratch[5]
+        val kickPunchFlux = stemScratch[6]
+        val snareMidRawSum = stemScratch[7]
+        val snareMidPercSum = stemScratch[8]
+        val snareMidFluxSum = stemScratch[9]
+        val snareMidMaxPerc = stemScratch[10]
+
+        val sub808HarmRatio = (sub808HarmSum / max(sub808Sum, 0.01f)).coerceIn(0f, 1.2f)
+        val kickPunchPercRatio = (kickPunchPercSum / max(kickPunchSum, 0.01f)).coerceIn(0f, 1.6f)
+        val kickPunchOnsetNorm = (kickPunchFlux / max(kickPunchSum, 0.01f)).coerceIn(0f, 1f)
+        val snareMidPercRatio = (snareMidPercSum / max(snareMidRawSum, 0.01f)).coerceIn(0f, 1.6f)
+        val snareMidFluxNorm = (snareMidFluxSum / max(snareMidRawSum, 0.01f)).coerceIn(0f, 1.2f)
+
+        val sub808EnergyShare = (sub808Sum / totalEnergy).coerceIn(0f, 1f)
+        val rawSubBass808Score = if (sub808Max >= 0.24f && (sub808HarmRatio >= 0.36f || sub808Max >= kickPunchMax * 0.85f)) {
+            (0.36f + min(sub808Max / 1.45f, 0.32f) + min(sub808HarmRatio * 0.26f, 0.24f) + min(sub808EnergyShare * 0.70f, 0.22f))
+                .coerceIn(0f, 0.98f)
+        } else {
+            (sub808EnergyShare * 0.85f).coerceIn(0f, 0.52f)
         }
 
-        applyTemporalPersistenceAndPositionEma(
-            dtMs = dtMs,
-            lowOnsetNorm = lowOnsetNorm,
-            airOnsetNorm = airOnsetNorm,
-            melCentroidNorm = melCentroidNorm,
-            isDenseMix = isDenseMix
-        )
+        val kickPunchEnergyShare = (kickPunchSum / totalEnergy).coerceIn(0f, 1f)
+        val rawBassDrumKickScore = if (kickPunchMax >= 0.24f &&
+            (kickPunchPercRatio >= 0.24f || kickPunchOnsetNorm >= 0.10f || kickPunchMax >= sub808Max * 0.82f)
+        ) {
+            (0.38f + min(kickPunchMax / 1.45f, 0.30f) + min(kickPunchPercRatio * 0.24f + kickPunchOnsetNorm * 0.18f, 0.28f) +
+                min(kickPunchEnergyShare * 0.65f, 0.22f) + genreKickBoost).coerceIn(0f, 0.98f)
+        } else {
+            (kickPunchEnergyShare * 0.80f).coerceIn(0f, 0.52f)
+        }
 
-        copyCurrToPrevBins(half)
-        updateOutputsFromState()
+        val rawSnareClapScore = if (snareMidMaxPerc >= 0.26f &&
+            (snareMidPercRatio >= 0.28f || snareMidFluxNorm >= 0.18f) &&
+            !isBroadSustainedPadBed
+        ) {
+            (0.36f + min(snareMidMaxPerc / 1.35f, 0.30f) + min(snareMidPercRatio * 0.28f + snareMidFluxNorm * 0.20f, 0.30f))
+                .coerceIn(0f, 0.96f)
+        } else {
+            (snareMidPercRatio * 0.45f).coerceIn(0f, 0.48f)
+        }
+
+        smoothedSubBass808Conf = if (rawSubBass808Score >= CONFIDENCE_GATE) {
+            max(rawSubBass808Score, smoothedSubBass808Conf * 0.35f + rawSubBass808Score * 0.65f)
+        } else {
+            smoothedSubBass808Conf * 0.58f + rawSubBass808Score * 0.42f
+        }.coerceIn(0f, 0.98f)
+        smoothedBassDrumKickConf = if (rawBassDrumKickScore >= CONFIDENCE_GATE) {
+            max(rawBassDrumKickScore, smoothedBassDrumKickConf * 0.35f + rawBassDrumKickScore * 0.65f)
+        } else {
+            smoothedBassDrumKickConf * 0.58f + rawBassDrumKickScore * 0.42f
+        }.coerceIn(0f, 0.98f)
+        smoothedSnareClapConf = if (rawSnareClapScore >= CONFIDENCE_GATE) {
+            max(rawSnareClapScore, smoothedSnareClapConf * 0.35f + rawSnareClapScore * 0.65f)
+        } else {
+            smoothedSnareClapConf * 0.55f + rawSnareClapScore * 0.45f
+        }.coerceIn(0f, 0.96f)
+    }
+
+    private fun computeHpssAndPolyphonicDensityZeroAlloc(half: Int, binHz: Float, normGain: Float): Float {
+        val kZ0End = max(2, (165f / binHz).roundToInt()).coerceAtMost(half - 1)
+        val kSub808End = max(1, (85f / binHz).roundToInt()).coerceAtMost(kZ0End)
+        val kKickStart = max(1, (65f / binHz).roundToInt()).coerceAtMost(kZ0End)
+        val kKickEnd = max(kZ0End, (205f / binHz).roundToInt()).coerceAtMost(half - 2)
+        val kSnareStart = max(2, (180f / binHz).roundToInt()).coerceAtMost(half - 3)
+        val kSnareEnd = max(kSnareStart + 2, (3200f / binHz).roundToInt()).coerceAtMost(half - 2)
+
+        var totalEnergy = 0.0001f
+        var sub808Sum = 0f
+        var sub808Max = 0f
+        var sub808HarmSum = 0f
+        var kickPunchSum = 0f
+        var kickPunchMax = 0f
+        var kickPunchPercSum = 0f
+        var kickPunchFlux = 0f
+        var snareMidRawSum = 0f
+        var snareMidPercSum = 0f
+        var snareMidFluxSum = 0f
+        var snareMidMaxPerc = 0f
+
+        for (k in 1 until half) {
+            val scaled = binMagnitudes[k] * normGain
+            binMagnitudes[k] = scaled
+            totalEnergy += scaled
+
+            // Real-Time Harmonic-Percussive Separation (HPSS) per FFT bin (zero allocations)
+            val prev = if (hasPrevBins) prevBinMagnitudes[k] else 0f
+            val posDelta = (scaled - prev).coerceAtLeast(0f)
+            val pVal = if (hasPrevBins) {
+                positiveSpectralFlux[k] * 0.35f + posDelta * 0.65f
+            } else {
+                scaled * 0.20f
+            }
+            positiveSpectralFlux[k] = pVal
+
+            val sustainedSample = if (hasPrevBins) min(scaled, prev) else scaled * 0.72f
+            val hVal = if (hasPrevBins) {
+                temporalHarmonicEma[k] * 0.62f + sustainedSample * 0.38f
+            } else {
+                sustainedSample
+            }
+            temporalHarmonicEma[k] = hVal
+
+            val hPow = hVal * hVal
+            val pBoost = pVal * 2.35f
+            val pPow = pBoost * pBoost
+            val maskDenom = hPow + pPow + 1e-5f
+            val hMask = (hPow / maskDenom).coerceIn(0.04f, 0.98f)
+            val pMask = (pPow / maskDenom).coerceIn(0.02f, 0.96f)
+            harmonicMask[k] = hMask
+            percussiveMask[k] = pMask
+
+            // Fused single-pass accumulation for Sub-Bass 808 (20–85 Hz), Bass Drum Kick (65–205 Hz), and Snare/Clap (180–3200 Hz)
+            if (k <= kKickEnd) {
+                if (k <= kSub808End) {
+                    sub808Sum += scaled
+                    if (scaled > sub808Max) sub808Max = scaled
+                    sub808HarmSum += scaled * hMask
+                }
+                if (k >= kKickStart) {
+                    kickPunchSum += scaled
+                    if (scaled > kickPunchMax) kickPunchMax = scaled
+                    kickPunchPercSum += scaled * pMask + pVal * 0.75f
+                    kickPunchFlux += posDelta
+                }
+            }
+            if (k in kSnareStart..kSnareEnd) {
+                val snarePm = scaled * pMask + pVal * 0.70f
+                snareMidRawSum += scaled
+                snareMidPercSum += snarePm
+                snareMidFluxSum += pVal
+                if (snarePm > snareMidMaxPerc) snareMidMaxPerc = snarePm
+            }
+        }
+        stemScratch[0] = sub808Sum
+        stemScratch[1] = sub808Max
+        stemScratch[2] = sub808HarmSum
+        stemScratch[3] = kickPunchSum
+        stemScratch[4] = kickPunchMax
+        stemScratch[5] = kickPunchPercSum
+        stemScratch[6] = kickPunchFlux
+        stemScratch[7] = snareMidRawSum
+        stemScratch[8] = snareMidPercSum
+        stemScratch[9] = snareMidFluxSum
+        stemScratch[10] = snareMidMaxPerc
+
+        // Compute 6-zone polyphonicDensity (0f..1f) to detect busy / dense multi-instrument passages
+        val kZ1Start = max(2, (200f / binHz).roundToInt()).coerceAtMost(half - 2)
+        val kZ1End = max(kZ1Start + 1, (500f / binHz).roundToInt()).coerceAtMost(half - 1)
+        val kZ2Start = max(kZ1End, (500f / binHz).roundToInt()).coerceAtMost(half - 2)
+        val kZ2End = max(kZ2Start + 1, (1200f / binHz).roundToInt()).coerceAtMost(half - 1)
+        val kZ3Start = max(kZ2End, (1200f / binHz).roundToInt()).coerceAtMost(half - 2)
+        val kZ3End = max(kZ3Start + 1, (2800f / binHz).roundToInt()).coerceAtMost(half - 1)
+        val kZ4Start = max(kZ3End, (2800f / binHz).roundToInt()).coerceAtMost(half - 2)
+        val kZ4End = max(kZ4Start + 1, (5500f / binHz).roundToInt()).coerceAtMost(half - 1)
+        val kZ5Start = max(kZ4End, (5500f / binHz).roundToInt()).coerceAtMost(half - 2)
+        val kZ5End = max(kZ5Start + 1, (16500f / binHz).roundToInt()).coerceAtMost(half - 1)
+
+        var activeZoneCount = 0
+        if (isZoneActive(1, kZ0End, peakThresh = 0.24f, meanThresh = 0.06f)) activeZoneCount++
+        if (isZoneActive(kZ1Start, kZ1End, peakThresh = 0.20f, meanThresh = 0.09f)) activeZoneCount++
+        if (isZoneActive(kZ2Start, kZ2End, peakThresh = 0.22f, meanThresh = 0.08f)) activeZoneCount++
+        if (isZoneActive(kZ3Start, kZ3End, peakThresh = 0.22f, meanThresh = 0.06f)) activeZoneCount++
+        if (isZoneActive(kZ4Start, kZ4End, peakThresh = 0.22f, meanThresh = 0.05f)) activeZoneCount++
+        if (isZoneActive(kZ5Start, kZ5End, peakThresh = 0.20f, meanThresh = 0.03f)) activeZoneCount++
+
+        val rawPolyDensity = (activeZoneCount / 6.0f).coerceIn(0f, 1f)
+        livePolyphonicDensity = if (hasPrevBins) {
+            (livePolyphonicDensity * 0.35f + rawPolyDensity * 0.65f).coerceIn(0f, 1f)
+        } else {
+            rawPolyDensity
+        }
+        return totalEnergy
     }
 
     /**
@@ -1031,6 +1257,13 @@ class InstrumentPositionDecoder {
         rawConfidences[InstrumentRole.PERCUSSION_JHANJHAR_AIR.id] = airScore
         rawConfidences[InstrumentRole.PADS_HARMONIUM_REVERB.id] = padScore
 
+        val rawSub7 = if (subE >= 0.66f) (0.58f + ((subE - min7) / denom7).coerceIn(0f, 0.38f)).coerceIn(0f, 0.96f) else (subE * 0.55f).coerceIn(0f, 0.60f)
+        val rawKick7 = if (dholE >= 0.66f) (0.58f + ((dholE - min7) / denom7).coerceIn(0f, 0.38f)).coerceIn(0f, 0.96f) else (dholE * 0.55f).coerceIn(0f, 0.60f)
+        val rawSnare7 = if (presenceE >= 0.68f && lowMidE >= 0.45f) (0.52f + ((presenceE - min7) / denom7).coerceIn(0f, 0.36f)).coerceIn(0f, 0.92f) else 0.25f
+        smoothedSubBass808Conf = (smoothedSubBass808Conf * 0.45f + rawSub7 * 0.55f).coerceIn(0f, 0.96f)
+        smoothedBassDrumKickConf = (smoothedBassDrumKickConf * 0.45f + rawKick7 * 0.55f).coerceIn(0f, 0.96f)
+        smoothedSnareClapConf = (smoothedSnareClapConf * 0.45f + rawSnare7 * 0.55f).coerceIn(0f, 0.92f)
+
         if (isDense7) {
             applyDenseMixCompetitiveContrastZeroAlloc()
         }
@@ -1105,6 +1338,9 @@ class InstrumentPositionDecoder {
             activePersistenceMs[i] = max(activePersistenceMs[i] + dtMs, PERSISTENCE_WINDOW_MS)
             gateOpenFlags[i] = true
         }
+        smoothedSubBass808Conf = max(preset[0] * 0.96f, CONFIDENCE_GATE)
+        smoothedBassDrumKickConf = max(preset[0] * 0.94f, CONFIDENCE_GATE)
+        smoothedSnareClapConf = (preset[3] * 0.88f).coerceIn(0.65f, 0.88f)
 
         // Update melody & percussion positions smoothly from MASTER coordinate
         smoothedPosX[InstrumentRole.KICK_DHOL_SUB.id] = 0.50f
@@ -1255,7 +1491,7 @@ class InstrumentPositionDecoder {
 
             // STRICT ANTI-JITTER RULE: Only update/publish guessed position when confidence >= 0.78f!
             if (gateOpen) {
-                val role = InstrumentRole.entries[i]
+                val role = ROLE_ARRAY[i]
                 val targetX: Float
                 val targetY: Float
                 val chosenNode: SpeakerNode
@@ -1400,10 +1636,15 @@ class InstrumentPositionDecoder {
                     }
                 }
 
-                // Adaptive EMA Position Locking: reduce alpha by 40% during dense passages
+                // Adaptive EMA Position Locking: reduce alpha by 40% during dense passages,
+                // and only freeze steady melody anchor after it has converged onto its target speaker sector.
                 val baseAlpha = if (isDenseMix) POSITION_EMA_ALPHA * DENSE_EMA_ALPHA_SCALE else POSITION_EMA_ALPHA
-                val posAlpha = if (role == InstrumentRole.BANSURI_FLUTE_MELODY && melSteadyHoldMs >= MELODY_STEADY_ANCHOR_MS) {
-                    0.0f // Strictly anchored once sustained note settles
+                val melodyConverged = abs(smoothedPosX[i] - targetX) <= 0.04f && abs(smoothedPosY[i] - targetY) <= 0.04f
+                val posAlpha = if (role == InstrumentRole.BANSURI_FLUTE_MELODY &&
+                    melSteadyHoldMs >= MELODY_STEADY_ANCHOR_MS &&
+                    melodyConverged
+                ) {
+                    0.0f // Strictly anchored once sustained note settles on target sector
                 } else {
                     baseAlpha
                 }
@@ -1472,6 +1713,9 @@ class InstrumentPositionDecoder {
         liveBansuriMelodyWeight = melConf
         livePercussionAirWeight = airConf
         livePadsHarmoniumWeight = padConf
+        liveSubBass808Weight = if (smoothedSubBass808Conf >= SUB_STEM_GATE) smoothedSubBass808Conf else 0f
+        liveBassDrumKickWeight = if (smoothedBassDrumKickConf >= SUB_STEM_GATE) smoothedBassDrumKickConf else 0f
+        liveSnareClapWeight = if (smoothedSnareClapConf >= SUB_STEM_GATE) smoothedSnareClapConf else 0f
 
         var bestIdx = -1
         var bestConf = 0f
@@ -1481,7 +1725,7 @@ class InstrumentPositionDecoder {
                 bestIdx = i
             }
         }
-        dominantInstrumentRole = if (bestIdx >= 0) InstrumentRole.entries[bestIdx] else null
+        dominantInstrumentRole = if (bestIdx >= 0) ROLE_ARRAY[bestIdx] else null
         dominantInstrumentConfidence = bestConf
 
         // Populate zero-allocation per-node activity boosts & percentage deltas across all 13 [FLOW] speaker nodes
@@ -1668,12 +1912,96 @@ class InstrumentPositionDecoder {
             },
             activeRoleSummary = summary,
             polyphonicDensity = livePolyphonicDensity,
-            isMovieContext = isMovieContextActive
+            isMovieContext = isMovieContextActive,
+            subBass808Confidence = smoothedSubBass808Conf,
+            bassDrumKickConfidence = smoothedBassDrumKickConf,
+            snareClapConfidence = smoothedSnareClapConf
+        )
+    }
+
+    @Synchronized
+    fun buildStemSeparationSnapshot(): DecodedStemSeparationSnapshot {
+        val subEntry = DecodedStemEntry(
+            stemKey = "sub_bass_808",
+            label = "Sub-Bass / 808",
+            confidence = smoothedSubBass808Conf,
+            primaryNode = SpeakerNode.SUB,
+            posX = 0.50f,
+            posY = 0.78f
+        )
+        val kickEntry = DecodedStemEntry(
+            stemKey = "bass_drum_kick",
+            label = "Bass Drum / Kick / Dhol",
+            confidence = smoothedBassDrumKickConf,
+            primaryNode = SpeakerNode.SUB,
+            posX = smoothedPosX[InstrumentRole.KICK_DHOL_SUB.id],
+            posY = 0.68f
+        )
+        val vocalEntry = DecodedStemEntry(
+            stemKey = "lead_vocals",
+            label = getRoleDisplayLabel(InstrumentRole.LEAD_VOCALS),
+            confidence = smoothedConfidences[InstrumentRole.LEAD_VOCALS.id],
+            primaryNode = getPrimaryNode(InstrumentRole.LEAD_VOCALS),
+            posX = smoothedPosX[InstrumentRole.LEAD_VOCALS.id],
+            posY = smoothedPosY[InstrumentRole.LEAD_VOCALS.id]
+        )
+        val melodyEntry = DecodedStemEntry(
+            stemKey = "lead_melody",
+            label = getRoleDisplayLabel(InstrumentRole.BANSURI_FLUTE_MELODY),
+            confidence = smoothedConfidences[InstrumentRole.BANSURI_FLUTE_MELODY.id],
+            primaryNode = getPrimaryNode(InstrumentRole.BANSURI_FLUTE_MELODY),
+            posX = smoothedPosX[InstrumentRole.BANSURI_FLUTE_MELODY.id],
+            posY = smoothedPosY[InstrumentRole.BANSURI_FLUTE_MELODY.id]
+        )
+        val percEntry = DecodedStemEntry(
+            stemKey = "percussion_air",
+            label = getRoleDisplayLabel(InstrumentRole.PERCUSSION_JHANJHAR_AIR),
+            confidence = smoothedConfidences[InstrumentRole.PERCUSSION_JHANJHAR_AIR.id],
+            primaryNode = getPrimaryNode(InstrumentRole.PERCUSSION_JHANJHAR_AIR),
+            posX = smoothedPosX[InstrumentRole.PERCUSSION_JHANJHAR_AIR.id],
+            posY = smoothedPosY[InstrumentRole.PERCUSSION_JHANJHAR_AIR.id]
+        )
+        val padEntry = DecodedStemEntry(
+            stemKey = "pads_harmonium",
+            label = getRoleDisplayLabel(InstrumentRole.PADS_HARMONIUM_REVERB),
+            confidence = smoothedConfidences[InstrumentRole.PADS_HARMONIUM_REVERB.id],
+            primaryNode = getPrimaryNode(InstrumentRole.PADS_HARMONIUM_REVERB),
+            posX = smoothedPosX[InstrumentRole.PADS_HARMONIUM_REVERB.id],
+            posY = smoothedPosY[InstrumentRole.PADS_HARMONIUM_REVERB.id]
+        )
+        val snareNode = if (liveBansuriPanBiasLr >= 0f) SpeakerNode.L else SpeakerNode.R
+        val snareEntry = DecodedStemEntry(
+            stemKey = "snare_clap",
+            label = "Snare / Clap Punch",
+            confidence = smoothedSnareClapConf,
+            primaryNode = snareNode,
+            posX = if (snareNode == SpeakerNode.L) 0.20f else 0.80f,
+            posY = 0.36f
+        )
+        var active = 0
+        if (subEntry.confidence >= SUB_STEM_GATE) active++
+        if (kickEntry.confidence >= SUB_STEM_GATE) active++
+        if (vocalEntry.confidence >= CONFIDENCE_GATE) active++
+        if (melodyEntry.confidence >= CONFIDENCE_GATE) active++
+        if (percEntry.confidence >= CONFIDENCE_GATE) active++
+        if (padEntry.confidence >= CONFIDENCE_GATE) active++
+        if (snareEntry.confidence >= SUB_STEM_GATE) active++
+        return DecodedStemSeparationSnapshot(
+            subBass808 = subEntry,
+            bassDrumKick = kickEntry,
+            leadVocals = vocalEntry,
+            leadMelody = melodyEntry,
+            percussionAir = percEntry,
+            padsHarmonium = padEntry,
+            snareClap = snareEntry,
+            activeStemCount = active,
+            polyphonicDensity = livePolyphonicDensity
         )
     }
 
     companion object {
         const val CONFIDENCE_GATE: Float = 0.78f
+        const val SUB_STEM_GATE: Float = 0.68f
         const val PERSISTENCE_WINDOW_MS: Long = 250L
         const val POSITION_EMA_ALPHA: Float = 0.28f
         const val DENSE_MIX_THRESHOLD: Float = 0.65f
@@ -1686,6 +2014,7 @@ class InstrumentPositionDecoder {
         private const val PERCUSSION_ONSET_FLIP_THRESHOLD: Float = 0.32f
         private const val PERCUSSION_ONSET_DELTA_THRESHOLD: Float = 0.08f
         private const val MAX_FFT_BINS: Int = 256
+        private val ROLE_ARRAY: Array<InstrumentRole> = InstrumentRole.entries.toTypedArray()
 
         private val MOVIE_PACKAGE_KEYWORDS = arrayOf(
             "netflix", "amazon.avod", "primevideo", "disney", "hotstar", "jiocinema",

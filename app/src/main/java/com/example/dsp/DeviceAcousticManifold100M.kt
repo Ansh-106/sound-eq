@@ -117,17 +117,20 @@ class DeviceAcousticManifold100M(private val bankDir: File) : Closeable {
         productName: String,
         rawDeviceType: Int = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
         outputKind: ConnectedOutputKind = ConnectedOutputKind.PHONE_SPEAKER,
-        preferredCategory: DeviceCategory100M? = null
+        preferredCategory: DeviceCategory100M? = null,
+        phoneHardwareHint: String = ""
     ): DevicePresetMatch100M {
         ensureInitialized()
         val t0 = System.nanoTime()
         val cleanName = productName.trim()
         val lowerName = cleanName.lowercase()
         val informativeName = DeviceMediaAgent.stripGenericAudioStopWords(lowerName)
+        val cleanPhoneHint = phoneHardwareHint.trim().lowercase()
 
         var bestSeedIdx = fallbackSeedForRoute(lowerName, rawDeviceType, outputKind, preferredCategory)
         var bestScore = -1
         var tier = 3
+        var effectiveHashKey = lowerName
 
         if (informativeName.isNotEmpty() && lowerName != "phone internal speaker") {
             for (i in SEEDS.indices) {
@@ -147,10 +150,39 @@ class DeviceAcousticManifold100M(private val bankDir: File) : Closeable {
                     3
                 }
             }
+        } else if (outputKind == ConnectedOutputKind.PHONE_SPEAKER &&
+            (preferredCategory == null || preferredCategory == DeviceCategory100M.PHONE_SPEAKER) &&
+            cleanPhoneHint.isNotEmpty() &&
+            !cleanPhoneHint.contains("robolectric") &&
+            cleanPhoneHint != "unknown unknown"
+        ) {
+            for (i in SEEDS.indices) {
+                val seed = SEEDS[i]
+                if (seed.category != DeviceCategory100M.PHONE_SPEAKER) continue
+                val s = scoreSeedAgainstQuery(seed, cleanPhoneHint, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, ConnectedOutputKind.PHONE_SPEAKER)
+                if (s > bestScore) {
+                    bestScore = s
+                    bestSeedIdx = i
+                }
+            }
+            tier = when {
+                bestScore >= 160 -> {
+                    effectiveHashKey = cleanPhoneHint
+                    1
+                }
+                bestScore >= 85 -> {
+                    effectiveHashKey = cleanPhoneHint
+                    2
+                }
+                else -> {
+                    bestSeedIdx = fallbackSeedForRoute(lowerName, rawDeviceType, outputKind, preferredCategory)
+                    3
+                }
+            }
         }
 
         val seed = SEEDS[bestSeedIdx]
-        val hash = fnv1aHash(if (cleanName.isBlank()) seed.deviceName.lowercase() else lowerName)
+        val hash = fnv1aHash(if (effectiveHashKey.isBlank()) seed.deviceName.lowercase() else effectiveHashKey)
         val rowInCluster = abs(hash) % ROWS_PER_SEED
         val subState = abs(hash / ROWS_PER_SEED) % SUB_STATES_PER_BASIS
         val displayTitle = when {
@@ -1851,29 +1883,29 @@ class DeviceAcousticManifold100M(private val bankDir: File) : Closeable {
                 floatArrayOf(4.2f, 3.6f, 1.4f, -1.0f, -0.6f, 0.8f, 1.8f, 1.6f, 1.2f, 1.6f), -1.3f,
                 "Tames 180 Hz cabinet warmth + preserves lush room-filling bass", masterDsp = MasterDspMode.STUDIO_GLUE),
 
-            // 8F. Asymmetric Dual-Speaker Flagship Phones (6 seeds: 106..111)
+            // 8F. Asymmetric Dual-Speaker Flagship & Universal Phone Families (6 seeds: 106..111)
             measuredSeed(106, "Samsung Galaxy S24 / S25 Ultra Dual", "Galaxy Ultra", DeviceCategory100M.PHONE_SPEAKER,
-                arrayOf("s24 ultra", "s25 ultra", "s23 ultra", "galaxy s24", "galaxy s25", "z fold"),
+                arrayOf("s24 ultra", "s25 ultra", "s23 ultra", "galaxy s24", "galaxy s25", "galaxy s", "galaxy a", "galaxy m", "galaxy fe", "z fold", "z flip", "samsung", "sm-s", "sm-a", "sm-f", "sm-g", "sm-m"),
                 floatArrayOf(4.4f, 2.4f, 1.6f, -0.6f, -1.8f, 0.6f, 1.4f, -0.4f, -0.6f, 0.6f), -0.9f,
                 "Asymmetric AKG dual-speaker balance + Hybrid XTC widening", spatialMode = SpatialRenderMode.HYBRID_HRTF_XTC, spatialWidth = 1.18f),
             measuredSeed(107, "Google Pixel 8 / 9 Pro Dual Stereo", "Pixel Dual", DeviceCategory100M.PHONE_SPEAKER,
-                arrayOf("pixel 8", "pixel 9", "pixel 7", "pixel pro", "pixel fold"),
+                arrayOf("pixel 8", "pixel 9", "pixel 10", "pixel 7", "pixel 6", "pixel pro", "pixel fold", "pixel", "google"),
                 floatArrayOf(4.0f, 2.2f, 1.4f, -0.8f, -2.0f, 0.6f, 1.4f, -0.6f, -0.8f, 0.4f), -0.9f,
                 "450-800 Hz boxiness cut + crisp earpiece vocal lock on Pixel"),
-            measuredSeed(108, "OnePlus 12 / 13 / Realme GT Dual", "OnePlus Dual", DeviceCategory100M.PHONE_SPEAKER,
-                arrayOf("oneplus 12", "oneplus 13", "oneplus 11", "realme gt", "oneplus nord"),
+            measuredSeed(108, "OnePlus 12 / 13 / Realme GT / OPPO Dual", "OnePlus Dual", DeviceCategory100M.PHONE_SPEAKER,
+                arrayOf("oneplus 12", "oneplus 13", "oneplus 11", "oneplus nord", "oneplus", "realme gt", "realme", "oppo", "find x", "reno", "cph"),
                 floatArrayOf(4.2f, 2.2f, 1.4f, -0.8f, -2.0f, 0.6f, 1.4f, -0.6f, -0.8f, 0.4f), -0.9f,
                 "Asymmetric earpiece gain alignment + strict micro-driver guard"),
-            measuredSeed(109, "Xiaomi 14 / 15 / Redmi Note Dual", "Xiaomi Dual", DeviceCategory100M.PHONE_SPEAKER,
-                arrayOf("xiaomi 14", "xiaomi 15", "redmi note", "poco f", "poco x", "hyperos"),
+            measuredSeed(109, "Xiaomi 14 / 15 / Redmi Note / POCO Dual", "Xiaomi Dual", DeviceCategory100M.PHONE_SPEAKER,
+                arrayOf("xiaomi 14", "xiaomi 15", "xiaomi", "redmi note", "redmi", "poco f", "poco x", "poco", "hyperos", "honor", "huawei"),
                 floatArrayOf(4.0f, 2.0f, 1.2f, -1.0f, -2.2f, 0.6f, 1.4f, -0.8f, -0.8f, 0.4f), -1.0f,
                 "Harman dual-speaker anti-boxiness + smooth 4 kHz de-harsh"),
-            measuredSeed(110, "ASUS ROG Phone / RedMagic Front Stereo", "Gaming Phone", DeviceCategory100M.PHONE_SPEAKER,
-                arrayOf("rog phone", "asus rog", "redmagic", "black shark", "front stereo"),
+            measuredSeed(110, "ASUS ROG / Sony Xperia / Tablet Front Stereo", "Gaming Phone", DeviceCategory100M.PHONE_SPEAKER,
+                arrayOf("rog phone", "asus rog", "asus", "redmagic", "black shark", "front stereo", "sony", "xperia", "nubia", "tablet", "tab s", "xiaomi pad", "lenovo tab", "oneplus pad"),
                 floatArrayOf(4.8f, 2.8f, 1.8f, -0.4f, -1.2f, 0.6f, 1.6f, 0.2f, -0.4f, 0.8f), -0.9f,
-                "Symmetric front-firing gaming phone speakers + wide XTC 360", spatialMode = SpatialRenderMode.HYBRID_HRTF_XTC, spatialWidth = 1.22f),
-            measuredSeed(111, "Vivo X100 / iQOO / Nothing Phone Dual", "Vivo / Nothing", DeviceCategory100M.PHONE_SPEAKER,
-                arrayOf("vivo x100", "iqoo", "nothing phone", "moto edge", "motorola"),
+                "Symmetric front-firing gaming phone & tablet speakers + wide XTC 360", spatialMode = SpatialRenderMode.HYBRID_HRTF_XTC, spatialWidth = 1.22f),
+            measuredSeed(111, "Vivo X100 / iQOO / Nothing / Moto Dual", "Vivo / Nothing", DeviceCategory100M.PHONE_SPEAKER,
+                arrayOf("vivo x100", "vivo", "iqoo", "nothing phone", "nothing", "cmf", "moto edge", "motorola", "moto", "infinix", "tecno", "lava", "itel", "nokia"),
                 floatArrayOf(4.0f, 2.0f, 1.2f, -0.8f, -2.0f, 0.6f, 1.4f, -0.6f, -0.8f, 0.4f), -0.9f,
                 "Anti-harsh 4 kHz upper-mid tame + clean vocal center focus")
         )
@@ -1883,7 +1915,8 @@ class DeviceAcousticManifold100M(private val bankDir: File) : Closeable {
         const val MAX_SEARCH_RESULTS = 20
 
         private val STOP_WORDS = setOf(
-            "bluetooth", "bt", "audio", "device", "media", "wireless", "stereo", "sound", "output", "route"
+            "bluetooth", "bt", "audio", "device", "media", "wireless", "stereo", "sound", "output", "route",
+            "pro", "plus", "ultra", "max", "mini", "lite", "note", "5g", "4g", "dual", "phone", "edition"
         )
 
         private val FEATURED_SEED_INDICES = intArrayOf(
