@@ -162,6 +162,7 @@ class SongIqEngine(
         val allGenreFamily: AllGenreMusicManifold100M.MusicGenreFamily? = null,
         val allGenrePresetId100M: Long? = null,
         val recommendedSeparationMode: com.example.model.SoundSeparationMode = com.example.model.SoundSeparationMode.PAHARI_FOLK,
+        val recommendedSeparationStrength: Float = 1.0f,
         val matchedPresetId: String? = null,
         val detectedSongType: PresetLibraryAiIntelligence.SongType = PresetLibraryAiIntelligence.SongType.POP_MODERN_VOCAL,
         val detectedSection: PresetLibraryAiIntelligence.SongSection = PresetLibraryAiIntelligence.SongSection.VOCAL_VERSE,
@@ -1555,24 +1556,6 @@ class SongIqEngine(
         }.trim().ifBlank { track.title }
         val appCategory1B = AbsoluteSoundManifold1B.classifyAppCategory(track.packageName, genreFirstMeta)
         val deviceCat1B = deviceCategory100M ?: AbsoluteSoundManifold1B.inferDeviceCategory(resolvedKind, effectiveTarget)
-        val unified1B = absoluteManifold1B.queryUnified(
-            fft7 = fft7,
-            deviceCategory = deviceCat1B,
-            appCategory = appCategory1B,
-            bpm = estimatedBpm,
-            onsetFlux = latestOnsetFlux,
-            rmsEnergy = liveRmsEnergy,
-            dolbySynergyActive = dolbySynergyActive,
-            userPinnedBassBoost = userPinnedBassBoost,
-            userPinnedVocalClarity = userPinnedVocalClarity,
-            userPinnedTrebleAir = userPinnedTrebleAir,
-            userPinnedSpeakerProtection = userPinnedSpeakerProtection,
-            currentBands10 = currentProfile.bands,
-            currentPreampDb = currentProfile.preampDb,
-            trackTitle = genreEnrichedTitle,
-            trackArtist = track.artist,
-            musicVolumeRatio = StudioAudioRuntime.liveMusicVolumeRatio.value
-        )
         val pahariMatch = pahariManifold.matchTrackIfPahari(
             trackTitle = genreEnrichedTitle,
             artist = track.artist,
@@ -1596,6 +1579,27 @@ class SongIqEngine(
         } else {
             null
         }
+        val unified1B = absoluteManifold1B.queryUnified(
+            fft7 = fft7,
+            deviceCategory = deviceCat1B,
+            appCategory = appCategory1B,
+            bpm = estimatedBpm,
+            onsetFlux = latestOnsetFlux,
+            rmsEnergy = liveRmsEnergy,
+            dolbySynergyActive = dolbySynergyActive,
+            userPinnedBassBoost = userPinnedBassBoost,
+            userPinnedVocalClarity = userPinnedVocalClarity,
+            userPinnedTrebleAir = userPinnedTrebleAir,
+            userPinnedSpeakerProtection = userPinnedSpeakerProtection,
+            currentBands10 = currentProfile.bands,
+            currentPreampDb = currentProfile.preampDb,
+            trackTitle = genreEnrichedTitle,
+            trackArtist = track.artist,
+            musicVolumeRatio = StudioAudioRuntime.liveMusicVolumeRatio.value,
+            precomputedPahariMatch = pahariMatch,
+            precomputedAllGenreMatch = allGenreMatch,
+            hasPrecomputedGenreMatches = true
+        )
         // AI #1: 2-stage MMap centroid lookup across EQ LUT + Top-8 11M DSP Bank + 1M Stereo Pre-Layout Bank + 1B Unified Manifold + 100M Pahari/All-Genre Manifolds (< 20 ms)
         val eqMatch = bankEngine.searchEqLutBank(fft7)
         val top8Bank = bankEngine.retrieveTopDspCandidates(fft7, effectiveTarget.devCode)
@@ -1632,11 +1636,10 @@ class SongIqEngine(
         // Effective permission gates per section & per processor (Master && Section/Processor AI ON && !Manual Lock)
         val canPresets = aiAllowsPresets && !userOverrodePresets
         val canMaster = aiAllowsMaster && !userOverrodeMaster
-        val canIndustryRack = aiAllowsIndustryRack && !userOverrodeIndustryRack
-        val canMsImager = canIndustryRack && aiAllowsMsImager && !userOverrodeMsImager
-        val canSubExciter = canIndustryRack && aiAllowsSubExciter && !userOverrodeSubExciter
-        val canMultibandGlue = canIndustryRack && aiAllowsMultibandGlue && !userOverrodeMultibandGlue
-        val canTruePeakLimiter = canIndustryRack && aiAllowsTruePeakLimiter && !userOverrodeTruePeakLimiter
+        val canMsImager = aiAllowsIndustryRack && aiAllowsMsImager && !userOverrodeMsImager
+        val canSubExciter = aiAllowsIndustryRack && aiAllowsSubExciter && !userOverrodeSubExciter
+        val canMultibandGlue = aiAllowsIndustryRack && aiAllowsMultibandGlue && !userOverrodeMultibandGlue
+        val canTruePeakLimiter = aiAllowsIndustryRack && aiAllowsTruePeakLimiter && !userOverrodeTruePeakLimiter
         val canLrBalance = aiAllowsLrBalance && !userOverrodeLrBalance
         val canBeta = aiAllowsBeta && !userOverrodeBeta
         val canSpatial = aiAllowsSpatial && !userOverrodeSpatial
@@ -2083,15 +2086,39 @@ class SongIqEngine(
         }
         val chosenStereoLayout = if (canStereo) spatialDecision.stereoLayoutName else currentProfile.stereoLayoutName
 
-        // Independent [M/S] Imager AI control (0.60x..1.50x, mono sub < 140 Hz)
+        // Independent [M/S] Imager AI control (0.60x..1.50x, mono sub < 140 Hz) + SelfImprovingAcousticCritic trained separation weights feedback
+        val sepWeights = learnedTasteResidual?.trainedSepWeights?.takeIf { it.size >= 5 }
+        val vocalWeightDelta = if (sepWeights != null) (sepWeights[0].coerceIn(0.85f, 1.25f) - 1.0f) else 0f
+        val subBassWeightDelta = if (sepWeights != null) (sepWeights[1].coerceIn(0.85f, 1.25f) - 1.0f) else 0f
+        val bassDrumWeightDelta = if (sepWeights != null) (sepWeights[2].coerceIn(0.85f, 1.25f) - 1.0f) else 0f
+        val melodyAirWeightDelta = if (sepWeights != null) {
+            (((sepWeights[3].coerceIn(0.85f, 1.25f) + sepWeights[4].coerceIn(0.85f, 1.25f)) * 0.5f) - 1.0f)
+        } else {
+            0f
+        }
         val chosenMsImagerEnabled = if (canMsImager) true else currentProfile.msImagerEnabled
-        val rawMsWidth = if (canMsImager) smoothValue(currentProfile.msImagerWidth, spatialDecision.recommendedMsWidth).coerceIn(0.60f, 1.50f) else currentProfile.msImagerWidth
+        val rawMsWidth = if (canMsImager) {
+            (smoothValue(currentProfile.msImagerWidth, spatialDecision.recommendedMsWidth) + melodyAirWeightDelta * 0.20f)
+                .coerceIn(0.60f, 1.50f)
+        } else {
+            currentProfile.msImagerWidth
+        }
         val chosenMsWidth = if (dolbySynergyActive && canMsImager) rawMsWidth.coerceAtMost(1.08f) else rawMsWidth
-        val baseVocalFocus = if (canMsImager && canStereo) smoothValue(currentProfile.stereoVocalCenterFocus, spatialDecision.stereoVocalCenterFocus).coerceIn(0.4f, 0.95f) else currentProfile.stereoVocalCenterFocus
+        val baseVocalFocus = if (canMsImager && canStereo) {
+            (smoothValue(currentProfile.stereoVocalCenterFocus, spatialDecision.stereoVocalCenterFocus) + vocalWeightDelta * 0.24f)
+                .coerceIn(0.4f, 0.95f)
+        } else {
+            currentProfile.stereoVocalCenterFocus
+        }
         val chosenVocalFocus = if (canMsImager && canStereo && userPinnedVocalClarity) max(baseVocalFocus, 0.74f) else baseVocalFocus
 
         val chosenSubExciterEnabled = if (canSubExciter) balancedDynamics.subExciterEnabled else currentProfile.subExciterEnabled
-        val baseSubExciterAmt = if (canSubExciter) smoothValue(currentProfile.subExciterAmount, balancedDynamics.subExciterAmt).coerceIn(0f, 1f) else currentProfile.subExciterAmount
+        val baseSubExciterAmt = if (canSubExciter) {
+            (smoothValue(currentProfile.subExciterAmount, balancedDynamics.subExciterAmt) + subBassWeightDelta * 0.22f)
+                .coerceIn(0f, 1f)
+        } else {
+            currentProfile.subExciterAmount
+        }
         val pinAdjustedSubExciter = if (canSubExciter && userPinnedBassBoost) baseSubExciterAmt.coerceAtMost(0.54f) else baseSubExciterAmt
         val chosenSubExciterAmt = if (dolbySynergyActive && canSubExciter) {
             ((pinAdjustedSubExciter * 0.65f * 100f).roundToInt() / 100f).coerceIn(0f, 1f)
@@ -2106,7 +2133,12 @@ class SongIqEngine(
         } else {
             rawMultibandAmt
         }
-        val chosenTransientPunchAmt = if (canMultibandGlue) smoothValue(currentProfile.transientPunchAmount, balancedDynamics.transientPunchAmt).coerceIn(0f, 1f) else currentProfile.transientPunchAmount
+        val chosenTransientPunchAmt = if (canMultibandGlue) {
+            (smoothValue(currentProfile.transientPunchAmount, balancedDynamics.transientPunchAmt) + bassDrumWeightDelta * 0.22f)
+                .coerceIn(0f, 1f)
+        } else {
+            currentProfile.transientPunchAmount
+        }
 
         // Stage 2B: Intelligent True-Peak Limiter AI Controller (DynamicsProcessing.Limiter mastery)
         val limiterAiDecision = PresetLibraryAiIntelligence.evaluateTruePeakLimiterAi(
@@ -2365,6 +2397,46 @@ class SongIqEngine(
             allGenreMatch != null -> allGenreMatch.recommendedSeparationMode
             else -> unified1B.recommendedSeparationMode
         }
+        val baseRecommendedSepStrength = when {
+            appCategory1B == AbsoluteSoundManifold1B.AppAcousticCategory.PODCAST_SPEECH ||
+                liveSongClassification.songType == PresetLibraryAiIntelligence.SongType.SPEECH_PODCAST ||
+                allGenreMatch?.genreFamily == AllGenreMusicManifold100M.MusicGenreFamily.PODCAST_GAMING_SPEECH ->
+                0.72f
+            allGenreMatch?.genreFamily == AllGenreMusicManifold100M.MusicGenreFamily.ACOUSTIC_CLASSICAL_JAZZ ||
+                allGenreMatch?.genreFamily == AllGenreMusicManifold100M.MusicGenreFamily.INDIAN_CLASSICAL_GHAZAL ||
+                allGenreMatch?.genreFamily == AllGenreMusicManifold100M.MusicGenreFamily.JAZZ_SOUL ||
+                allGenreMatch?.genreFamily == AllGenreMusicManifold100M.MusicGenreFamily.LOFI_AMBIENT ||
+                liveSongClassification.songType == PresetLibraryAiIntelligence.SongType.CLASSICAL_ORCHESTRAL ||
+                liveSongClassification.songType == PresetLibraryAiIntelligence.SongType.JAZZ_BLUES_SOUL ||
+                liveSongClassification.songType == PresetLibraryAiIntelligence.SongType.ACOUSTIC_BALLAD_CHILL ->
+                (0.95f + melodyAirWeightDelta * 0.20f).coerceIn(0.85f, 1.05f)
+            pahariMatch != null ||
+                resolvedRecommendedSepMode == com.example.model.SoundSeparationMode.PAHARI_FOLK ||
+                resolvedRecommendedSepMode == com.example.model.SoundSeparationMode.ELECTRONIC_EDM ||
+                resolvedRecommendedSepMode == com.example.model.SoundSeparationMode.ROCK_LIVE ||
+                resolvedRecommendedSepMode == com.example.model.SoundSeparationMode.CINEMA_SPATIAL ->
+                (1.18f + melodyAirWeightDelta * 0.25f).coerceIn(1.05f, 1.30f)
+            else ->
+                (1.12f + melodyAirWeightDelta * 0.25f).coerceIn(1.05f, 1.30f)
+        }
+        val isBtRoute = effectiveTarget == AudioTarget.BLUETOOTH ||
+            resolvedKind == ConnectedOutputKind.BLUETOOTH_SPEAKER ||
+            resolvedKind == ConnectedOutputKind.BLUETOOTH_HEADPHONES
+        val isVideoOrReelsPkg = appCategory1B == AbsoluteSoundManifold1B.AppAcousticCategory.VIDEO_YOUTUBE ||
+            track.packageName.contains("instagram", ignoreCase = true) ||
+            track.packageName.contains("tiktok", ignoreCase = true) ||
+            track.packageName.contains("snapchat", ignoreCase = true)
+        var cappedSepStrength = baseRecommendedSepStrength
+        if (effectiveTarget == AudioTarget.PHONE_SPEAKER || resolvedKind == ConnectedOutputKind.PHONE_SPEAKER) {
+            cappedSepStrength = cappedSepStrength.coerceAtMost(1.15f)
+        }
+        if (isBtRoute && isVideoOrReelsPkg) {
+            cappedSepStrength = cappedSepStrength.coerceAtMost(1.00f)
+        }
+        if (dolbySynergyActive) {
+            cappedSepStrength = cappedSepStrength.coerceAtMost(0.90f)
+        }
+        val resolvedRecommendedSepStrength = ((cappedSepStrength.coerceIn(0.65f, 1.30f) * 100f).roundToInt() / 100f)
 
         return AdaptationResult(
             bands = matchedBandList,
@@ -2423,6 +2495,7 @@ class SongIqEngine(
             allGenreFamily = allGenreMatch?.genreFamily,
             allGenrePresetId100M = allGenreMatch?.presetId100M,
             recommendedSeparationMode = resolvedRecommendedSepMode,
+            recommendedSeparationStrength = resolvedRecommendedSepStrength,
             matchedPresetId = matchedPresetDecision?.id ?: fallbackCatalogPresetId,
             detectedSongType = liveSongClassification.songType,
             detectedSection = liveSongClassification.section,

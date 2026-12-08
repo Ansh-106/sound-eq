@@ -96,7 +96,6 @@ object StudioEqPipeline {
         StudioAudioRuntime.getPahariManifold100M(appContext).ensureInitialized()
         StudioAudioRuntime.getAllGenreManifold100M(appContext).ensureInitialized()
         StudioAudioRuntime.getAbsoluteManifold1B(appContext).ensureInitialized()
-        StudioAudioRuntime.getCoreDspEngine(appContext).ensureInitialized()
         refreshSnapshotFromRuntime()
     }
 

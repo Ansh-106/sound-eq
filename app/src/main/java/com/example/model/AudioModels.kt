@@ -730,7 +730,8 @@ data class DeviceProfile(
     val peqBands: List<PeqBand> = EqBandHelper.defaultPeqBandsFrom(bands),
     val soundSeparationEnabled: Boolean = true,
     val soundSeparationMode: SoundSeparationMode = SoundSeparationMode.AUTO_AI,
-    val resolvedAutoSeparationMode: SoundSeparationMode = SoundSeparationMode.PAHARI_FOLK
+    val resolvedAutoSeparationMode: SoundSeparationMode = SoundSeparationMode.PAHARI_FOLK,
+    val soundSeparationStrength: Float = 1.0f
 ) {
     val effectiveSoundSeparationMode: SoundSeparationMode
         get() = if (soundSeparationMode == SoundSeparationMode.AUTO_AI) {
@@ -1108,6 +1109,8 @@ data class StudioEqUiState(
     val soundSeparationMode: SoundSeparationMode = SoundSeparationMode.AUTO_AI,
     val effectiveSoundSeparationMode: SoundSeparationMode = SoundSeparationMode.PAHARI_FOLK,
     val userOverrodeSoundSeparationMode: Boolean = false,
+    val soundSeparationStrength: Float = 1.0f,
+    val userOverrodeSoundSeparationStrength: Boolean = false,
     val activeMusicGenreLabel: String = "Multi-Genre AI",
     val dspSource: DspSource = DspSource.INDUSTRY_DSP,
     val activeMatchedPresetTitle: String? = null,

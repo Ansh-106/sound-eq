@@ -72,14 +72,6 @@ class StudioAudioService : Service() {
     private var isDeviceCallbackRegistered: Boolean = false
     private var isDolbyObserverRegistered: Boolean = false
     private var spatializerStateListener: Any? = null
-    private var lastDolbyPollMs: Long = 0L
-    private val dolbyPollInFlight = AtomicBoolean(false)
-    private val dolbyPollExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "StudioDolbyPoll").apply {
-            isDaemon = true
-            priority = Thread.MIN_PRIORITY
-        }
-    }
 
     private val dolbySettingsObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
@@ -162,24 +154,7 @@ class StudioAudioService : Service() {
             val musicActive = audioManager?.isMusicActive == true
             val heldActive = StudioAudioRuntime.evaluateQuietPassageHold(musicActive)
             evaluateTelemetryState(heldActive)
-            val nowMs = android.os.SystemClock.uptimeMillis()
-            if (nowMs - lastDolbyPollMs >= DOLBY_POLL_INTERVAL_MS &&
-                dolbyPollInFlight.compareAndSet(false, true)
-            ) {
-                lastDolbyPollMs = nowMs
-                runCatching {
-                    dolbyPollExecutor.execute {
-                        try {
-                            StudioAudioRuntime.refreshDolbyAtmosState(applicationContext)
-                        } finally {
-                            dolbyPollInFlight.set(false)
-                        }
-                    }
-                }.onFailure {
-                    dolbyPollInFlight.set(false)
-                }
-            }
-            val nextDelayMs = if (!heldActive && !StudioAudioRuntime.isUiForeground.value) {
+            val nextDelayMs = if (!heldActive) {
                 IDLE_BACKGROUND_POLL_INTERVAL_MS
             } else {
                 ACTIVE_POLL_INTERVAL_MS
@@ -324,7 +299,6 @@ class StudioAudioService : Service() {
         telemetryMonitor?.stopAndRelease()
         telemetryMonitor = null
         unregisterSystemCallbacks()
-        runCatching { dolbyPollExecutor.shutdownNow() }
         StudioAudioRuntime.updateServiceRunning(false)
         StudioAudioRuntime.clearLiveMeters()
         if (!StudioAudioRuntime.isUiForeground.value) {

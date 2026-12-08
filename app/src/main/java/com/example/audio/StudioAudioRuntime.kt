@@ -453,10 +453,20 @@ object StudioAudioRuntime {
     @Synchronized
     fun getCoreDspEngine(context: Context): CoreTenBandDspEngine {
         val existing = coreDspEngineInstance
-        if (existing != null) return existing
+        if (existing != null) {
+            existing.ensureInitialized()
+            _coreDspMappedBytes.value = existing.mappedTableBytes
+            return existing
+        }
         val dir = File(context.applicationContext.filesDir, "dsp_banks")
-        return CoreTenBandDspEngine(dir).also { coreDspEngineInstance = it }
+        return CoreTenBandDspEngine(dir).also {
+            it.ensureInitialized()
+            _coreDspMappedBytes.value = it.mappedTableBytes
+            coreDspEngineInstance = it
+        }
     }
+
+    internal fun isCoreDspEngineInitializedForTest(): Boolean = coreDspEngineInstance != null
 
     fun syncCoreDspEngine(
         profile: DeviceProfile,
@@ -515,12 +525,6 @@ object StudioAudioRuntime {
             audioSessionId = audioSessionId,
             masterX = mx,
             masterY = my,
-            lockedNodes = activeLockedFlowNodes
-        )
-        syncCoreDspEngine(
-            profile = profile,
-            bypass = bypass,
-            masterOverride = SpeakerCoordinate(mx, my),
             lockedNodes = activeLockedFlowNodes
         )
         _isHardwareDspAttached.value = hardwareDsp.isAttached

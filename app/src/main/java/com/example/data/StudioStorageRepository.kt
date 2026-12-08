@@ -66,6 +66,8 @@ class StudioStorageRepository(private val rootDir: File) {
         val soundSeparationEnabled: Boolean = true,
         val soundSeparationMode: SoundSeparationMode = SoundSeparationMode.AUTO_AI,
         val userOverrodeSoundSeparationMode: Boolean = false,
+        val soundSeparationStrength: Float = 1.0f,
+        val userOverrodeSoundSeparationStrength: Boolean = false,
         val aiAutoEqEnabled: Boolean = true,
         val autoTuneEnabled: Boolean = true,
         val clippingGuard: Boolean = true,
@@ -283,6 +285,8 @@ class StudioStorageRepository(private val rootDir: File) {
                 soundSeparationEnabled = o.optBoolean("soundSeparationEnabled", true),
                 soundSeparationMode = SoundSeparationMode.fromId(o.optString("soundSeparationMode", SoundSeparationMode.AUTO_AI.id)),
                 userOverrodeSoundSeparationMode = o.optBoolean("userOverrodeSoundSeparationMode", false),
+                soundSeparationStrength = safeFloat(o.optDouble("soundSeparationStrength", 1.0), 1.0f).coerceIn(0.50f, 1.35f),
+                userOverrodeSoundSeparationStrength = o.optBoolean("userOverrodeSoundSeparationStrength", false),
                 aiAutoEqEnabled = o.optBoolean("aiAutoEqEnabled", true),
                 autoTuneEnabled = o.optBoolean("autoTuneEnabled", true),
                 clippingGuard = o.optBoolean("clippingGuard", true),
@@ -401,6 +405,8 @@ class StudioStorageRepository(private val rootDir: File) {
             put("soundSeparationEnabled", settings.soundSeparationEnabled)
             put("soundSeparationMode", settings.soundSeparationMode.id)
             put("userOverrodeSoundSeparationMode", settings.userOverrodeSoundSeparationMode)
+            put("soundSeparationStrength", settings.soundSeparationStrength.coerceIn(0.50f, 1.35f).toDouble())
+            put("userOverrodeSoundSeparationStrength", settings.userOverrodeSoundSeparationStrength)
             put("aiAutoEqEnabled", settings.aiAutoEqEnabled)
             put("autoTuneEnabled", settings.autoTuneEnabled)
             put("clippingGuard", settings.clippingGuard)
@@ -675,6 +681,7 @@ class StudioStorageRepository(private val rootDir: File) {
         put("soundSeparationEnabled", p.soundSeparationEnabled)
         put("soundSeparationMode", p.soundSeparationMode.id)
         put("resolvedAutoSeparationMode", p.resolvedAutoSeparationMode.id)
+        put("soundSeparationStrength", p.soundSeparationStrength.coerceIn(0.50f, 1.35f).toDouble())
     }
 
     private fun jsonToDeviceProfile(o: JSONObject, fallback: DeviceProfile): DeviceProfile {
@@ -748,7 +755,8 @@ class StudioStorageRepository(private val rootDir: File) {
             peqBands = loadedPeqBands,
             soundSeparationEnabled = o.optBoolean("soundSeparationEnabled", fallback.soundSeparationEnabled),
             soundSeparationMode = SoundSeparationMode.fromId(o.optString("soundSeparationMode", fallback.soundSeparationMode.id)),
-            resolvedAutoSeparationMode = SoundSeparationMode.fromId(o.optString("resolvedAutoSeparationMode", fallback.resolvedAutoSeparationMode.id))
+            resolvedAutoSeparationMode = SoundSeparationMode.fromId(o.optString("resolvedAutoSeparationMode", fallback.resolvedAutoSeparationMode.id)),
+            soundSeparationStrength = safeFloat(o.optDouble("soundSeparationStrength", fallback.soundSeparationStrength.toDouble()), fallback.soundSeparationStrength).coerceIn(0.50f, 1.35f)
         )
     }
 

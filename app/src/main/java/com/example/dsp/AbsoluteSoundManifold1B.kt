@@ -159,7 +159,10 @@ class AbsoluteSoundManifold1B(
         currentPreampDb: Float = -1.0f,
         trackTitle: String = "",
         trackArtist: String = "",
-        musicVolumeRatio: Float = 0.60f
+        musicVolumeRatio: Float = 0.60f,
+        precomputedPahariMatch: PahariMusicManifold100M.PahariManifoldMatch? = null,
+        precomputedAllGenreMatch: AllGenreMusicManifold100M.AllGenreManifoldResult? = null,
+        hasPrecomputedGenreMatches: Boolean = false
     ): AbsoluteSoundVector1B {
         ensureInitialized()
         val rdr = reader ?: return fallbackVector(
@@ -297,7 +300,9 @@ class AbsoluteSoundManifold1B(
             DeviceCategory100M.TWS_EARBUDS -> com.example.model.AudioTarget.BLUETOOTH
             DeviceCategory100M.OVER_EAR_IEM -> com.example.model.AudioTarget.WIRED_USB
         }
-        val pahariMatch = if (appCategory == AppAcousticCategory.MUSIC) {
+        val pahariMatch = if (hasPrecomputedGenreMatches) {
+            if (appCategory == AppAcousticCategory.MUSIC) precomputedPahariMatch else null
+        } else if (appCategory == AppAcousticCategory.MUSIC) {
             pahariManifold.matchTrackIfPahari(
                 trackTitle = trackTitle,
                 artist = trackArtist,
@@ -308,7 +313,9 @@ class AbsoluteSoundManifold1B(
         } else {
             null
         }
-        val allGenreMatch = if (pahariMatch == null) {
+        val allGenreMatch = if (hasPrecomputedGenreMatches) {
+            if (pahariMatch == null) precomputedAllGenreMatch else null
+        } else if (pahariMatch == null) {
             allGenreManifold.resolveGenreManifold(
                 title = trackTitle,
                 artist = trackArtist,

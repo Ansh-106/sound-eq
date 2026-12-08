@@ -290,6 +290,10 @@ class ExampleRobolectricTest {
 
         // 3. Working Smart Auto while FLOW is Manual-Locked -> preserves locked [CUSTOM ROUTE]
         vm.unlockDspManualOverrides()
+        assertFalse("Unlock All must also unlock [FLOW]", vm.uiState.value.userOverrodeFlowMap)
+        assertTrue("Unlock All must also clear lockedFlowNodes", vm.uiState.value.lockedFlowNodes.isEmpty())
+        vm.toggleCustomRouteNode("SL")
+        val lockedBtRoute = vm.uiState.value.profile.customRoute
         vm.resetFlat()
         assertTrue(vm.uiState.value.profile.bands.all { it == 0.0f })
         StudioAudioRuntime.updateTrack(MediaTrackInfo(title = "Club Bass Drop", artist = "DJ Test", isPlaying = true))
@@ -301,7 +305,7 @@ class ExampleRobolectricTest {
             "Smart Auto must compute active non-flat EQ curve",
             vm.uiState.value.profile.bands.any { it != 0.0f }
         )
-        assertEquals("Locked FLOW [CUSTOM ROUTE] must not snap back during Smart Auto", btRoute, vm.uiState.value.profile.customRoute)
+        assertEquals("Locked FLOW [CUSTOM ROUTE] must not snap back during Smart Auto", lockedBtRoute, vm.uiState.value.profile.customRoute)
         assertEquals("AudioTarget must never be hijacked by Smart Auto", AudioTarget.BLUETOOTH, vm.uiState.value.activeTarget)
         assertTrue("Smart Auto preamp must stay clamped -2.0..0.0 dB", vm.uiState.value.profile.preampDb in -2.0f..0.0f)
 

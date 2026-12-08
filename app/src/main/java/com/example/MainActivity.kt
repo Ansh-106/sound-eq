@@ -786,6 +786,7 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                                 onLiveMasterPositionTick = viewModel::publishCanvasMasterOrbitPosition,
                                 onToggleSoundSeparation = viewModel::setSoundSeparationEnabled,
                                 onSelectSoundSeparationMode = viewModel::setSoundSeparationMode,
+                                onSetSoundSeparationStrength = viewModel::setSoundSeparationStrength,
                                 onToggleAiSoundSeparation = viewModel::setSectionAiSoundSeparation,
                                 onUnlockSoundSeparation = viewModel::unlockSoundSeparationOverride,
                                 isLandscape = isLandscape

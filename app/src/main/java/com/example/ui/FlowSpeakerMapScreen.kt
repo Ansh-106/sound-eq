@@ -77,10 +77,12 @@ import java.util.Locale
 import kotlin.math.abs
 
 private val FLOW_SEP_TAG_LABELS = listOf(
-    "VOCAL -> C",
-    "BASS -> SUB",
-    "INST -> L/R",
-    "AIR -> SL/SR"
+    "Z1 SUB -> SUB",
+    "Z2 KICK -> SUB",
+    "Z3 VOCAL -> C",
+    "Z4 INST -> L/R",
+    "Z5 PERC -> SL/SR",
+    "Z6 AIR -> BL/BR"
 )
 
 /**
@@ -114,6 +116,7 @@ fun FlowSpeakerMapScreen(
     onLiveMasterPositionTick: (Float, Float) -> Unit = { _, _ -> },
     onToggleSoundSeparation: (Boolean) -> Unit = {},
     onSelectSoundSeparationMode: (SoundSeparationMode) -> Unit = {},
+    onSetSoundSeparationStrength: (Float) -> Unit = {},
     onToggleAiSoundSeparation: (Boolean) -> Unit = {},
     onUnlockSoundSeparation: () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -267,11 +270,11 @@ fun FlowSpeakerMapScreen(
                     subtitle = if (state.soundSeparationEnabled) {
                         activeSummary
                     } else {
-                        "4-zone multi-band stem separation disabled"
+                        "6-zone multi-band stem separation disabled"
                     },
                     masterAiEnabled = state.aiAccessEnabled,
                     sectionAiEnabled = state.aiSoundSeparationEnabled,
-                    manualLocked = state.userOverrodeSoundSeparationMode,
+                    manualLocked = state.userOverrodeSoundSeparationMode || state.userOverrodeSoundSeparationStrength,
                     onToggleSectionAi = onToggleAiSoundSeparation,
                     onUnlockForAi = onUnlockSoundSeparation
                 )
@@ -283,9 +286,9 @@ fun FlowSpeakerMapScreen(
                 ) {
                     Text(
                         text = if (state.soundSeparationEnabled) {
-                            "Enable 4-Zone Spatial Stem Separation"
+                            "Enable 6-Zone Spatial Stem Separation"
                         } else {
-                            "4-Zone Spatial Stem Separation: OFF"
+                            "6-Zone Spatial Stem Separation: OFF"
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -346,6 +349,128 @@ fun FlowSpeakerMapScreen(
                                 .testTag("flow_sep_mode_${mode.id}")
                         )
                     }
+                }
+
+                val aiDrivingStrength = state.aiAccessEnabled &&
+                    state.aiSoundSeparationEnabled &&
+                    !state.userOverrodeSoundSeparationStrength
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("flow_sep_strength_block"),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Separation Strength",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                            if (aiDrivingStrength && state.soundSeparationEnabled) {
+                                Surface(
+                                    shape = RoundedCornerShape(5.dp),
+                                    color = emeraldColor.copy(alpha = 0.14f),
+                                    border = BorderStroke(0.5.dp, emeraldColor),
+                                    modifier = Modifier.testTag("flow_sep_strength_ai_badge")
+                                ) {
+                                    Text(
+                                        text = "AI",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = emeraldColor,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            } else if (state.userOverrodeSoundSeparationStrength && state.soundSeparationEnabled) {
+                                Surface(
+                                    shape = RoundedCornerShape(5.dp),
+                                    color = primaryContainer,
+                                    border = BorderStroke(0.5.dp, primaryColor),
+                                    modifier = Modifier.testTag("flow_sep_strength_manual_badge")
+                                ) {
+                                    Text(
+                                        text = "LOCKED",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = primaryColor,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = String.format(Locale.US, "%.2fx", state.soundSeparationStrength),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (state.soundSeparationEnabled) primaryColor else mutedColor,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.testTag("flow_sep_strength_value")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val strengthPresets = listOf(
+                            Triple("Natural 0.75x", 0.75f, "flow_sep_strength_natural"),
+                            Triple("Studio 1.00x", 1.00f, "flow_sep_strength_studio"),
+                            Triple("Ultra 1.30x", 1.30f, "flow_sep_strength_ultra")
+                        )
+                        strengthPresets.forEach { (chipLabel, targetVal, tag) ->
+                            val isSelected = abs(state.soundSeparationStrength - targetVal) < 0.03f
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = { onSetSoundSeparationStrength(targetVal) },
+                                enabled = state.soundSeparationEnabled,
+                                label = {
+                                    Text(
+                                        text = chipLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                border = BorderStroke(
+                                    0.5.dp,
+                                    if (isSelected) primaryColor else borderColor
+                                ),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = MaterialTheme.colorScheme.surface,
+                                    labelColor = mutedColor,
+                                    selectedContainerColor = primaryContainer,
+                                    selectedLabelColor = primaryColor
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag(tag)
+                            )
+                        }
+                    }
+
+                    Slider(
+                        value = state.soundSeparationStrength.coerceIn(0.50f, 1.35f),
+                        onValueChange = { onSetSoundSeparationStrength(it) },
+                        valueRange = 0.50f..1.35f,
+                        enabled = state.soundSeparationEnabled,
+                        colors = matteSliderColors,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("flow_sep_strength_slider")
+                    )
                 }
 
                 LiveSoundObjectsStrip(
@@ -1095,16 +1220,19 @@ private fun FlowTopTelemetryBar(
                 }
             }
             HorizontalDivider(thickness = 0.5.dp, color = borderColor)
-            Row(
+            LazyRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 10.dp, vertical = 6.dp)
                     .testTag("flow_sound_separation_tags"),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val tagColor = if (soundSeparationEnabled) primaryColor else mutedColor.copy(alpha = 0.55f)
-                FLOW_SEP_TAG_LABELS.forEach { tag ->
+                items(
+                    items = FLOW_SEP_TAG_LABELS,
+                    key = { it }
+                ) { tag ->
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (soundSeparationEnabled) 0.7f else 0.35f),
                         shape = RoundedCornerShape(6.dp),
