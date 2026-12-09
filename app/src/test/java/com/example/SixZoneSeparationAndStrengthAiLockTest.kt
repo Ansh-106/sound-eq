@@ -294,15 +294,16 @@ class SixZoneSeparationAndStrengthAiLockTest {
         vm.setAiSoundSeparationStrengthEnabled(true)
         vm.unlockSoundSeparationOverride()
 
-        // Manually seed 1.10x, unlock strength, then turn ONLY Separation Strength AI OFF
+        // Manually seed 1.10x, turn ONLY Separation Strength AI OFF, then unlock strength
+        // (prevents an async generateSongIqEq job from running with strength AI still ON and mutating 1.10f)
         vm.setSoundSeparationStrength(1.10f)
+        vm.setAiSoundSeparationStrengthEnabled(false)
         vm.unlockSoundSeparationStrengthOverride()
         assertFalse(vm.uiState.value.userOverrodeSoundSeparationStrength)
         assertFalse(vm.uiState.value.userOverrodeSoundSeparationMode)
-
-        vm.setAiSoundSeparationStrengthEnabled(false)
         assertFalse(vm.uiState.value.aiSoundSeparationStrengthEnabled)
         assertTrue("Parent Sound Separation AI must stay ON", vm.uiState.value.aiSoundSeparationEnabled)
+        assertEquals(1.10f, vm.uiState.value.profile.soundSeparationStrength, 0.001f)
 
         val songIq = SongIqEngine(CentroidBankEngine(app.filesDir))
         val edmWithStrengthAiOff = songIq.synthesizeForTrack(

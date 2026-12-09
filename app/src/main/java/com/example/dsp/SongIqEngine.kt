@@ -2503,7 +2503,7 @@ class SongIqEngine(
         val resolvedRecommendedSepStrength = if (canSoundSeparationStrength) {
             ((cappedSepStrength.coerceIn(0.65f, 1.30f) * 100f).roundToInt() / 100f)
         } else {
-            currentProfile.soundSeparationStrength.coerceIn(0.50f, 1.35f)
+            currentProfile.soundSeparationStrength
         }
 
         return AdaptationResult(

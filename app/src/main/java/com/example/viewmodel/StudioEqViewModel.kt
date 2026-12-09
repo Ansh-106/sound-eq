@@ -1178,6 +1178,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setSectionAiSoundSeparation(enabled: Boolean) {
+        if (!enabled) {
+            cancelAiGeneration()
+        }
         _uiState.update {
             it.copy(
                 aiSoundSeparationEnabled = enabled,
@@ -1192,6 +1195,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setAiSoundSeparationStrengthEnabled(enabled: Boolean) {
+        if (!enabled) {
+            cancelAiGeneration()
+        }
         _uiState.update {
             it.copy(
                 aiSoundSeparationStrengthEnabled = enabled,
@@ -2553,6 +2559,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setSoundSeparationStrength(strength: Float) {
+        cancelAiGeneration()
         val clamped = (((if (strength.isFinite()) strength else 1.0f).coerceIn(0.50f, 1.35f) * 100f).roundToInt() / 100f)
         for (target in AudioTarget.entries) {
             val existing = deviceMemory[target] ?: DeviceProfile.defaultFor(target)
