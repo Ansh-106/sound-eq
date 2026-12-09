@@ -953,7 +953,7 @@ object StudioAudioRuntime {
                 appCtx,
                 receiver,
                 filter,
-                ContextCompat.RECEIVER_EXPORTED
+                ContextCompat.RECEIVER_NOT_EXPORTED
             )
             isDeviceMonitorRegistered = true
         }

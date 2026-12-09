@@ -83,6 +83,9 @@ class StudioAudioService : Service() {
                 Intent.ACTION_SCREEN_ON -> onScreenStateChanged(true)
                 AudioManager.ACTION_AUDIO_BECOMING_NOISY,
                 AudioManager.ACTION_HEADSET_PLUG -> if (!StudioAudioRuntime.isDeviceMonitorActive()) refreshDetectedAudioOutput()
+                StudioAudioRuntime.ACTION_VOLUME_CHANGED -> if (!StudioAudioRuntime.isDeviceMonitorActive()) {
+                    StudioAudioRuntime.handleSystemVolumeChanged(applicationContext)
+                }
             }
         }
     }
@@ -95,10 +98,6 @@ class StudioAudioService : Service() {
     private val audioEffectSessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
-            if (action == StudioAudioRuntime.ACTION_VOLUME_CHANGED) {
-                StudioAudioRuntime.handleSystemVolumeChanged(applicationContext)
-                return
-            }
             val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, AudioEffect.ERROR)
             if (sessionId <= 0) return
 
@@ -383,6 +382,9 @@ class StudioAudioService : Service() {
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
                 addAction(AudioManager.ACTION_HEADSET_PLUG)
+                if (!StudioAudioRuntime.isDeviceMonitorActive()) {
+                    addAction(StudioAudioRuntime.ACTION_VOLUME_CHANGED)
+                }
             }
             ContextCompat.registerReceiver(
                 this,
@@ -397,9 +399,6 @@ class StudioAudioService : Service() {
             val sessionFilter = IntentFilter().apply {
                 addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
                 addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
-                if (!StudioAudioRuntime.isDeviceMonitorActive()) {
-                    addAction(StudioAudioRuntime.ACTION_VOLUME_CHANGED)
-                }
             }
             // Third-party media players broadcast open/close audio effect sessions across processes
             ContextCompat.registerReceiver(

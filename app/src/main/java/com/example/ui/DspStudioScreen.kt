@@ -178,15 +178,15 @@ fun DspStudioScreen(
             restore = { id -> DspSubTab.entries.firstOrNull { it.id == id } ?: DspSubTab.RACK }
         )
     ) { mutableStateOf(DspSubTab.RACK) }
-    var quickControlsExpanded by remember { mutableStateOf(true) }
-    var showSaveDialog by remember { mutableStateOf(false) }
-    var presetNameInput by remember { mutableStateOf("") }
+    var quickControlsExpanded by rememberSaveable { mutableStateOf(true) }
+    var showSaveDialog by rememberSaveable { mutableStateOf(false) }
+    var presetNameInput by rememberSaveable { mutableStateOf("") }
     var presetPendingDelete by remember { mutableStateOf<StudioPreset?>(null) }
     var presetCategoryFilter by rememberSaveable { mutableStateOf("All") }
     var presetSearchQuery by rememberSaveable { mutableStateOf("") }
     var allViewLimit by rememberSaveable { mutableIntStateOf(24) }
-    var isPresetArrangeMode by remember { mutableStateOf(false) }
-    var focusedArrangePresetId by remember { mutableStateOf<String?>(null) }
+    var isPresetArrangeMode by rememberSaveable { mutableStateOf(false) }
+    var focusedArrangePresetId by rememberSaveable { mutableStateOf<String?>(null) }
 
     BackHandler(enabled = isPresetArrangeMode) {
         isPresetArrangeMode = false

@@ -740,18 +740,18 @@ class HardwareDspController {
             decodedMovieContextActive = false
             return
         }
-        decodedVocalCenterWeight = decoder.liveVocalCenterWeight.coerceIn(0f, 1f)
-        decodedKickDholSubWeight = decoder.liveKickDholSubWeight.coerceIn(0f, 1f)
-        decodedBansuriMelodyWeight = decoder.liveBansuriMelodyWeight.coerceIn(0f, 1f)
-        decodedBansuriPanBiasLr = decoder.liveBansuriPanBiasLr.coerceIn(-1f, 1f)
-        decodedPercussionAirWeight = decoder.livePercussionAirWeight.coerceIn(0f, 1f)
-        decodedPadsHarmoniumWeight = decoder.livePadsHarmoniumWeight.coerceIn(0f, 1f)
-        decodedPolyphonicDensity = decoder.livePolyphonicDensity.coerceIn(0f, 1f)
-        decodedPercussionPanBiasLr = decoder.livePercussionPanBiasLr.coerceIn(-1f, 1f)
-        decodedPadsPanBiasLr = decoder.livePadsPanBiasLr.coerceIn(-1f, 1f)
-        decodedSubBass808Weight = decoder.liveSubBass808Weight.coerceIn(0f, 1f)
-        decodedBassDrumKickWeight = decoder.liveBassDrumKickWeight.coerceIn(0f, 1f)
-        decodedSnareClapWeight = decoder.liveSnareClapWeight.coerceIn(0f, 1f)
+        decodedVocalCenterWeight = sanitizeFloat(decoder.liveVocalCenterWeight, 0f).coerceIn(0f, 1f)
+        decodedKickDholSubWeight = sanitizeFloat(decoder.liveKickDholSubWeight, 0f).coerceIn(0f, 1f)
+        decodedBansuriMelodyWeight = sanitizeFloat(decoder.liveBansuriMelodyWeight, 0f).coerceIn(0f, 1f)
+        decodedBansuriPanBiasLr = sanitizeFloat(decoder.liveBansuriPanBiasLr, 0f).coerceIn(-1f, 1f)
+        decodedPercussionAirWeight = sanitizeFloat(decoder.livePercussionAirWeight, 0f).coerceIn(0f, 1f)
+        decodedPadsHarmoniumWeight = sanitizeFloat(decoder.livePadsHarmoniumWeight, 0f).coerceIn(0f, 1f)
+        decodedPolyphonicDensity = sanitizeFloat(decoder.livePolyphonicDensity, 0f).coerceIn(0f, 1f)
+        decodedPercussionPanBiasLr = sanitizeFloat(decoder.livePercussionPanBiasLr, 0f).coerceIn(-1f, 1f)
+        decodedPadsPanBiasLr = sanitizeFloat(decoder.livePadsPanBiasLr, 0f).coerceIn(-1f, 1f)
+        decodedSubBass808Weight = sanitizeFloat(decoder.liveSubBass808Weight, 0f).coerceIn(0f, 1f)
+        decodedBassDrumKickWeight = sanitizeFloat(decoder.liveBassDrumKickWeight, 0f).coerceIn(0f, 1f)
+        decodedSnareClapWeight = sanitizeFloat(decoder.liveSnareClapWeight, 0f).coerceIn(0f, 1f)
         decodedMovieContextActive = decoder.isMovieContextActive
     }
 
@@ -783,15 +783,15 @@ class HardwareDspController {
         padsPanBiasLr: Float = decodedPadsPanBiasLr,
         movieContextActive: Boolean = decodedMovieContextActive
     ) {
-        decodedPolyphonicDensity = polyphonicDensity.coerceIn(0f, 1f)
-        decodedBansuriMelodyWeight = melodyWeight.coerceIn(0f, 1f)
-        decodedPercussionAirWeight = percussionWeight.coerceIn(0f, 1f)
-        decodedPadsHarmoniumWeight = padsWeight.coerceIn(0f, 1f)
-        decodedVocalCenterWeight = vocalWeight.coerceIn(0f, 1f)
-        decodedKickDholSubWeight = kickWeight.coerceIn(0f, 1f)
-        decodedBansuriPanBiasLr = melodyPanBiasLr.coerceIn(-1f, 1f)
-        decodedPercussionPanBiasLr = percussionPanBiasLr.coerceIn(-1f, 1f)
-        decodedPadsPanBiasLr = padsPanBiasLr.coerceIn(-1f, 1f)
+        decodedPolyphonicDensity = sanitizeFloat(polyphonicDensity, 0f).coerceIn(0f, 1f)
+        decodedBansuriMelodyWeight = sanitizeFloat(melodyWeight, 0f).coerceIn(0f, 1f)
+        decodedPercussionAirWeight = sanitizeFloat(percussionWeight, 0f).coerceIn(0f, 1f)
+        decodedPadsHarmoniumWeight = sanitizeFloat(padsWeight, 0f).coerceIn(0f, 1f)
+        decodedVocalCenterWeight = sanitizeFloat(vocalWeight, 0f).coerceIn(0f, 1f)
+        decodedKickDholSubWeight = sanitizeFloat(kickWeight, 0f).coerceIn(0f, 1f)
+        decodedBansuriPanBiasLr = sanitizeFloat(melodyPanBiasLr, 0f).coerceIn(-1f, 1f)
+        decodedPercussionPanBiasLr = sanitizeFloat(percussionPanBiasLr, 0f).coerceIn(-1f, 1f)
+        decodedPadsPanBiasLr = sanitizeFloat(padsPanBiasLr, 0f).coerceIn(-1f, 1f)
         decodedMovieContextActive = movieContextActive
     }
 

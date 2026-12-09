@@ -78,8 +78,8 @@ jobs:
 
       - name: Ensure local .env file exists for Secrets Gradle Plugin
         run: |
-          if [ ! -f .env ] && [ -f .env.example ]; then
-            cp .env.example .env
+          if [ -f .env.example ]; then
+            cp -n .env.example .env || true
           fi
 
       - name: Assemble Debug & Release APKs

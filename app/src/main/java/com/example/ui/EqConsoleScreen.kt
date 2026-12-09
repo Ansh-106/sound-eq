@@ -161,7 +161,7 @@ fun EqConsoleScreen(
     val primaryColor = MaterialTheme.colorScheme.primary
     val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
     var eqSearchExpanded by rememberSaveable { mutableStateOf(false) }
-    var deviceTypePickerExpanded by remember { mutableStateOf(false) }
+    var deviceTypePickerExpanded by rememberSaveable { mutableStateOf(false) }
 
     val bandGainCallbacks = remember(onSetBandGain) {
         Array(10) { idx -> { g: Float -> onSetBandGain(idx, g) } }
@@ -1661,7 +1661,8 @@ private fun EqRtaOverlayCanvas(
         val maxBarH = (size.height - padBottom * 2f).coerceAtLeast(1f)
 
         for (i in 0 until count) {
-            val mag = rtaBins.getOrElse(i) { 0f }.coerceIn(0f, 1f)
+            val rawMag = rtaBins.getOrElse(i) { 0f }
+            val mag = if (rawMag.isFinite()) rawMag.coerceIn(0f, 1f) else 0f
             if (mag <= 0.01f) continue
             val barH = mag * maxBarH
             val left = i * cellW + (cellW - barW) * 0.5f
@@ -1733,7 +1734,8 @@ private fun EqSplineCurveCanvas(
         )
 
         for (i in 0 until count) {
-            val g = bands.getOrElse(i) { 0f }.coerceIn(-12f, 12f)
+            val rawG = bands.getOrElse(i) { 0f }
+            val g = if (rawG.isFinite()) rawG.coerceIn(-12f, 12f) else 0f
             xsScratch[i] = colW * (i + 0.5f)
             ysScratch[i] = midY - (g / 12f) * (usableH * 0.5f)
         }
@@ -1822,7 +1824,9 @@ private fun VerticalEqFader(
                     detectTapGestures(
                         onDoubleTap = { onDoubleTapReset() },
                         onTap = { offset ->
-                            val norm = 1f - (offset.y / trackHeightPx).coerceIn(0f, 1f)
+                            val safeH = trackHeightPx.coerceAtLeast(1f)
+                            val rawNorm = 1f - (offset.y / safeH)
+                            val norm = if (rawNorm.isFinite()) rawNorm.coerceIn(0f, 1f) else 0.5f
                             val db = ((norm * 24f - 12f) * 2f).roundToInt() / 2f
                             onGainChange(db)
                         }
@@ -1831,7 +1835,9 @@ private fun VerticalEqFader(
                 .pointerInput(bandIndex, testTagPrefix) {
                     detectVerticalDragGestures { change, _ ->
                         change.consume()
-                        val norm = 1f - (change.position.y / trackHeightPx).coerceIn(0f, 1f)
+                        val safeH = trackHeightPx.coerceAtLeast(1f)
+                        val rawNorm = 1f - (change.position.y / safeH)
+                        val norm = if (rawNorm.isFinite()) rawNorm.coerceIn(0f, 1f) else 0.5f
                         val db = ((norm * 24f - 12f) * 10f).roundToInt() / 10f
                         onGainChange(db)
                     }
