@@ -279,6 +279,14 @@ class InstrumentPositionDecoder {
     private var percussionLockedSideConf: Float = 0f
     private var prevAirOnsetNorm: Float = 0f
 
+    // Cached track metadata parsing (avoids repeated string scans on consecutive FFT frames of the same track)
+    private var lastTrackTitle: String? = null
+    private var lastTrackArtist: String? = null
+    private var lastTrackPackage: String? = null
+    private var lastTrackSeparationMode: SoundSeparationMode? = null
+    private var cachedIsMovieContext: Boolean = false
+    private var cachedTitleHasBansuriOrFlute: Boolean = false
+
     @Synchronized
     fun reset() {
         binMagnitudes.fill(0f)
@@ -332,6 +340,12 @@ class InstrumentPositionDecoder {
         percussionHoldElapsedMs = 0L
         percussionLockedSideConf = 0f
         prevAirOnsetNorm = 0f
+        lastTrackTitle = null
+        lastTrackArtist = null
+        lastTrackPackage = null
+        lastTrackSeparationMode = null
+        cachedIsMovieContext = false
+        cachedTitleHasBansuriOrFlute = false
     }
 
     /**
@@ -357,7 +371,27 @@ class InstrumentPositionDecoder {
         val half = min(fft.size / 2, MAX_FFT_BINS)
         if (half < 16) return
 
-        val isMovieContext = detectMovieContext(trackPackageName, trackTitle, soundSeparationMode)
+        val sameTrackRef = lastTrackTitle === trackTitle &&
+            lastTrackArtist === trackArtist &&
+            lastTrackPackage === trackPackageName &&
+            lastTrackSeparationMode === soundSeparationMode
+        if (!sameTrackRef) {
+            val sameTrackVal = lastTrackTitle == trackTitle &&
+                lastTrackArtist == trackArtist &&
+                lastTrackPackage == trackPackageName &&
+                lastTrackSeparationMode == soundSeparationMode
+            if (!sameTrackVal) {
+                cachedIsMovieContext = detectMovieContext(trackPackageName, trackTitle, soundSeparationMode)
+                cachedTitleHasBansuriOrFlute =
+                    containsIgnoreCaseZeroAlloc(trackTitle, "bansuri") ||
+                        containsIgnoreCaseZeroAlloc(trackTitle, "flute")
+            }
+            lastTrackTitle = trackTitle
+            lastTrackArtist = trackArtist
+            lastTrackPackage = trackPackageName
+            lastTrackSeparationMode = soundSeparationMode
+        }
+        val isMovieContext = cachedIsMovieContext
         isMovieContextActive = isMovieContext
 
         val sampleRateHz = normalizeSampleRateHz(samplingRate)
@@ -456,7 +490,7 @@ class InstrumentPositionDecoder {
         val genreBansuriBoost = when (pahariSubGenre) {
             PahariMusicManifold100M.PahariSubGenre.BANSURI_FOLK_INSTRUMENTAL,
             PahariMusicManifold100M.PahariSubGenre.FAST_NATI_DANCE -> 0.08f
-            else -> if (containsIgnoreCaseZeroAlloc(trackTitle, "bansuri") || containsIgnoreCaseZeroAlloc(trackTitle, "flute")) 0.08f else 0f
+            else -> if (cachedTitleHasBansuriOrFlute) 0.08f else 0f
         }
 
         scoreLowPadAndAirZeroAlloc(
@@ -2059,19 +2093,25 @@ class InstrumentPositionDecoder {
             soundSeparationMode: SoundSeparationMode
         ): Boolean {
             if (packageName.isNotEmpty()) {
-                for (kw in MOVIE_PACKAGE_KEYWORDS) {
-                    if (containsIgnoreCaseZeroAlloc(packageName, kw)) return true
+                var i = 0
+                while (i < MOVIE_PACKAGE_KEYWORDS.size) {
+                    if (containsIgnoreCaseZeroAlloc(packageName, MOVIE_PACKAGE_KEYWORDS[i])) return true
+                    i++
                 }
             }
             if (trackTitle.isNotEmpty()) {
-                for (kw in MOVIE_TITLE_KEYWORDS) {
-                    if (containsIgnoreCaseZeroAlloc(trackTitle, kw)) return true
+                var i = 0
+                while (i < MOVIE_TITLE_KEYWORDS.size) {
+                    if (containsIgnoreCaseZeroAlloc(trackTitle, MOVIE_TITLE_KEYWORDS[i])) return true
+                    i++
                 }
             }
             if (soundSeparationMode == SoundSeparationMode.CINEMA_SPATIAL) {
                 if (packageName.isNotEmpty()) {
-                    for (kw in MUSIC_ONLY_PACKAGE_KEYWORDS) {
-                        if (containsIgnoreCaseZeroAlloc(packageName, kw)) return false
+                    var i = 0
+                    while (i < MUSIC_ONLY_PACKAGE_KEYWORDS.size) {
+                        if (containsIgnoreCaseZeroAlloc(packageName, MUSIC_ONLY_PACKAGE_KEYWORDS[i])) return false
+                        i++
                     }
                 }
                 return true
