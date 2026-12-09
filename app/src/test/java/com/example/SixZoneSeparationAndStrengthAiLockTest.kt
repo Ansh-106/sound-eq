@@ -216,6 +216,8 @@ class SixZoneSeparationAndStrengthAiLockTest {
             userOverrodeMaster = false,
             userOverrodeBeta = false
         )
+        val cancelMethod = StudioEqViewModel::class.java.getDeclaredMethod("cancelAiGeneration")
+            .apply { isAccessible = true }
         val applyMethod = StudioEqViewModel::class.java.getDeclaredMethod(
             "applyAdaptationSafely",
             SongIqEngine.AdaptationResult::class.java,
@@ -223,6 +225,7 @@ class SixZoneSeparationAndStrengthAiLockTest {
             Boolean::class.javaPrimitiveType
         ).apply { isAccessible = true }
 
+        cancelMethod.invoke(vm)
         applyMethod.invoke(vm, podcastAdaptation, false, true)
         assertEquals(
             "Locked soundSeparationStrength must remain 1.30x after Podcast adaptation",
@@ -233,11 +236,13 @@ class SixZoneSeparationAndStrengthAiLockTest {
 
         // 3. Unlock Sound Separation -> AI can now adjust strength to Podcast (<= 0.80x)
         vm.unlockSoundSeparationOverride()
+        cancelMethod.invoke(vm)
         assertFalse(vm.uiState.value.userOverrodeSoundSeparationStrength)
         applyMethod.invoke(vm, podcastAdaptation, false, true)
+        val unlockedStrength = vm.uiState.value.soundSeparationStrength
         assertTrue(
-            "Unlocked soundSeparationStrength (${vm.uiState.value.soundSeparationStrength}) must update to Podcast AI value (<= 0.80x)",
-            vm.uiState.value.soundSeparationStrength <= 0.80f
+            "Unlocked soundSeparationStrength ($unlockedStrength) must update to Podcast AI value (<= 0.80x)",
+            unlockedStrength <= 0.80f
         )
 
         // 4. Re-lock to Natural (0.75x) and verify PRO "Unlock All" (unlockDspManualOverrides) clears the lock
@@ -280,4 +285,146 @@ class SixZoneSeparationAndStrengthAiLockTest {
             0.001f
         )
     }
+
+    @Test
+    fun `4 - Independent aiSoundSeparationStrengthEnabled OFF freezes strength while keeping 6-Zone Auto AI mode active`() {
+        val vm = StudioEqViewModel(app)
+        vm.setAiAccessEnabled(true)
+        vm.setSectionAiSoundSeparation(true)
+        vm.setAiSoundSeparationStrengthEnabled(true)
+        vm.unlockSoundSeparationOverride()
+
+        // Manually seed 1.10x, unlock strength, then turn ONLY Separation Strength AI OFF
+        vm.setSoundSeparationStrength(1.10f)
+        vm.unlockSoundSeparationStrengthOverride()
+        assertFalse(vm.uiState.value.userOverrodeSoundSeparationStrength)
+        assertFalse(vm.uiState.value.userOverrodeSoundSeparationMode)
+
+        vm.setAiSoundSeparationStrengthEnabled(false)
+        assertFalse(vm.uiState.value.aiSoundSeparationStrengthEnabled)
+        assertTrue("Parent Sound Separation AI must stay ON", vm.uiState.value.aiSoundSeparationEnabled)
+
+        val songIq = SongIqEngine(CentroidBankEngine(app.filesDir))
+        val edmWithStrengthAiOff = songIq.synthesizeForTrack(
+            track = MediaTrackInfo(
+                title = "Festival Big Room EDM Anthem",
+                artist = "DJ",
+                genre = "EDM",
+                packageName = "com.spotify.music"
+            ),
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            currentProfile = vm.uiState.value.profile,
+            fft7 = floatArrayOf(1.35f, 1.35f, 0.85f, 1.10f, 1.25f, 1.30f, 1.25f),
+            userOverrodeMaster = false,
+            userOverrodeBeta = false,
+            aiAllowsSoundSeparation = true,
+            aiAllowsSoundSeparationStrength = false,
+            userOverrodeSoundSeparationStrength = false
+        )
+        assertEquals(
+            "SongIqEngine must preserve currentProfile.soundSeparationStrength when aiAllowsSoundSeparationStrength is false",
+            1.10f,
+            edmWithStrengthAiOff.recommendedSeparationStrength,
+            0.001f
+        )
+
+        // Even if a result carries a different strength, ViewModel must freeze strength while updating Auto AI mode
+        val forcedPodcast = songIq.synthesizeForTrack(
+            track = MediaTrackInfo(
+                title = "Spoken Word Interview Podcast",
+                artist = "Host",
+                genre = "Podcast",
+                packageName = "com.spotify.music"
+            ),
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            currentProfile = vm.uiState.value.profile,
+            fft7 = floatArrayOf(0.4f, 0.5f, 0.8f, 1.3f, 1.2f, 0.8f, 0.5f),
+            userOverrodeMaster = false,
+            userOverrodeBeta = false,
+            aiAllowsSoundSeparation = true,
+            aiAllowsSoundSeparationStrength = true
+        )
+        val cancelMethod = StudioEqViewModel::class.java.getDeclaredMethod("cancelAiGeneration")
+            .apply { isAccessible = true }
+        val applyMethod = StudioEqViewModel::class.java.getDeclaredMethod(
+            "applyAdaptationSafely",
+            SongIqEngine.AdaptationResult::class.java,
+            Boolean::class.javaPrimitiveType,
+            Boolean::class.javaPrimitiveType
+        ).apply { isAccessible = true }
+
+        cancelMethod.invoke(vm)
+        applyMethod.invoke(vm, forcedPodcast, false, true)
+        assertEquals(
+            "aiSoundSeparationStrengthEnabled OFF must freeze soundSeparationStrength",
+            1.10f,
+            vm.uiState.value.soundSeparationStrength,
+            0.001f
+        )
+        assertEquals(
+            "6-Zone Mode must remain AUTO_AI while strength AI is OFF",
+            SoundSeparationMode.AUTO_AI,
+            vm.uiState.value.soundSeparationMode
+        )
+        assertEquals(
+            "6-Zone Auto AI resolved mode must still adapt while strength AI is OFF",
+            forcedPodcast.recommendedSeparationMode,
+            vm.uiState.value.profile.resolvedAutoSeparationMode
+        )
+
+        // Verify persistence in StudioStorageRepository
+        val repoDir = java.io.File(app.filesDir, "sep_strength_toggle_repo_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val repo = com.example.data.StudioStorageRepository(repoDir)
+            repo.saveSettings(
+                com.example.data.StudioStorageRepository.PersistedSettings(
+                    aiSoundSeparationEnabled = true,
+                    aiSoundSeparationStrengthEnabled = false
+                )
+            )
+            val reloaded = com.example.data.StudioStorageRepository(repoDir).loadSettings()
+            assertTrue(reloaded.aiSoundSeparationEnabled)
+            assertFalse(reloaded.aiSoundSeparationStrengthEnabled)
+        } finally {
+            repoDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `5 - Manual soundSeparationStrength locks only strength without locking mode and unlocks cleanly`() {
+        val vm = StudioEqViewModel(app)
+        vm.setAiAccessEnabled(true)
+        vm.setSectionAiSoundSeparation(true)
+        vm.setAiSoundSeparationStrengthEnabled(true)
+        vm.unlockDspManualOverrides()
+
+        assertFalse(vm.uiState.value.userOverrodeSoundSeparationMode)
+        assertFalse(vm.uiState.value.userOverrodeSoundSeparationStrength)
+
+        // Tapping Natural / Studio / Ultra or dragging slider locks ONLY strength, never mode
+        vm.setSoundSeparationStrength(1.30f)
+        assertTrue(vm.uiState.value.userOverrodeSoundSeparationStrength)
+        assertFalse(
+            "Changing Separation Strength must NEVER lock userOverrodeSoundSeparationMode",
+            vm.uiState.value.userOverrodeSoundSeparationMode
+        )
+
+        // Independent unlock clears strength lock without disturbing mode state
+        vm.unlockSoundSeparationStrengthOverride()
+        assertFalse(vm.uiState.value.userOverrodeSoundSeparationStrength)
+        assertFalse(vm.uiState.value.userOverrodeSoundSeparationMode)
+
+        // Verify unlockFlowMapOverride() also clears strength lock
+        vm.setSoundSeparationStrength(0.75f)
+        assertTrue(vm.uiState.value.userOverrodeSoundSeparationStrength)
+        vm.unlockFlowMapOverride()
+        assertFalse(vm.uiState.value.userOverrodeSoundSeparationStrength)
+
+        // Verify unlockDspManualOverrides() ("Unlock All" in PRO) clears strength lock
+        vm.setSoundSeparationStrength(1.22f)
+        assertTrue(vm.uiState.value.userOverrodeSoundSeparationStrength)
+        vm.unlockDspManualOverrides()
+        assertFalse(vm.uiState.value.userOverrodeSoundSeparationStrength)
+    }
 }
+

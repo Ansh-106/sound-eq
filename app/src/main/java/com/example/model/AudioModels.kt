@@ -1097,6 +1097,7 @@ data class StudioEqUiState(
     val aiPeqEnabled: Boolean = true, // AI ON/OFF button on Parametric PEQ
     val aiEnhancersEnabled: Boolean = true, // AI ON/OFF toggle on Preamp & Quick Enhancers
     val aiSoundSeparationEnabled: Boolean = true, // AI ON/OFF toggle on Sound Separation Engine
+    val aiSoundSeparationStrengthEnabled: Boolean = true, // Independent AI ON/OFF toggle for Separation Strength
     val aiLrBalanceEnabled: Boolean = true,
     val aiMsImagerEnabled: Boolean = true,
     val aiSubExciterEnabled: Boolean = true,

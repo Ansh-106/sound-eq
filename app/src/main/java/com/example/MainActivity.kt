@@ -789,6 +789,8 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                                 onSetSoundSeparationStrength = viewModel::setSoundSeparationStrength,
                                 onToggleAiSoundSeparation = viewModel::setSectionAiSoundSeparation,
                                 onUnlockSoundSeparation = viewModel::unlockSoundSeparationOverride,
+                                onToggleAiSoundSeparationStrength = viewModel::setAiSoundSeparationStrengthEnabled,
+                                onUnlockSoundSeparationStrength = viewModel::unlockSoundSeparationStrengthOverride,
                                 isLandscape = isLandscape
                             )
 
@@ -831,6 +833,7 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                                 onToggleAiPeq = viewModel::setSectionAiPeq,
                                 onToggleAiEnhancers = viewModel::setSectionAiEnhancers,
                                 onToggleAiSoundSeparation = viewModel::setSectionAiSoundSeparation,
+                                onToggleAiSoundSeparationStrength = viewModel::setAiSoundSeparationStrengthEnabled,
                                 onToggleAiPresets = viewModel::setSectionAiPresets,
                                 onUnlockAllAiOverrides = viewModel::unlockDspManualOverrides,
                                 isLandscape = isLandscape

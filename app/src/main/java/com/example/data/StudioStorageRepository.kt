@@ -55,6 +55,7 @@ class StudioStorageRepository(private val rootDir: File) {
         val aiPeqEnabled: Boolean = true,
         val aiEnhancersEnabled: Boolean = true,
         val aiSoundSeparationEnabled: Boolean = true,
+        val aiSoundSeparationStrengthEnabled: Boolean = true,
         val aiLrBalanceEnabled: Boolean = true,
         val aiMsImagerEnabled: Boolean = true,
         val aiSubExciterEnabled: Boolean = true,
@@ -279,6 +280,7 @@ class StudioStorageRepository(private val rootDir: File) {
                 aiPeqEnabled = o.optBoolean("aiPeqEnabled", true),
                 aiEnhancersEnabled = o.optBoolean("aiEnhancersEnabled", true),
                 aiSoundSeparationEnabled = o.optBoolean("aiSoundSeparationEnabled", true),
+                aiSoundSeparationStrengthEnabled = o.optBoolean("aiSoundSeparationStrengthEnabled", true),
                 aiLrBalanceEnabled = o.optBoolean("aiLrBalanceEnabled", true),
                 aiMsImagerEnabled = o.optBoolean("aiMsImagerEnabled", true),
                 aiSubExciterEnabled = o.optBoolean("aiSubExciterEnabled", true),
@@ -399,6 +401,7 @@ class StudioStorageRepository(private val rootDir: File) {
             put("aiPeqEnabled", settings.aiPeqEnabled)
             put("aiEnhancersEnabled", settings.aiEnhancersEnabled)
             put("aiSoundSeparationEnabled", settings.aiSoundSeparationEnabled)
+            put("aiSoundSeparationStrengthEnabled", settings.aiSoundSeparationStrengthEnabled)
             put("aiLrBalanceEnabled", settings.aiLrBalanceEnabled)
             put("aiMsImagerEnabled", settings.aiMsImagerEnabled)
             put("aiSubExciterEnabled", settings.aiSubExciterEnabled)

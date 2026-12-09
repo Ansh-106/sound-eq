@@ -539,6 +539,9 @@ class SongIqEngine(
         aiAllowsSpatial: Boolean = true,
         aiAllowsFlowMap: Boolean = true,
         aiAllowsPeq: Boolean = true,
+        aiAllowsSoundSeparation: Boolean = true,
+        aiAllowsSoundSeparationStrength: Boolean = true,
+        userOverrodeSoundSeparationStrength: Boolean = false,
         lockedPeqBands: Set<Int> = emptySet(),
         userPresets: List<StudioPreset> = emptyList(),
         hiddenBuiltInPresetIds: Set<String> = emptySet(),
@@ -672,6 +675,9 @@ class SongIqEngine(
             aiAllowsSpatial = aiAllowsSpatial,
             aiAllowsFlowMap = aiAllowsFlowMap,
             aiAllowsPeq = aiAllowsPeq,
+            aiAllowsSoundSeparation = aiAllowsSoundSeparation,
+            aiAllowsSoundSeparationStrength = aiAllowsSoundSeparationStrength,
+            userOverrodeSoundSeparationStrength = userOverrodeSoundSeparationStrength,
             lockedPeqBands = lockedPeqBands,
             userPresets = userPresets,
             hiddenBuiltInPresetIds = hiddenBuiltInPresetIds,
@@ -725,6 +731,9 @@ class SongIqEngine(
         aiAllowsSpatial: Boolean = true,
         aiAllowsFlowMap: Boolean = true,
         aiAllowsPeq: Boolean = true,
+        aiAllowsSoundSeparation: Boolean = true,
+        aiAllowsSoundSeparationStrength: Boolean = true,
+        userOverrodeSoundSeparationStrength: Boolean = false,
         lockedPeqBands: Set<Int> = emptySet(),
         userPresets: List<StudioPreset> = emptyList(),
         hiddenBuiltInPresetIds: Set<String> = emptySet(),
@@ -779,6 +788,9 @@ class SongIqEngine(
             aiAllowsSpatial = aiAllowsSpatial,
             aiAllowsFlowMap = aiAllowsFlowMap,
             aiAllowsPeq = aiAllowsPeq,
+            aiAllowsSoundSeparation = aiAllowsSoundSeparation,
+            aiAllowsSoundSeparationStrength = aiAllowsSoundSeparationStrength,
+            userOverrodeSoundSeparationStrength = userOverrodeSoundSeparationStrength,
             lockedPeqBands = lockedPeqBands,
             userPresets = userPresets,
             hiddenBuiltInPresetIds = hiddenBuiltInPresetIds,
@@ -1531,6 +1543,9 @@ class SongIqEngine(
         aiAllowsSpatial: Boolean,
         aiAllowsFlowMap: Boolean,
         aiAllowsPeq: Boolean = true,
+        aiAllowsSoundSeparation: Boolean = true,
+        aiAllowsSoundSeparationStrength: Boolean = true,
+        userOverrodeSoundSeparationStrength: Boolean = false,
         lockedPeqBands: Set<Int> = emptySet(),
         userPresets: List<StudioPreset>,
         hiddenBuiltInPresetIds: Set<String> = emptySet(),
@@ -2482,7 +2497,14 @@ class SongIqEngine(
         if (dolbySynergyActive) {
             cappedSepStrength = cappedSepStrength.coerceAtMost(0.90f)
         }
-        val resolvedRecommendedSepStrength = ((cappedSepStrength.coerceIn(0.65f, 1.30f) * 100f).roundToInt() / 100f)
+        val canSoundSeparationStrength = aiAllowsSoundSeparation &&
+            aiAllowsSoundSeparationStrength &&
+            !userOverrodeSoundSeparationStrength
+        val resolvedRecommendedSepStrength = if (canSoundSeparationStrength) {
+            ((cappedSepStrength.coerceIn(0.65f, 1.30f) * 100f).roundToInt() / 100f)
+        } else {
+            currentProfile.soundSeparationStrength.coerceIn(0.50f, 1.35f)
+        }
 
         return AdaptationResult(
             bands = matchedBandList,

@@ -119,6 +119,8 @@ fun FlowSpeakerMapScreen(
     onSetSoundSeparationStrength: (Float) -> Unit = {},
     onToggleAiSoundSeparation: (Boolean) -> Unit = {},
     onUnlockSoundSeparation: () -> Unit = {},
+    onToggleAiSoundSeparationStrength: (Boolean) -> Unit = {},
+    onUnlockSoundSeparationStrength: () -> Unit = {},
     modifier: Modifier = Modifier,
     isLandscape: Boolean = false
 ) {
@@ -274,7 +276,7 @@ fun FlowSpeakerMapScreen(
                     },
                     masterAiEnabled = state.aiAccessEnabled,
                     sectionAiEnabled = state.aiSoundSeparationEnabled,
-                    manualLocked = state.userOverrodeSoundSeparationMode || state.userOverrodeSoundSeparationStrength,
+                    manualLocked = state.userOverrodeSoundSeparationMode,
                     onToggleSectionAi = onToggleAiSoundSeparation,
                     onUnlockForAi = onUnlockSoundSeparation
                 )
@@ -351,9 +353,9 @@ fun FlowSpeakerMapScreen(
                     }
                 }
 
-                val aiDrivingStrength = state.aiAccessEnabled &&
-                    state.aiSoundSeparationEnabled &&
-                    !state.userOverrodeSoundSeparationStrength
+                val strengthAiMasterEnabled = state.aiAccessEnabled && state.aiSoundSeparationEnabled
+                val strengthAiSwitchOn = strengthAiMasterEnabled && state.aiSoundSeparationStrengthEnabled
+                val strengthAiActive = strengthAiSwitchOn && !state.userOverrodeSoundSeparationStrength
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -367,54 +369,91 @@ fun FlowSpeakerMapScreen(
                     ) {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
                         ) {
                             Text(
                                 text = "Separation Strength",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 fontWeight = FontWeight.SemiBold,
-                                maxLines = 1
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
-                            if (aiDrivingStrength && state.soundSeparationEnabled) {
-                                Surface(
-                                    shape = RoundedCornerShape(5.dp),
-                                    color = emeraldColor.copy(alpha = 0.14f),
-                                    border = BorderStroke(0.5.dp, emeraldColor),
-                                    modifier = Modifier.testTag("flow_sep_strength_ai_badge")
+                            Text(
+                                text = String.format(Locale.US, "%.2fx", state.soundSeparationStrength),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (state.soundSeparationEnabled) primaryColor else mutedColor,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.testTag("flow_sep_strength_value")
+                            )
+                            if (state.userOverrodeSoundSeparationStrength && strengthAiSwitchOn) {
+                                TextButton(
+                                    onClick = onUnlockSoundSeparationStrength,
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("unlock_ai_button_sound_sep_strength"),
+                                    contentPadding = PaddingValues(horizontal = 6.dp)
                                 ) {
                                     Text(
-                                        text = "AI",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = emeraldColor,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                                    )
-                                }
-                            } else if (state.userOverrodeSoundSeparationStrength && state.soundSeparationEnabled) {
-                                Surface(
-                                    shape = RoundedCornerShape(5.dp),
-                                    color = primaryContainer,
-                                    border = BorderStroke(0.5.dp, primaryColor),
-                                    modifier = Modifier.testTag("flow_sep_strength_manual_badge")
-                                ) {
-                                    Text(
-                                        text = "LOCKED",
+                                        text = "Unlock",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = primaryColor,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             }
                         }
-                        Text(
-                            text = String.format(Locale.US, "%.2fx", state.soundSeparationStrength),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (state.soundSeparationEnabled) primaryColor else mutedColor,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.testTag("flow_sep_strength_value")
-                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(
+                                    enabled = strengthAiMasterEnabled,
+                                    role = Role.Switch
+                                ) { onToggleAiSoundSeparationStrength(!state.aiSoundSeparationStrengthEnabled) }
+                                .semantics { contentDescription = "Toggle AI for Separation Strength" }
+                                .testTag("ai_toggle_sound_sep_strength")
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (strengthAiSwitchOn) primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                border = BorderStroke(
+                                    0.5.dp,
+                                    if (strengthAiSwitchOn) primaryColor else borderColor
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(5.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (strengthAiActive) emeraldColor
+                                                else if (strengthAiSwitchOn) studioColors.bypassAmber
+                                                else mutedColor.copy(alpha = 0.45f)
+                                            )
+                                    )
+                                    Text(
+                                        text = if (strengthAiSwitchOn) "AI ON" else "OFF",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (strengthAiSwitchOn) primaryColor else mutedColor,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     Row(

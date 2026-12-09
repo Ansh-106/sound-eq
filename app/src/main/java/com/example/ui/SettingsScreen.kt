@@ -112,6 +112,7 @@ fun SettingsScreen(
     onToggleAiPeq: (Boolean) -> Unit = {},
     onToggleAiEnhancers: (Boolean) -> Unit = {},
     onToggleAiSoundSeparation: (Boolean) -> Unit = {},
+    onToggleAiSoundSeparationStrength: (Boolean) -> Unit = {},
     onToggleAiPresets: (Boolean) -> Unit = {},
     onUnlockAllAiOverrides: () -> Unit = {},
     isLandscape: Boolean = false,
@@ -412,6 +413,7 @@ fun SettingsScreen(
                             Triple("PEQ AI", state.aiPeqEnabled, "settings_ai_chip_peq") to { onToggleAiPeq(!state.aiPeqEnabled) },
                             Triple("Enhancers AI", state.aiEnhancersEnabled, "settings_ai_chip_enhancers") to { onToggleAiEnhancers(!state.aiEnhancersEnabled) },
                             Triple("Sound Separation AI", state.aiSoundSeparationEnabled, "settings_ai_chip_sound_sep") to { onToggleAiSoundSeparation(!state.aiSoundSeparationEnabled) },
+                            Triple("Sep Strength AI", state.aiSoundSeparationEnabled && state.aiSoundSeparationStrengthEnabled, "settings_ai_chip_sound_sep_strength") to { onToggleAiSoundSeparationStrength(!state.aiSoundSeparationStrengthEnabled) },
                             Triple("236 Presets AI", state.aiPresetsEnabled, "settings_ai_chip_presets") to { onToggleAiPresets(!state.aiPresetsEnabled) }
                         )
 
@@ -425,10 +427,12 @@ fun SettingsScreen(
                             items(moduleToggles, key = { it.first.third }) { (info, action) ->
                                 val (label, active, tag) = info
                                 val effectiveOn = state.aiAccessEnabled && active
+                                val chipEnabled = state.aiAccessEnabled &&
+                                    (tag != "settings_ai_chip_sound_sep_strength" || state.aiSoundSeparationEnabled)
                                 FilterChip(
                                     selected = effectiveOn,
                                     onClick = action,
-                                    enabled = state.aiAccessEnabled,
+                                    enabled = chipEnabled,
                                     label = {
                                         Text(
                                             text = "$label: ${if (effectiveOn) "ON" else "OFF"}",

@@ -363,6 +363,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             aiPeqEnabled = settings.aiPeqEnabled,
             aiEnhancersEnabled = settings.aiEnhancersEnabled,
             aiSoundSeparationEnabled = settings.aiSoundSeparationEnabled,
+            aiSoundSeparationStrengthEnabled = settings.aiSoundSeparationStrengthEnabled,
             aiOrbitSpeedEnabled = settings.aiOrbitSpeedEnabled,
             aiOrbitRadiusEnabled = settings.aiOrbitRadiusEnabled,
             aiLrBalanceEnabled = settings.aiLrBalanceEnabled,
@@ -1183,7 +1184,22 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 snackbarMessage = if (enabled) "Sound Separation AI Access ON" else "Sound Separation AI Access OFF (Manual)"
             )
         }
-        if (enabled && _uiState.value.aiAccessEnabled && (!_uiState.value.userOverrodeSoundSeparationMode || !_uiState.value.userOverrodeSoundSeparationStrength)) {
+        val s = _uiState.value
+        if (enabled && s.aiAccessEnabled && (!s.userOverrodeSoundSeparationMode || (s.aiSoundSeparationStrengthEnabled && !s.userOverrodeSoundSeparationStrength))) {
+            generateSongIqEq(silentSnackbar = true)
+        }
+        persistSettingsAsync()
+    }
+
+    fun setAiSoundSeparationStrengthEnabled(enabled: Boolean) {
+        _uiState.update {
+            it.copy(
+                aiSoundSeparationStrengthEnabled = enabled,
+                snackbarMessage = if (enabled) "Separation Strength AI ON" else "Separation Strength AI OFF (Manual)"
+            )
+        }
+        val s = _uiState.value
+        if (enabled && s.aiAccessEnabled && s.aiSoundSeparationEnabled && !s.userOverrodeSoundSeparationStrength) {
             generateSongIqEq(silentSnackbar = true)
         }
         persistSettingsAsync()
@@ -1226,6 +1242,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             aiAllowsSpatial = state.aiSpatial3dEnabled,
             aiAllowsFlowMap = allowFlowAi,
             aiAllowsPeq = true,
+            aiAllowsSoundSeparation = state.aiSoundSeparationEnabled,
+            aiAllowsSoundSeparationStrength = state.aiSoundSeparationStrengthEnabled,
+            userOverrodeSoundSeparationStrength = state.userOverrodeSoundSeparationStrength,
             lockedPeqBands = state.userLockedPeqBands,
             userPresets = state.userPresets,
             hiddenBuiltInPresetIds = state.hiddenBuiltInPresetIds,
@@ -2153,6 +2172,20 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         persistSettingsAsync()
     }
 
+    fun unlockSoundSeparationStrengthOverride() {
+        _uiState.update {
+            it.copy(
+                userOverrodeSoundSeparationStrength = false,
+                snackbarMessage = "Separation Strength unlocked for AI"
+            )
+        }
+        persistSettingsAsync()
+        val s = _uiState.value
+        if (s.aiAccessEnabled && s.aiSoundSeparationEnabled && s.aiSoundSeparationStrengthEnabled) {
+            generateSongIqEq(silentSnackbar = true)
+        }
+    }
+
     fun unlockMasterDspOverride() {
         _uiState.update {
             it.copy(
@@ -2963,6 +2996,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 aiAllowsSpatial = state.aiAccessEnabled && state.aiSpatial3dEnabled,
                 aiAllowsFlowMap = allowFlowAi,
                 aiAllowsPeq = state.aiAccessEnabled && state.aiPeqEnabled,
+                aiAllowsSoundSeparation = state.aiAccessEnabled && state.aiSoundSeparationEnabled,
+                aiAllowsSoundSeparationStrength = state.aiAccessEnabled && state.aiSoundSeparationStrengthEnabled,
+                userOverrodeSoundSeparationStrength = state.userOverrodeSoundSeparationStrength,
                 lockedPeqBands = state.userLockedPeqBands,
                 userPresets = state.userPresets,
                 hiddenBuiltInPresetIds = state.hiddenBuiltInPresetIds,
@@ -3078,6 +3114,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             aiAllowsSpatial = state.aiSpatial3dEnabled,
             aiAllowsFlowMap = allowFlowAi,
             aiAllowsPeq = state.aiPeqEnabled,
+            aiAllowsSoundSeparation = state.aiSoundSeparationEnabled,
+            aiAllowsSoundSeparationStrength = state.aiSoundSeparationStrengthEnabled,
+            userOverrodeSoundSeparationStrength = state.userOverrodeSoundSeparationStrength,
             lockedPeqBands = state.userLockedPeqBands,
             userPresets = state.userPresets,
             hiddenBuiltInPresetIds = state.hiddenBuiltInPresetIds,
@@ -3218,7 +3257,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                     val canPeq = s.aiAccessEnabled && s.aiPeqEnabled
                     val canEnhancers = s.aiAccessEnabled && s.aiEnhancersEnabled
                     val canSoundSeparation = s.aiAccessEnabled && s.aiSoundSeparationEnabled && !s.userOverrodeSoundSeparationMode
-                    val canSoundSeparationStrength = s.aiAccessEnabled && s.aiSoundSeparationEnabled && !s.userOverrodeSoundSeparationStrength
+                    val canSoundSeparationStrength = s.aiAccessEnabled && s.aiSoundSeparationEnabled && s.aiSoundSeparationStrengthEnabled && !s.userOverrodeSoundSeparationStrength
                     val canAiSpeed = s.aiAccessEnabled && s.aiOrbitSpeedEnabled && !s.userOverrodeOrbitSpeed
                     val canAiRadius = s.aiAccessEnabled && s.aiOrbitRadiusEnabled && !s.userOverrodeOrbitRadius
 
@@ -3624,6 +3663,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             aiAllowsSpatial = state.aiSpatial3dEnabled,
             aiAllowsFlowMap = allowFlowAi,
             aiAllowsPeq = state.aiPeqEnabled,
+            aiAllowsSoundSeparation = state.aiSoundSeparationEnabled,
+            aiAllowsSoundSeparationStrength = state.aiSoundSeparationStrengthEnabled,
+            userOverrodeSoundSeparationStrength = state.userOverrodeSoundSeparationStrength,
             lockedPeqBands = state.userLockedPeqBands,
             userPresets = state.userPresets,
             hiddenBuiltInPresetIds = state.hiddenBuiltInPresetIds,
@@ -3682,6 +3724,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         aiAllowsSpatial = state.aiSpatial3dEnabled,
                         aiAllowsFlowMap = allowFlowAi,
                         aiAllowsPeq = state.aiPeqEnabled,
+                        aiAllowsSoundSeparation = state.aiSoundSeparationEnabled,
+                        aiAllowsSoundSeparationStrength = state.aiSoundSeparationStrengthEnabled,
+                        userOverrodeSoundSeparationStrength = state.userOverrodeSoundSeparationStrength,
                         lockedPeqBands = state.userLockedPeqBands,
                         userPresets = state.userPresets,
                         hiddenBuiltInPresetIds = state.hiddenBuiltInPresetIds,
@@ -3703,9 +3748,12 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         i !in state.userLockedBands10 &&
                             kotlin.math.abs(liveRes.bands[i] - state.profile.bands.getOrElse(i) { 0f }) >= 0.45f
                     }
-                    val sepShifted = (!state.userOverrodeSoundSeparationMode &&
+                    val sepShifted = (state.aiSoundSeparationEnabled &&
+                        !state.userOverrodeSoundSeparationMode &&
                         liveRes.recommendedSeparationMode != state.profile.resolvedAutoSeparationMode) ||
-                        (!state.userOverrodeSoundSeparationStrength &&
+                        (state.aiSoundSeparationEnabled &&
+                            state.aiSoundSeparationStrengthEnabled &&
+                            !state.userOverrodeSoundSeparationStrength &&
                             kotlin.math.abs(liveRes.recommendedSeparationStrength - state.profile.soundSeparationStrength) >= 0.04f)
                     if (liveRes.matchedPresetTitle != state.activeMatchedPresetTitle ||
                         liveRes.masterDsp != state.profile.masterDsp ||
@@ -3772,7 +3820,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             val canPeq = state.aiAccessEnabled && state.aiPeqEnabled
             val canEnhancers = state.aiAccessEnabled && state.aiEnhancersEnabled
             val canSoundSeparation = state.aiAccessEnabled && state.aiSoundSeparationEnabled && !state.userOverrodeSoundSeparationMode
-            val canSoundSeparationStrength = state.aiAccessEnabled && state.aiSoundSeparationEnabled && !state.userOverrodeSoundSeparationStrength
+            val canSoundSeparationStrength = state.aiAccessEnabled && state.aiSoundSeparationEnabled && state.aiSoundSeparationStrengthEnabled && !state.userOverrodeSoundSeparationStrength
 
             val resolvedProfileName = when {
                 keepSmartAuto && !state.userOverrodePresets -> result.profileLabel
@@ -4002,6 +4050,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 aiAllowsSpatial = state.aiSpatial3dEnabled,
                 aiAllowsFlowMap = allowFlowAi,
                 aiAllowsPeq = state.aiPeqEnabled,
+                aiAllowsSoundSeparation = state.aiSoundSeparationEnabled,
+                aiAllowsSoundSeparationStrength = state.aiSoundSeparationStrengthEnabled,
+                userOverrodeSoundSeparationStrength = state.userOverrodeSoundSeparationStrength,
                 lockedPeqBands = state.userLockedPeqBands,
                 userPresets = state.userPresets,
                 hiddenBuiltInPresetIds = state.hiddenBuiltInPresetIds,
@@ -4656,6 +4707,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             aiPeqEnabled = s.aiPeqEnabled,
             aiEnhancersEnabled = s.aiEnhancersEnabled,
             aiSoundSeparationEnabled = s.aiSoundSeparationEnabled,
+            aiSoundSeparationStrengthEnabled = s.aiSoundSeparationStrengthEnabled,
             aiOrbitSpeedEnabled = s.aiOrbitSpeedEnabled,
             aiOrbitRadiusEnabled = s.aiOrbitRadiusEnabled,
             aiLrBalanceEnabled = s.aiLrBalanceEnabled,
