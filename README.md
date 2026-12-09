@@ -7,7 +7,7 @@
 ## Download & Install
 
 1. Open the **[Releases](../../releases)** page of this repository.
-2. Download the latest `StudioEQ-vX.Y.Z-release.apk` (or `StudioEQ-vX.Y.Z-debug.apk`).
+2. Download the latest `StudioEQ-release.apk` (or `StudioEQ-debug.apk`).
 3. On your Android device (Android 8.0 / API 26 or newer), open the downloaded APK and allow installation from your browser or file manager if prompted.
 4. Launch **Studio EQ**, grant optional notification/media access if you want live track-aware adaptation, and start playing audio in any music, podcast, or video app.
 
@@ -47,17 +47,11 @@
    cd StudioEQ
    ```
 
-2. **Prepare the local signing keystore (`debug.keystore`):**
-   If `debug.keystore.base64` is present in the project root:
+2. **Prepare local signing keystores (`debug.keystore` and `my-upload-key.jks`):**
+   Generate the local debug and release keystores with `keytool` if not already present (or decode `debug.keystore.base64` via `base64 -d debug.keystore.base64 > debug.keystore`):
    ```bash
-   base64 -d debug.keystore.base64 > debug.keystore
-   ```
-   Or generate a fresh local debug keystore with `keytool`:
-   ```bash
-   keytool -genkeypair -v -keystore debug.keystore \
-     -storepass android -alias androiddebugkey -keypass android \
-     -keyalg RSA -keysize 2048 -validity 10000 \
-     -dname "CN=Android Debug,O=Android,C=US"
+   keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+   keytool -genkeypair -v -keystore my-upload-key.jks -storepass android -alias upload -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Studio EQ,O=StudioEQ,C=US"
    ```
 
 3. **Create `.env` (placeholder only — no API key needed):**
@@ -66,15 +60,19 @@
    ```
    > Studio EQ is **100% local offline** and never makes network or Gemini API requests. `.env` is only read by the Secrets Gradle Plugin during Gradle configuration.
 
-4. **Run unit tests and build the APKs:**
+4. **Build APKs and run unit tests:**
    - **macOS / Linux:**
      ```bash
      chmod +x ./gradlew
-     ./gradlew :app:testDebugUnitTest :app:assembleRelease :app:assembleDebug
+     STORE_PASSWORD=android KEY_PASSWORD=android ./gradlew :app:assembleDebug :app:assembleRelease
+     ./gradlew :app:testDebugUnitTest
      ```
    - **Windows (Command Prompt / PowerShell):**
      ```bat
-     gradlew.bat :app:testDebugUnitTest :app:assembleRelease :app:assembleDebug
+     set STORE_PASSWORD=android
+     set KEY_PASSWORD=android
+     gradlew.bat :app:assembleDebug :app:assembleRelease
+     gradlew.bat :app:testDebugUnitTest
      ```
 
 5. **Locate built APKs:**
