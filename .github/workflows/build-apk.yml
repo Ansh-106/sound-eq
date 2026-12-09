@@ -109,11 +109,24 @@ jobs:
             dist/StudioEQ-release.apk
           retention-days: 30
 
-      - name: Publish GitHub Release on version tag
-        if: success() && startsWith(github.ref, 'refs/tags/v')
+      - name: Compute semantic version tag
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=v1.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        if: success()
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Studio EQ ${{ steps.version.outputs.tag }}
           generate_release_notes: true
+          make_latest: true
           files: |
             dist/StudioEQ-release.apk
             dist/StudioEQ-debug.apk
