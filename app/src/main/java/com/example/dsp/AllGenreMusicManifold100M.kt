@@ -376,9 +376,6 @@ class AllGenreMusicManifold100M(
             }
         }
 
-        if (file.exists()) {
-            file.delete()
-        }
         if (!tmpFile.renameTo(file)) {
             tmpFile.copyTo(file, overwrite = true)
             tmpFile.delete()

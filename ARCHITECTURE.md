@@ -1,78 +1,42 @@
-# Studio EQ — 4-Layer Android DSP & Acoustic Intelligence Architecture
+# Studio EQ — Architecture
 
-**Target Platform:** Kotlin + Jetpack Compose (`minSdk = 26`, `compileSdk = 36.1`, `targetSdk = 36`)
-**Memory & Power Budget:** `< 25 MB` Total Java Heap | `< 2 MB` per `MappedByteBuffer` Manifold | `0%` CPU & `0 FPS` on Silence / Screen-Off | 100% Local Offline (Zero Firebase, Zero `WAKE_LOCK`, Zero `RECEIVE_BOOT_COMPLETED`, Zero broad storage permissions)
-
----
-
-## End-to-End 4-Layer Signal Flow Diagram
-
-```text
-[1. SENSORS & INPUTS]
-  ├─ StudioAudioRuntime (Active Media Route API 33+ + Bluetooth A2DP Proxy)
-  ├─ MediaSessionTrackListener (Active App, Song Title, Artist, Playback State)
-  └─ AudioTelemetryMonitor (Live Visualizer FFT Spectrum, BPM, Onset Flux)
-         │
-         ▼
-[2. AI BRAIN & ZERO-HEAP MANIFOLDS (< 25 MB Total Heap)]
-  ├─ DeviceMediaAgent ──► DeviceAcousticManifold100M + PhoneSpeakerManifold5M + DeviceCalibrationEngine
-  ├─ SongIqEngine ──────► PahariMusicManifold100M + AllGenreMusicManifold100M
-  ├─ InstrumentPositionDecoder (80%+ Live Instrument-to-Speaker Guesser)
-  └─ AbsoluteSoundManifold1B (1B Unified Decision Space combining all above)
-         │
-         ▼
-[3. HARDWARE DSP & SPATIAL ENGINE (Zero-Dropout In-Place Updates)]
-  ├─ HardwareDspController (DynamicsProcessing: 10-Band / 15-Band / PEQ)
-  ├─ Industry Rack (M/S Imager, Sub-Bass Exciter, Multiband Glue, -0.5 dBTP Limiter)
-  ├─ Sound Separation (4-Layer Frequency + Mid/Side Routing to 13 [FLOW] Nodes)
-  └─ Safety Guards (Dolby Atmos Synergy ±3.5 dB Cap, Zero Volume-Dip, Pin-ON Locks)
-         │
-         ▼
-[4. UI & SYSTEM CONTROLS]
-  ├─ EQ Tab (10/15-Band/PEQ, Live RTA Overlay, AUDIO TARGET MEMORY, APO .txt)
-  ├─ DSP Tab (7 Master + 6 Beta Modes, Industry Rack, Presets, A/B Match)
-  ├─ FLOW Tab (360° 13-Node Radar, Pipe-Squeeze Animation, Sound Separation)
-  ├─ PRO Tab (AI Access, Per-App Auto-Profiles, Permissions, Dolby Synergy)
-  └─ StudioEqTileService (Animated Quick Settings Tile -> StudioAudioService)
-```
+Studio EQ is a **100% local, offline** Android DSP & spatial mastering application engineered for `< 25 MB` Java heap usage, zero-allocation hot paths, and glitch-free Bluetooth A2DP & Dolby Atmos Synergy playback (`minSdk = 26`, `compileSdk = 36.1`, `targetSdk = 36`).
 
 ---
 
-## Layer-by-Layer Module Responsibilities
+## System Layers
 
-### Layer 1: Sensors, Permissions & Hardware Inputs
-- **`StudioAudioRuntime.kt`:**
-  - Queries true active media routing via `AudioManager.getAudioDevicesForAttributes(USAGE_MEDIA)` (API 33+) and asynchronous `BluetoothAdapter.getProfileProxy(..., BluetoothProfile.A2DP)`.
-  - Never calls `BluetoothManager.getConnectedDevices(A2DP)` and never falls back to arbitrary `bondedDevices`.
-  - Cleanly closes all broadcast receivers, A2DP proxies, and read-only `MappedByteBuffer` / `FileChannel` banks inside `releaseHardwareAndBanks()`.
-- **`MediaSessionTrackListener.kt`:**
-  - Tracks active media controllers in a thread-safe `ConcurrentHashMap<MediaSession.Token, ...>` guarded by `controllersLock`.
-  - Ignores paused or secondary notifications while another media session is actively `STATE_PLAYING`.
-- **`AudioTelemetryMonitor.kt`:**
-  - Captures real-time `Visualizer` FFT magnitudes (`captureLock`), computes 7-band acoustic energy, BPM, and low-band onset flux with zero per-frame heap allocations, and suspends polling immediately when audio is silent or the screen turns off.
-- **`StudioEqPipeline.kt`:**
-  - Orchestrates Layers 1 -> 2 -> 3 -> 4 and publishes unified `StateFlow<PipelineSnapshot>` state to `StudioEqViewModel`, `StudioAudioService`, and `StudioEqTileService`.
+### 1. Audio Runtime, Service & Pipeline (`com.example.audio`)
+- **`StudioAudioRuntime.kt`:** Process-wide singleton holding live audio session bindings, connected output device metadata (`Phone Speaker`, `Bluetooth Speaker`, `Bluetooth Headphones`, `Wired Headphones`, `USB DAC`), Dolby Atmos detection state, `HardwareDspController`, `InstrumentPositionDecoder`, and `StateFlow` telemetry streams.
+- **`StudioAudioService.kt`:** Foreground audio service managing global/session DSP attachment, background Dolby Atmos polling off the main thread, 12.5 Hz `[FLOW]` spatial orbit choreography with quiet-passage hold (`QUIET_PASSAGE_HOLD_MS`), and Quick Settings tile sync (`StudioEqTileService.kt`).
+- **`StudioEqPipeline.kt`:** Single synchronized Layer-3 DSP dispatch lock preventing full profile updates and live `[FLOW]` ticks from racing. Enforces Bluetooth A2DP `220 ms` flow throttling while immediately dispatching structural changes (spatial mode, 6-zone separation toggle/mode/strength, AI Access state, or large manual `MASTER` jumps).
+- **`AudioTelemetryMonitor.kt`:** Zero-allocation Android `Visualizer` FFT capture (30 FPS foreground / ~4 Hz background) feeding 7-band perceptual energy, 15-band RTA visualization, live BPM/onset tracking, and real-time 5-stem instrument decoding. Includes backward wall-clock jump protection and Bluetooth zero-jitter video sync clearing.
+- **`StudioMediaNotificationListener.kt`:** Optional system media-session listener for track title/artist/package detection (YouTube, YouTube Music, Spotify, local players) with `350 ms` Bluetooth short-video/Reels debounce.
 
-### Layer 2: AI Brain, Zero-Heap Manifolds & Instrument Decoder (`< 25 MB` Heap)
-- **`DeviceMediaAgent.kt` & `DeviceCalibrationEngine.kt`:**
-  - Classifies and calibrates all 7 hardware classes (`PHONE_SPEAKER`, `PARTY_SPEAKER`, `BLUETOOTH_EARBUDS`, `HEADPHONES`, `USB_DAC`, `CAR_AUDIO`, and `HOME_THEATER` / `BUS_PA_SYSTEM`) using speaker-first priority so portable Bluetooth speakers (`Boult BassBox Q60`, JBL, boAt Stone) always map to `PARTY_SPEAKER` (`Speaker XTC Wide`) and never `CAR_AUDIO`.
-  - Automatically purges stale speaker-to-`CAR_AUDIO` cache entries on startup unless explicitly locked via `Change Type`.
-- **`DeviceAcousticManifold100M.kt` & `PhoneSpeakerManifold5M.kt`:**
-  - Zero-heap memory-mapped device calibration banks (`< 2 MB` each) providing driver roll-off, cabinet resonance cuts, micro-Haas anti-comb-filtering delays, and `< 140 Hz` mono sub-bass anchors in `< 5 ms`.
-- **`SongIqEngine.kt`, `PahariMusicManifold100M.kt`, `AllGenreMusicManifold100M.kt` & `AbsoluteSoundManifold1B.kt`:**
-  - Combines the 100M Pahari Acoustic Manifold (Fast Nati, Pahari Mujra, Pahadi Pop/Trap, Bansuri Folk), the 100M All-Genre Music Manifold (Electronic/EDM, Hip-Hop/Trap, Pop/Bollywood, Rock/Metal/Live, Acoustic/Classical/Jazz, Gaming/Cinema/Podcast), and the 1B Unified Acoustic Manifold (`AbsoluteSoundManifold1B`) off the Main thread on `Dispatchers.IO`.
-- **`InstrumentPositionDecoder.kt`:**
-  - Zero-allocation real-time FFT + harmonic/transient decoder achieving `>= 80%` mix-stage localization accuracy across 5 instrument roles (`KICK_DHOL_SUB -> SUB/BL/BR`, `LEAD_VOCALS -> C`, `BANSURI_FLUTE_MELODY -> FL/FR/L/R`, `PERCUSSION_JHANJHAR_AIR -> SL/SR`, `HARMONIUM_SYNTH_PAD -> LR/RL/BL/BR`) with `>= 0.78f` confidence gating and EMA smoothing.
-
-### Layer 3: Hardware DSP, Sound Separation & Safety Guards
+### 2. Local Offline DSP & AI Engines (`com.example.dsp`)
 - **`HardwareDspController.kt`:**
-  - Updates Android `DynamicsProcessing` (API 28+) and fallback `Equalizer` in place with zero audio dropouts across `10-Band`, `15-Band`, and `Parametric PEQ` (including imported 11–15 band Equalizer APO `.txt` curves with strictly ascending center frequencies).
-  - Drives the Industry Rack (`M/S Imager`, `Sub-Bass Exciter`, `Multiband Glue & Transient Punch`, `-0.5 dBTP` True-Peak Limiter), 7 Master DSP Modes, 6 Beta DSP Modes, and 4-layer Genre-Aware `Sound Separation` (`Auto AI`, `Electronic / EDM`, `Pahari / Folk`, `Hip-Hop / Pop`, `Rock / Live`, `Cinema / Spatial`).
-  - Enforces dynamic 2D Euclidean proximity speaker weights from `MASTER`, asymmetric `flowLrDelta` panning caps per device class, Zero Volume-Dip preamp bounds (`-2.0..0.0 dB`), `Pin-ON` ("Build Around It") locks, and Dolby Atmos Synergy `±3.5 dB` caps.
+  - **Android 9+ (API 28+):** `DynamicsProcessing` mastering chain comprising:
+    1. **Input Gain Stage** (Constant-Power L/R Balance + Clipping Guard headroom)
+    2. **Pre-EQ** (10-Band ISO / 15-Band Precision / 10-Band PEQ projection)
+    3. **4-Band Multiband Compressor (MBC)** (`160 / 600 / 3500 / 16000 Hz`)
+    4. **8-Band Independent L/R Post-EQ** (`120 / 220 / 360 / 1100 / 2800 / 5500 / 10000 / 20000 Hz`) executing **6-Zone Spatial Stem Separation** (`Sub-Bass/808`, `Kick Punch`, `Mud Carve`, `Lead Vocals`, `Melody/Guitars`, `Air/Percussion`) with mono-locked sub & vocal anchors (`L == R`) and smooth motion slewing.
+    5. **True-Peak Limiter** (`-2.0` to `-0.1 dBTP`).
+  - **Android 8 (API 26–27) / OEM Fallback:** Automatic fallback to legacy `Equalizer`, `BassBoost`, and `Virtualizer`.
+  - **Dolby Atmos Auto-Synergy:** Cooperative `±3.5 dB` EQ/PEQ caps and restrained spatial/exciter scaling when system Dolby Atmos is active.
+- **`InstrumentPositionDecoder.kt`:** Zero-allocation FFT harmonic/transient 5-stem classifier (`SUB_BASS_808`, `BASS_DRUM_KICK`, `LEAD_VOCALS`, `MELODY_GUITARS_SYNTH`, `AIR_PERCUSSION`) driving real-time 6-Zone Post-EQ separation.
+- **`SongIqEngine.kt`:** 4-Stage local AI arbitration engine combining `CentroidBankEngine`, `AbsoluteSoundManifold1B`, `AllGenreMusicManifold100M`, `PahariMusicManifold100M`, `PhoneSpeakerManifold5M`, `DeviceCalibrationEngine`, `Master360MotionEngine`, and `PresetLibraryAiIntelligence`. Honors all 19 granular **AI Access** switches, independent Industry Rack processor locks, per-band EQ/PEQ locks, `[FLOW]` node locks, and Pin-ON enhancers.
+- **`PresetLibraryAiIntelligence.kt`:** Indexes and scores all **236 Built-In Industry & World Presets** (25 flagship + 211 World Genres) plus User Presets with 14 Earth song types, 8 real-time musical sections, anti-thrashing hysteresis, and beat-synced ramp durations.
+- **`SelfImprovingAcousticCritic.kt`:** Closed-loop local acoustic critic evaluating harshness, mud, headroom, and stem clarity to refine per-device taste residuals and 5-stem separation weights bounded strictly within `[0.85f..1.25f]`.
+- **`DeviceMediaAgent.kt`:** Deterministic hardware output classifier with speaker-first priority rules and strict word-boundary car-audio token matching.
 
-### Layer 4: UI & System Controls
-- **`EqualizerScreen.kt` (`[EQ]`):** 10-Band, 15-Band, and Parametric PEQ with live RTA overlay, per-band manual locks, `AUDIO TARGET MEMORY` with `Change Type` override, and Equalizer APO `.txt` import/export.
-- **`DspEffectsScreen.kt` (`[DSP]`):** 7 Master DSP modes, 6 Beta DSP modes, Industry Rack, 19+ Industry & User Presets, and level-matched `A/B` bypass.
-- **`FlowSpeakerMapScreen.kt` (`[FLOW]`):** 360° 13-node radar with subtle geometric pipe-squeezing motion (theme colors only, zero neon glow), `AI Choreo` / `360° Orbit` / `8D Sweep` / `Beat Drift` / manual drag, and genre-aware `Sound Separation` chips.
-- **`SettingsScreen.kt` (`[PRO]`):** Master `AI Access` toggle, `Dolby Atmos Synergy`, `Per-App Auto-Profiles`, and live `ON_RESUME`-refreshed `Permissions` rows.
-- **`StudioEqTileService.kt` & `StudioAudioService.kt`:** Quick Settings Tile toggling background DSP service ON/OFF with 6 monochrome animated EQ bar frames (`250 ms` while shade is open and audio is active; `0%` CPU when shade is closed).
+### 3. State Management & Local Storage (`com.example.viewmodel`, `com.example.data`, `com.example.model`)
+- **`StudioEqViewModel.kt`:** Central MVVM coordinator exposing immutable `StateFlow<StudioUiState>`, debounced persistence, Equalizer APO `.txt` import/export, 100M device search, and zero-leak coroutine lifecycles.
+- **`StudioStorageRepository.kt`:** Atomic file-backed JSON storage inside private app storage for profiles, user presets, cached song profiles (including 6-zone separation mode & strength), and compact per-device taste residuals + critic-trained separation weights.
+
+### 4. Jetpack Compose Material 3 UI (`com.example.ui`, `com.example.ui.components`, `com.example.ui.theme`)
+- **Matte Hardware Aesthetic (`StudioTheme`):** Strictly matte color tokens with zero neon glow/blur and full `Compact` / `Medium` / `Expanded` adaptive layouts (portrait `NavigationBar`, landscape/tablet `NavigationRail`).
+- **Four Primary Console Screens:**
+  1. **`EqConsoleScreen.kt`:** Live 15-band RTA spectrum overlay, 10-Band / 15-Band / 10-Band PEQ editors, Preamp/Headroom, Enhancers (with Pin-ON), and 100M Device Type calibration.
+  2. **`DspStudioScreen.kt`:** 236 Industry & World Presets + User Presets (`ReorderablePresetsGrid.kt`), 100M Device Auto-Search (`DeviceSearch100MSection.kt`), Master DSP, Industry Rack (4 independent processors), Beta DSP, and 360° Spatial Engine.
+  3. **`FlowSpeakerMapScreen.kt`:** Interactive 13-node `[FLOW]` canvas (`InteractiveSpeakerMapCanvas.kt`), 6-Zone Spatial Stem Separation controls (`Natural` / `Studio` / `Ultra`), Orbit Choreography, and Channel Matrix with 30 FPS telemetry isolated strictly in leaf composables.
+  4. **`SettingsScreen.kt`:** Global & per-section AI Access matrix, Dolby Atmos Auto-Synergy diagnostics (`AudioEngineDiagnosticCard.kt`), Equalizer APO import/export, and Acoustic Critic controls.

@@ -149,7 +149,9 @@ class StudioStorageRepository(private val rootDir: File) {
         val phoneManifold5MPresetId: Int? = null,
         val recommendedOrbitSpeed: Float = 0.55f,
         val recommendedOrbitRadius: Float = 0.24f,
-        val peqBands: List<PeqBand>? = null
+        val peqBands: List<PeqBand>? = null,
+        val soundSeparationMode: SoundSeparationMode? = null,
+        val soundSeparationStrength: Float? = null
     )
 
     data class DeviceTasteResidual(
@@ -158,12 +160,15 @@ class StudioStorageRepository(private val rootDir: File) {
         val sampleCount: Int = 0,
         val trainedSepWeights: List<Float> = emptyList()
     ) {
+        val hasTrainedSepWeights: Boolean
+            get() = trainedSepWeights.size == 5 && trainedSepWeights.any { abs(it - 1.0f) >= 0.01f }
+
         val hasLearnedTaste: Boolean
-            get() = sampleCount > 0 && (
+            get() = (sampleCount > 0 && (
                 bandDeltas.any { abs(it) >= 0.04f } ||
                     abs(spatialWidthDelta) >= 0.01f ||
                     trainedSepWeights.any { abs(it - 1.0f) >= 0.02f }
-                )
+                )) || hasTrainedSepWeights
     }
 
     private val canonicalRoot: File = rootDir.canonicalFile.also { if (!it.exists()) it.mkdirs() }
@@ -579,6 +584,16 @@ class StudioStorageRepository(private val rootDir: File) {
                 recommendedOrbitRadius = safeFloat(o.optDouble("recommendedOrbitRadius", 0.24), 0.24f).coerceIn(0.08f, 0.34f),
                 peqBands = o.optJSONArray("peqBands")?.let { arr ->
                     parsePeqBands(arr).takeIf { it.isNotEmpty() }
+                },
+                soundSeparationMode = if (o.has("soundSeparationMode")) {
+                    SoundSeparationMode.fromId(o.optString("soundSeparationMode", ""))
+                } else {
+                    null
+                },
+                soundSeparationStrength = if (o.has("soundSeparationStrength")) {
+                    safeFloat(o.optDouble("soundSeparationStrength", 1.0), 1.0f).coerceIn(0.65f, 1.30f)
+                } else {
+                    null
                 }
             )
         }.getOrNull()
@@ -635,6 +650,12 @@ class StudioStorageRepository(private val rootDir: File) {
                 put("recommendedOrbitSpeed", profile.recommendedOrbitSpeed.coerceIn(0.15f, 1.50f).toDouble())
                 put("recommendedOrbitRadius", profile.recommendedOrbitRadius.coerceIn(0.08f, 0.34f).toDouble())
                 profile.peqBands?.takeIf { it.isNotEmpty() }?.let { put("peqBands", serializePeqBands(it)) }
+                profile.soundSeparationMode?.let { put("soundSeparationMode", it.id) }
+                profile.soundSeparationStrength?.let {
+                    if (it.isFinite()) {
+                        put("soundSeparationStrength", it.coerceIn(0.65f, 1.30f).toDouble())
+                    }
+                }
             }
         )
         writeAtomically(songCacheFile, root.toString())
@@ -944,11 +965,11 @@ class StudioStorageRepository(private val rootDir: File) {
                 } else {
                     emptyList()
                 }
-                if (count > 0) {
+                if (count > 0 || trainedWeights.size == 5) {
                     out[devKey] = DeviceTasteResidual(
                         bandDeltas = deltas,
                         spatialWidthDelta = widthDelta,
-                        sampleCount = count,
+                        sampleCount = count.coerceAtLeast(if (trainedWeights.size == 5) 1 else 0),
                         trainedSepWeights = trainedWeights
                     )
                 }
@@ -959,8 +980,8 @@ class StudioStorageRepository(private val rootDir: File) {
 
     fun saveTasteResiduals(residuals: Map<String, DeviceTasteResidual>) {
         val trimmed = residuals.entries
-            .filter { it.key.isNotBlank() && it.value.sampleCount > 0 }
-            .sortedByDescending { it.value.sampleCount }
+            .filter { it.key.isNotBlank() && (it.value.sampleCount > 0 || it.value.trainedSepWeights.size == 5) }
+            .sortedByDescending { it.value.sampleCount.coerceAtLeast(if (it.value.trainedSepWeights.size == 5) 1 else 0) }
             .take(MAX_TASTE_DEVICES)
             .toMutableList()
 

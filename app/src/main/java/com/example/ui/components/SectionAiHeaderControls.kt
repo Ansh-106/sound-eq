@@ -175,14 +175,16 @@ fun SectionAiHeaderControls(
         if (manualLocked) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
                     color = studioColors.bypassAmberContainer,
                     shape = RoundedCornerShape(999.dp),
                     border = BorderStroke(0.5.dp, studioColors.bypassAmber.copy(alpha = 0.7f)),
-                    modifier = Modifier.testTag("manual_lock_pill_$sectionKey")
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .testTag("manual_lock_pill_$sectionKey")
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -199,10 +201,15 @@ fun SectionAiHeaderControls(
                             text = "Manual Lock",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Medium,
-                            color = studioColors.bypassAmber
+                            color = studioColors.bypassAmber,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
+
+                Spacer(Modifier.weight(1f))
 
                 OutlinedButton(
                     onClick = onUnlockForAi,
@@ -223,7 +230,9 @@ fun SectionAiHeaderControls(
                     Text(
                         text = "Unlock for AI",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }

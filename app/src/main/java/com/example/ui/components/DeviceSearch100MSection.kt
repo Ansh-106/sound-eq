@@ -35,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,7 +69,7 @@ fun DeviceSearch100MSection(
     val studioColors = LocalStudioColors.current
     val primaryColor = MaterialTheme.colorScheme.primary
     val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
-    var browseExpanded by remember { mutableStateOf(false) }
+    var browseExpanded by rememberSaveable { mutableStateOf(false) }
 
     val showResults = query.isNotBlank() || browseExpanded
 

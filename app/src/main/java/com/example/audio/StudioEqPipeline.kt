@@ -130,13 +130,19 @@ object StudioEqPipeline {
         val liveDevice = StudioAudioRuntime.liveOutputDevice.value
         val outputKind = StudioAudioRuntime.liveOutputKind.value
         val track: MediaTrackInfo = StudioAudioRuntime.currentTrack.value
-        val category = deviceCategoryOverride ?: when (outputKind) {
-            ConnectedOutputKind.PHONE_SPEAKER -> DeviceCategory100M.PHONE_SPEAKER
-            ConnectedOutputKind.BLUETOOTH_SPEAKER -> DeviceCategory100M.PARTY_SPEAKER
-            ConnectedOutputKind.BLUETOOTH_HEADPHONES -> DeviceCategory100M.TWS_EARBUDS
-            ConnectedOutputKind.WIRED_HEADPHONES,
-            ConnectedOutputKind.USB_DAC -> DeviceCategory100M.OVER_EAR_IEM
-        }
+        val prevSnap = _snapshot.value
+        val sameLiveDevice = prevSnap.deviceName.isNotBlank() &&
+            prevSnap.deviceName == liveDevice.deviceName &&
+            prevSnap.outputKind == outputKind
+        val category = deviceCategoryOverride
+            ?: if (sameLiveDevice) prevSnap.deviceCategory100M
+            else when (outputKind) {
+                ConnectedOutputKind.PHONE_SPEAKER -> DeviceCategory100M.PHONE_SPEAKER
+                ConnectedOutputKind.BLUETOOTH_SPEAKER -> DeviceCategory100M.PARTY_SPEAKER
+                ConnectedOutputKind.BLUETOOTH_HEADPHONES -> DeviceCategory100M.TWS_EARBUDS
+                ConnectedOutputKind.WIRED_HEADPHONES,
+                ConnectedOutputKind.USB_DAC -> DeviceCategory100M.OVER_EAR_IEM
+            }
         val dsp = StudioAudioRuntime.hardwareDsp
         val dolbyActive = dsp.isDolbySynergyActive
         val calSpec = DeviceCalibrationEngine.getCalibrationSpec(
@@ -213,9 +219,10 @@ object StudioEqPipeline {
         synchronized(dspSyncLock) {
             val dsp = StudioAudioRuntime.hardwareDsp
             val liveDev = StudioAudioRuntime.liveOutputDevice.value
+            val normDevName = com.example.dsp.DeviceMediaAgent.normalizeDeviceKey(liveDev.deviceName)
             val isCar = _snapshot.value.deviceCategory100M == DeviceCategory100M.CAR_AUDIO ||
-                liveDev.deviceName.contains("car", ignoreCase = true) ||
-                liveDev.deviceName.contains("auto", ignoreCase = true)
+                (!com.example.dsp.DeviceMediaAgent.hasSpeakerPriorityToken(normDevName) &&
+                    com.example.dsp.DeviceMediaAgent.hasExplicitCarAudioToken(normDevName, liveDev.bluetoothDeviceClass))
             dsp.isCarAudioRoute = isCar
 
             val aiEnabled = _snapshot.value.aiAccessEnabled && StudioAudioRuntime.aiAccessEnabled
@@ -266,6 +273,12 @@ object StudioEqPipeline {
     private var lastBtFlowSepEnabled: Boolean? = null
 
     @Volatile
+    private var lastBtFlowSepMode: SoundSeparationMode? = null
+
+    @Volatile
+    private var lastBtFlowSepStrength: Float = Float.NaN
+
+    @Volatile
     private var lastBtFlowSpatialMode: SpatialRenderMode? = null
 
     @Volatile
@@ -283,6 +296,8 @@ object StudioEqPipeline {
             bluetoothFlowTicksThrottledCount = 0L
             bluetoothFlowTicksDispatchedCount = 0L
             lastBtFlowSepEnabled = null
+            lastBtFlowSepMode = null
+            lastBtFlowSepStrength = Float.NaN
             lastBtFlowSpatialMode = null
             lastBtFlowAiAccessEnabled = null
         }
@@ -315,7 +330,12 @@ object StudioEqPipeline {
                     (StudioAudioRuntime.isBluetoothOutputActive() || StudioAudioRuntime.isBluetoothOutputKind(_snapshot.value.outputKind)))
             if (isBluetooth && !forceDispatch) {
                 val jumpDist = kotlin.math.hypot(masterX - dsp.liveMasterX, masterY - dsp.liveMasterY)
+                val curSepMode = profile.effectiveSoundSeparationMode
+                val curSepStrength = profile.soundSeparationStrength
                 val structuralChanged = (lastBtFlowSepEnabled != profile.soundSeparationEnabled) ||
+                    (lastBtFlowSepMode != curSepMode) ||
+                    lastBtFlowSepStrength.isNaN() ||
+                    kotlin.math.abs(curSepStrength - lastBtFlowSepStrength) >= 0.02f ||
                     (lastBtFlowSpatialMode != profile.spatialMode) ||
                     (lastBtFlowAiAccessEnabled != aiEnabled)
                 val elapsedMs = nowUptimeMs - lastBtFlowDispatchUptimeMs
@@ -329,6 +349,8 @@ object StudioEqPipeline {
                 }
                 lastBtFlowDispatchUptimeMs = nowUptimeMs
                 lastBtFlowSepEnabled = profile.soundSeparationEnabled
+                lastBtFlowSepMode = curSepMode
+                lastBtFlowSepStrength = curSepStrength
                 lastBtFlowSpatialMode = profile.spatialMode
                 lastBtFlowAiAccessEnabled = aiEnabled
                 bluetoothFlowTicksDispatchedCount++

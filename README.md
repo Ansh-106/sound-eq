@@ -1,36 +1,95 @@
-# Studio EQ (Android)
+# Studio EQ
 
-**Studio EQ** is a lightweight, low-latency 10-band studio audio equalizer, 3D spatial soundstage processor, and adaptive acoustic DSP engine for Android (**Android 8.0–17+**, `minSdk = 26`, `targetSdk = 36`, optimized for **4 GB+ RAM** devices with `< 30 MB` foreground / `< 15 MB` background footprint).
+**Studio EQ** is a 100% local, offline Android audio mastering & spatial DSP studio built with Kotlin and Jetpack Compose (`minSdk 26`, `targetSdk 36`, `< 25 MB` Java heap). It runs entirely on-device with **no internet permission, no cloud calls, no accounts, and no telemetry**.
 
-## Highlights
+---
 
-- **Universal Android Audio DSP Engine:**
-  - Native `DynamicsProcessing` HAL pipeline on Android 9+ (`10-band Pre-EQ`, `3-band MBC` with phase-coherent `< 140 Hz` mono sub-bass anchor, `6-band De-Harshed Post-EQ`, `True-Peak Limiter`, and independent `L/R` input gain).
-  - Automatic vendor-HAL / Android 8.0–8.1 fallback to native `Equalizer` + `BassBoost` + `Virtualizer` + `LoudnessEnhancer`.
-  - Zero-heap `MappedByteBuffer` 10-band biquad lookup engine (`CoreTenBandDspEngine`) and 2-stage centroid LUT banks (`11M DSP`, `EQ LUT`, and `1M Stereo Pre-Layout`).
-- **10-Band Graphic EQ & Clamped Preamp:**
-  - ISO center bands `31 Hz – 16 kHz` (`-12.0..+12.0 dB`) with real-time spline curve, double-tap band reset, Reset Flat, and instant A/B Bypass.
-  - Zero-drop clamped Preamp (`-2.0..0.0 dB`) with slider and quick-step controls (`-2.0 dB`, `-0.6 dB`, `+0.3 dB`, `+0.5 dB`, `Reset Flat 0.0 dB`).
-- **Pin-ON ("Build Around It") Enhancers:**
-  - `Punch Bass`, `Vocal Clarity`, `High Air`, and `Spk Protect` stay pinned **ON** when enabled by the user—AI never turns them off automatically and instead tunes surrounding EQ, headroom, stereo width, and DSP around them. Turning a toggle **OFF** returns control to AI.
-- **Per-Section AI Access & Zero Snap-Back Locks:**
-  - Master **AI Access** plus per-section and per-processor AI switches across `Industry & User Presets`, `7 Master DSP Modes`, `Sub-Bass Exciter`, `Multiband Glue & Transient Punch`, `True-Peak Limiter`, `M/S Imager`, `6 Beta DSP Modes`, `3D Spatial Soundstage` (`Binaural HRTF` / `Speaker XTC Wide`), `L/R Channel Balance`, and all **13 `[FLOW]` 360° speaker nodes** with live acoustic focus tracking.
-  - Manual edits engage a `Manual Lock` pill with zero snap-back until unlocked.
-- **Optional Cloud Sync & Hybrid Gemini Cloud Advisor:**
-  - Optional non-blocking **Firebase Firestore** sync (signed in via Google Sign-In / Jetpack Credential Manager) for backing up user presets and settings on `Dispatchers.IO` without ever blocking offline audio startup.
-  - Optional **Cloud AI (Gemini API)** toggle with masked Settings API key override (`BuildConfig.GEMINI_API_KEY` fallback, HTTPS-only `2.5s` timeout, and instant `0 ms` fallback to local `MappedByteBuffer` banks).
-- **Battery & Privacy Hardening:**
-  - Screen-off / idle audio sleep, battery optimization whitelist helper (`PowerManager.isIgnoringBatteryOptimizations`), zero `WAKE_LOCK`, `usesCleartextTraffic="false"`, and zero hardcoded secrets.
+## Download & Install
 
-## Setup & Secrets
+1. Open the **[Releases](../../releases)** page of this repository.
+2. Download the latest `StudioEQ-vX.Y.Z-release.apk` (or `StudioEQ-vX.Y.Z-debug.apk`).
+3. On your Android device (Android 8.0 / API 26 or newer), open the downloaded APK and allow installation from your browser or file manager if prompted.
+4. Launch **Studio EQ**, grant optional notification/media access if you want live track-aware adaptation, and start playing audio in any music, podcast, or video app.
 
-1. Copy `.env.example` to `.env` (or configure secrets in the **AI Studio Secrets** panel) and provide your own `GEMINI_API_KEY` if using the optional Gemini Cloud Advisor. Never commit `.env` or real API keys.
-2. Build and run unit tests:
+---
+
+## Core Features (100% Local Offline)
+
+- **Multi-Mode Hardware Equalizer:**
+  - **10-Band ISO Graphic EQ** (`31 Hz – 16 kHz`), **15-Band Precision EQ**, and **10-Band Parametric EQ (PEQ)** with live Frequency, Gain, Q, and Filter Type editing (`LOW_SHELF`, `PEAKING`, `HIGH_SHELF`).
+  - Zero-volume-dip loudness matching, true Clipping Guard, and Loudness-Matched Bypass comparison.
+- **Full Mastering DSP Chain (`DynamicsProcessing` on Android 9+ with Legacy Fallback):**
+  - **4-Band Multiband Compressor (MBC)** (`160 / 600 / 3500 / 16000 Hz`) with Industry Rack controls (`[M/S] Stereo Imager`, `Sub-Bass Exciter`, `Multiband Glue & Transient Punch`, `True-Peak Limiter`).
+  - **8-Band Independent L/R Post-EQ** powering **6-Zone Spatial Stem Separation** (`Sub-Bass / 808`, `Kick Punch`, `Mud Carve`, `Lead Vocals`, `Melody / Guitars`, `Air / Percussion`) with **Natural (`0.75x`)**, **Studio (`1.00x`)**, and **Ultra (`1.30x`)** strength modes.
+- **Interactive 13-Node `[FLOW]` Speaker Map:**
+  - Real-time matte spatial canvas with draggable `MASTER` and 12 surround nodes (`FL, FR, C, L, R, SL, SR, RL, RR, SUB, TOP, REAR`), pipe-squeezing motion physics, live orbit modes (`AI Smart`, `360° Orbit`, `Figure-8`, `Audio Drift`, `Static Center`), and per-node manual locking.
+- **236 Built-In Presets + Self-Improving Local AI:**
+  - **236 curated presets** (25 Studio/Master/1M-Stereo presets + 211 World Genre presets) plus custom User Presets and Equalizer APO `.txt` import/export.
+  - On-device **4-Stage Song IQ Engine**, **1B Unified Sound Manifold**, **100M Device Calibration**, **100M Genre & Pahari Folk Manifolds**, and **Self-Improving Acoustic Critic** that learns per-device taste residuals and 5-stem separation weights completely offline.
+  - Granular **AI Access** switches for every EQ/DSP/Spatial/FLOW section and each Industry Rack processor, independent manual locks, and **Pin-ON** enhancer locks.
+- **Dolby Atmos Auto-Synergy & Bluetooth Low-Latency Protection:**
+  - Automatically detects system Dolby Atmos and applies cooperative `±3.5 dB` headroom caps so the two engines complement each other cleanly without harshness.
+  - Bluetooth A2DP low-latency protection (`220 ms` flow dispatch throttle, `350 ms` short-video/Reels track debounce, and zero-jitter video sync) prevents audio-video drift and buffer underruns.
+
+---
+
+## Build from Source
+
+### Prerequisites
+- **JDK 21** (Temurin / OpenJDK 21)
+- **Android SDK** (`compileSdk 36.1`, `minSdk 26`, `targetSdk 36`)
+
+### Setup & Build Steps
+
+1. **Clone the repository:**
    ```bash
-   gradle :app:assembleDebug
-   gradle :app:testDebugUnitTest
+   git clone <your-repo-url>
+   cd StudioEQ
    ```
 
-## Attribution
+2. **Prepare the local signing keystore (`debug.keystore`):**
+   If `debug.keystore.base64` is present in the project root:
+   ```bash
+   base64 -d debug.keystore.base64 > debug.keystore
+   ```
+   Or generate a fresh local debug keystore with `keytool`:
+   ```bash
+   keytool -genkeypair -v -keystore debug.keystore \
+     -storepass android -alias androiddebugkey -keypass android \
+     -keyalg RSA -keysize 2048 -validity 10000 \
+     -dname "CN=Android Debug,O=Android,C=US"
+   ```
 
-Inspired by and respectfully acknowledging the open-source Windows **[Equalizer APO](https://sourceforge.net/projects/equalizerapo/)** project created by **Jonas Thedering**. Studio EQ for Android is an independent Kotlin / Jetpack Compose implementation built on Android native audio effect APIs.
+3. **Create `.env` (placeholder only — no API key needed):**
+   ```bash
+   cp .env.example .env
+   ```
+   > Studio EQ is **100% local offline** and never makes network or Gemini API requests. `.env` is only read by the Secrets Gradle Plugin during Gradle configuration.
+
+4. **Run unit tests and build the APKs:**
+   - **macOS / Linux:**
+     ```bash
+     chmod +x ./gradlew
+     ./gradlew :app:testDebugUnitTest :app:assembleRelease :app:assembleDebug
+     ```
+   - **Windows (Command Prompt / PowerShell):**
+     ```bat
+     gradlew.bat :app:testDebugUnitTest :app:assembleRelease :app:assembleDebug
+     ```
+
+5. **Locate built APKs:**
+   - Release APK: `app/build/outputs/apk/release/app-release.apk`
+   - Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
+
+---
+
+## Privacy & Permissions
+
+Studio EQ intentionally omits `INTERNET`, `WAKE_LOCK`, and `RECEIVE_BOOT_COMPLETED` from `AndroidManifest.xml`. All EQ profiles, song caches, user presets, and acoustic critic weights remain stored strictly in private on-device app storage.
+
+---
+
+## Attribution & License
+
+- Preset import/export supports the standard **Equalizer APO** `.txt` filter format (thanks to the [Equalizer APO](https://sourceforge.net/projects/equalizerapo/) project for defining the open text interchange format).
+- Licensed under the **[MIT License](LICENSE)** — Copyright (c) 2026 Studio EQ.

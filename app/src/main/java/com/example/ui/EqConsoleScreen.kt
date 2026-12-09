@@ -160,7 +160,7 @@ fun EqConsoleScreen(
     val profile = state.profile
     val primaryColor = MaterialTheme.colorScheme.primary
     val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
-    var eqSearchExpanded by remember { mutableStateOf(false) }
+    var eqSearchExpanded by rememberSaveable { mutableStateOf(false) }
     var deviceTypePickerExpanded by remember { mutableStateOf(false) }
 
     val bandGainCallbacks = remember(onSetBandGain) {

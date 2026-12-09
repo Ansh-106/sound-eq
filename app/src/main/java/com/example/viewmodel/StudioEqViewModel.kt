@@ -531,7 +531,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
 
         val stateBefore = _uiState.value
         val prelimClass = DeviceMediaAgent.classifyDevice(detected, stateBefore.manualDeviceTypeOverrides)
-        if (prevDevice?.deviceName != detected.deviceName || prevDevice?.target != detected.target) {
+        if (prevDevice?.deviceName != detected.deviceName || prevDevice.target != detected.target) {
             acousticCritic.resetWindow()
         }
 
@@ -3017,7 +3017,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                     phoneManifold5MPresetId = result.phoneManifold5MPresetId,
                     recommendedOrbitSpeed = result.masterChoreography.recommendedSpeed,
                     recommendedOrbitRadius = result.masterChoreography.recommendedRadius,
-                    peqBands = result.peqBands
+                    peqBands = result.peqBands,
+                    soundSeparationMode = result.recommendedSeparationMode,
+                    soundSeparationStrength = result.recommendedSeparationStrength
                 )
             )
         }
@@ -3289,8 +3291,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         album = "${track.genre} ${track.album}".trim(),
                         packageName = track.packageName
                     )
-                    val cachedSepAuto = cachedGenreFamily.recommendedSeparationMode
-                    val rawCachedSepStrength = when (cachedGenreFamily) {
+                    val cachedSepAuto = cached.soundSeparationMode ?: cachedGenreFamily.recommendedSeparationMode
+                    val rawCachedSepStrength = (cached.soundSeparationStrength ?: when (cachedGenreFamily) {
                         com.example.dsp.AllGenreMusicManifold100M.MusicGenreFamily.PODCAST_GAMING_SPEECH -> 0.72f
                         com.example.dsp.AllGenreMusicManifold100M.MusicGenreFamily.ACOUSTIC_CLASSICAL_JAZZ,
                         com.example.dsp.AllGenreMusicManifold100M.MusicGenreFamily.INDIAN_CLASSICAL_GHAZAL,
@@ -3302,7 +3304,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         com.example.dsp.AllGenreMusicManifold100M.MusicGenreFamily.PUNJABI_BHANGRA,
                         com.example.dsp.AllGenreMusicManifold100M.MusicGenreFamily.GAMING_CINEMA_PODCAST -> 1.18f
                         else -> 1.12f
-                    }.let { base ->
+                    }).let { base ->
                         var v = base
                         if (target == AudioTarget.PHONE_SPEAKER) v = v.coerceAtMost(1.15f)
                         if (s.isDolbySynergyActive) v = v.coerceAtMost(0.90f)

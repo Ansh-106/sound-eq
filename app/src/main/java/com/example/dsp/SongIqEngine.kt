@@ -1613,10 +1613,15 @@ class SongIqEngine(
 
         // Stage 1: Track & Route Classifier AI (Genre-first inspection from YouTube, YT Music, Spotify & streaming apps)
         val titleMeta = genreFirstMeta.ifBlank { "Live Acoustic Stream" }
+        val activeAllGenre = allGenreMatch?.takeIf {
+            it.isExplicitGenreMatch || it.matchConfidence >= 0.78f
+        }
         val trackFlavor = pahariMatch?.subGenre?.label
-            ?: (if (allGenreMatch != null && allGenreMatch.isExplicitGenreMatch) allGenreMatch.genreFamily.displayName else classifyTrackFlavor(titleMeta))
+            ?: activeAllGenre?.genreFamily?.displayName
+            ?: classifyTrackFlavor(titleMeta)
         val trackSeedBands: FloatArray = pahariMatch?.bands10?.toFloatArray()
-            ?: (if (allGenreMatch != null && allGenreMatch.isExplicitGenreMatch) allGenreMatch.band10GainsDb.toFloatArray() else buildDeterministicTrackCurve(titleMeta, trackFlavor))
+            ?: activeAllGenre?.band10GainsDb?.toFloatArray()
+            ?: buildDeterministicTrackCurve(titleMeta, trackFlavor)
 
         val subE = fft7[0]
         val bassE = fft7[1]
@@ -1677,20 +1682,22 @@ class SongIqEngine(
                 recommendedBetaDsp = pahariMatch.betaDsp,
                 spatialScore = max(rawSpatialDecision.spatialScore, 97.5f)
             )
-        } else if (allGenreMatch != null && allGenreMatch.isExplicitGenreMatch && !rawSpatialDecision.phoneManifold5MActive) {
+        } else if (activeAllGenre != null && !rawSpatialDecision.phoneManifold5MActive) {
+            val agm = activeAllGenre
+            val isUsbDac = resolvedKind == ConnectedOutputKind.USB_DAC
             rawSpatialDecision.copy(
-                stereoLayoutName = allGenreMatch.genreFamily.stereoLayoutName,
-                stereoVocalCenterFocus = allGenreMatch.vocalCenterFocus,
-                subMonoCutoffHz = allGenreMatch.subMonoCutoffHz,
-                spatialDeHarshAmount = allGenreMatch.deHarshAmount,
-                spatialMode = allGenreMatch.spatialMode,
-                spatialWidth = allGenreMatch.spatialWidth,
-                spatialDepth = allGenreMatch.spatialDepth,
-                spatialRoomSize = allGenreMatch.spatialRoomSize,
-                recommendedBetaDsp = allGenreMatch.betaDsp,
-                recommendedMsWidth = allGenreMatch.msWidthMultiplier,
-                spatialScore = max(rawSpatialDecision.spatialScore, 96.8f),
-                summary = allGenreMatch.summaryLine
+                stereoLayoutName = agm.genreFamily.stereoLayoutName,
+                stereoVocalCenterFocus = agm.vocalCenterFocus,
+                subMonoCutoffHz = agm.subMonoCutoffHz,
+                spatialDeHarshAmount = agm.deHarshAmount,
+                spatialMode = if (isUsbDac) SpatialRenderMode.BINAURAL else agm.spatialMode,
+                spatialWidth = agm.spatialWidth,
+                spatialDepth = agm.spatialDepth,
+                spatialRoomSize = if (isUsbDac) minOf(agm.spatialRoomSize, rawSpatialDecision.spatialRoomSize, 0.16f) else agm.spatialRoomSize,
+                recommendedBetaDsp = agm.betaDsp,
+                recommendedMsWidth = agm.msWidthMultiplier,
+                spatialScore = max(rawSpatialDecision.spatialScore, if (agm.isExplicitGenreMatch) 96.8f else 95.4f),
+                summary = agm.summaryLine
             )
         } else {
             rawSpatialDecision
@@ -1771,7 +1778,7 @@ class SongIqEngine(
         )
 
         // Classify live Song Type (14 Earth types) & Real-Time Musical Section (8 sections)
-        val liveSongClassification = PresetLibraryAiIntelligence.classifySongAndSection(
+        val rawSongClassification = PresetLibraryAiIntelligence.classifySongAndSection(
             fft7 = fft7,
             cleanTitle = stripYoutubeBoilerplate(titleMeta),
             packageName = track.packageName,
@@ -1782,15 +1789,47 @@ class SongIqEngine(
             spectralDelta = spectralDelta,
             songAvgEnergy = sectionDirector.getSongAvgEnergy()
         )
+        val liveSongClassification = if (pahariMatch == null &&
+            activeAllGenre != null &&
+            !activeAllGenre.isExplicitGenreMatch &&
+            genreFirstMeta.isBlank()
+        ) {
+            val mappedType = when (activeAllGenre.genreFamily) {
+                AllGenreMusicManifold100M.MusicGenreFamily.ELECTRONIC_EDM -> PresetLibraryAiIntelligence.SongType.ELECTRONIC_EDM_CLUB
+                AllGenreMusicManifold100M.MusicGenreFamily.HIP_HOP_TRAP -> PresetLibraryAiIntelligence.SongType.HIPHOP_TRAP_RNB
+                AllGenreMusicManifold100M.MusicGenreFamily.POP_BOLLYWOOD_DESI,
+                AllGenreMusicManifold100M.MusicGenreFamily.PUNJABI_BHANGRA -> PresetLibraryAiIntelligence.SongType.BOLLYWOOD_DESI_POP
+                AllGenreMusicManifold100M.MusicGenreFamily.ROCK_METAL_LIVE -> PresetLibraryAiIntelligence.SongType.ROCK_METAL_PUNK
+                AllGenreMusicManifold100M.MusicGenreFamily.ACOUSTIC_CLASSICAL_JAZZ -> PresetLibraryAiIntelligence.SongType.CLASSICAL_ORCHESTRAL
+                AllGenreMusicManifold100M.MusicGenreFamily.GAMING_CINEMA_PODCAST -> PresetLibraryAiIntelligence.SongType.CINEMA_SOUNDTRACK
+                AllGenreMusicManifold100M.MusicGenreFamily.INDIAN_CLASSICAL_GHAZAL,
+                AllGenreMusicManifold100M.MusicGenreFamily.DEVOTIONAL_SUFI_FOLK -> PresetLibraryAiIntelligence.SongType.INDIAN_FOLK_PAHARI
+                AllGenreMusicManifold100M.MusicGenreFamily.JAZZ_SOUL -> PresetLibraryAiIntelligence.SongType.JAZZ_BLUES_SOUL
+                AllGenreMusicManifold100M.MusicGenreFamily.LOFI_AMBIENT -> PresetLibraryAiIntelligence.SongType.ACOUSTIC_BALLAD_CHILL
+                AllGenreMusicManifold100M.MusicGenreFamily.PODCAST_GAMING_SPEECH -> PresetLibraryAiIntelligence.SongType.SPEECH_PODCAST
+            }
+            rawSongClassification.copy(songType = mappedType)
+        } else {
+            rawSongClassification
+        }
 
         // Evaluate ALL 236 Built-In Presets (25 Industry/Master/1M Stereo + 211 World Genres) + ALL User Presets
         // whenever Presets AI is allowed & unlocked (respecting hiddenBuiltInPresetIds).
         var matchedPresetDecision: StudioPreset? = null
         var fallbackCatalogPresetId: String? = null
         if (canPresets) {
+            val presetScoreTargetBands = if (pahariMatch == null && activeAllGenre != null && activeAllGenre.band10GainsDb.size >= 10) {
+                val gw = if (activeAllGenre.isExplicitGenreMatch) 0.65f else 0.55f
+                val bw = 1.0f - gw
+                FloatArray(10) { i ->
+                    (activeAllGenre.band10GainsDb[i] * gw + eqMatch.bands.getOrElse(i) { 0f } * bw)
+                }
+            } else {
+                eqMatch.bands
+            }
             val bestPresetPair = scoreCatalogAndUserPresets(
                 fft7 = fft7,
-                eqTargetBands = eqMatch.bands,
+                eqTargetBands = presetScoreTargetBands,
                 trackTitle = titleMeta,
                 trackFlavor = trackFlavor,
                 effectiveTarget = effectiveTarget,
@@ -2240,13 +2279,19 @@ class SongIqEngine(
                     speakerNodePercentages = mergedPct,
                     speakerNodeGains = mergedGains
                 )
-            } else if (allGenreMatch != null && allGenreMatch.isExplicitGenreMatch) {
+            } else if (activeAllGenre != null) {
+                val agm = activeAllGenre
                 val mergedPct = baseFlow.speakerNodePercentages.toMutableMap()
                 val mergedGains = baseFlow.speakerNodeGains.toMutableMap()
-                for ((key, pct) in allGenreMatch.flowNodePercentages) {
+                for ((key, pct) in agm.flowNodePercentages) {
                     if (!lockedFlowNodes.contains(key)) {
-                        mergedPct[key] = pct
-                        mergedGains[key] = ((pct / 100f) * 1.15f).coerceIn(0f, 1.0f)
+                        val finalPct = if (agm.isExplicitGenreMatch) {
+                            pct
+                        } else {
+                            ((pct * 0.60f) + ((mergedPct[key] ?: pct) * 0.40f)).roundToInt().coerceIn(0, 100)
+                        }
+                        mergedPct[key] = finalPct
+                        mergedGains[key] = ((finalPct / 100f) * 1.15f).coerceIn(0f, 1.0f)
                     }
                 }
                 baseFlow.copy(
@@ -2291,12 +2336,13 @@ class SongIqEngine(
                 recommendedSpeed = pahariMatch.recommendedOrbitSpeed,
                 recommendedRadius = pahariMatch.recommendedOrbitRadius
             )
-        } else if (allGenreMatch != null && allGenreMatch.isExplicitGenreMatch) {
+        } else if (activeAllGenre != null) {
+            val agm = activeAllGenre
             rawMasterChoreography.copy(
-                shouldRotate = allGenreMatch.recommendedOrbitMode != MasterOrbitMode.STATIC_CENTER,
-                effectivePattern = allGenreMatch.recommendedOrbitMode,
-                recommendedSpeed = maxOf(rawMasterChoreography.recommendedSpeed, allGenreMatch.recommendedOrbitSpeed),
-                recommendedRadius = maxOf(rawMasterChoreography.recommendedRadius, allGenreMatch.recommendedOrbitRadius)
+                shouldRotate = agm.recommendedOrbitMode != MasterOrbitMode.STATIC_CENTER,
+                effectivePattern = agm.recommendedOrbitMode,
+                recommendedSpeed = maxOf(rawMasterChoreography.recommendedSpeed, agm.recommendedOrbitSpeed),
+                recommendedRadius = maxOf(rawMasterChoreography.recommendedRadius, agm.recommendedOrbitRadius)
             )
         } else {
             rawMasterChoreography
@@ -2310,12 +2356,12 @@ class SongIqEngine(
         val profileLabel = "Song IQ: $shortTitle ($trackFlavor)$presetSuffix"
         val srcTag = when {
             pahariMatch != null -> "100M Pahari"
-            allGenreMatch != null && allGenreMatch.isExplicitGenreMatch -> "100M Genre"
+            activeAllGenre != null -> "100M Genre"
             else -> winningSource.label
         }
         val phoneTag = if (spatialDecision.phoneManifold5MActive) " • 5M Phone-360" else ""
         val pahariTag = pahariMatch?.let { " • 100M Pahari ${it.formattedPresetId}" }
-            ?: allGenreMatch?.takeIf { it.isExplicitGenreMatch }?.let { " • 100M ${it.genreFamily.displayName} ${it.formattedPresetId}" }
+            ?: activeAllGenre?.let { " • 100M ${it.genreFamily.displayName} ${it.formattedPresetId}" }
             ?: ""
         val dolbyTag = if (dolbySynergyActive) " • Dolby Atmos Synergy" else ""
         val sectionTag = " • ${liveSongClassification.explanation}"
@@ -2332,8 +2378,8 @@ class SongIqEngine(
             val peqGainCap = if (dolbySynergyActive) 3.5f else 12.0f
             val peqTemplate = if (pahariMatch != null && pahariMatch.peqBands.isNotEmpty()) {
                 pahariMatch.peqBands
-            } else if (allGenreMatch != null && allGenreMatch.isExplicitGenreMatch && allGenreMatch.peqBands.isNotEmpty()) {
-                allGenreMatch.peqBands
+            } else if (activeAllGenre != null && activeAllGenre.peqBands.isNotEmpty()) {
+                activeAllGenre.peqBands
             } else {
                 unified1B.peqBands
             }

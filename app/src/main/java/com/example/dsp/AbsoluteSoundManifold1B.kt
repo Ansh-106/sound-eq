@@ -398,13 +398,17 @@ class AbsoluteSoundManifold1B(
                         val key = FLOW_NODE_ORDER[n].key
                         scratchFlow12[n] = pahariMatch.flowPercentages[key] ?: scratchFlow12[n]
                     }
-                } else if (allGenreMatch != null && allGenreMatch.isExplicitGenreMatch) {
+                } else if (allGenreMatch != null && (allGenreMatch.isExplicitGenreMatch || allGenreMatch.matchConfidence >= 0.78f)) {
+                    val genreWeight = if (allGenreMatch.isExplicitGenreMatch) 0.70f else 0.58f
+                    val baseWeight = 1.0f - genreWeight
                     for (i in 0 until 10) {
                         val genreDb = allGenreMatch.band10GainsDb.getOrElse(i) { 0f }
-                        scratchBands10[i] = (genreDb * 0.70f + scratchBands10[i] * 0.30f).coerceIn(-9.0f, 9.0f)
+                        scratchBands10[i] = (genreDb * genreWeight + scratchBands10[i] * baseWeight).coerceIn(-9.0f, 9.0f)
                     }
-                    masterDsp = allGenreMatch.masterDsp
-                    betaDsp = allGenreMatch.betaDsp
+                    val bassSum = ((fft7.getOrElse(0) { 0.8f } + fft7.getOrElse(1) { 0.8f }) * 0.5f)
+                    val isHeavyBeatDrop = !allGenreMatch.isExplicitGenreMatch && (bassSum >= 1.25f && safeFlux >= 0.30f)
+                    masterDsp = if (isHeavyBeatDrop) MasterDspMode.CLUB_PUNCH else allGenreMatch.masterDsp
+                    betaDsp = if (isHeavyBeatDrop) BetaDspMode.DYNAMIC_PHASE_BASS else allGenreMatch.betaDsp
                     orbitMode = allGenreMatch.recommendedOrbitMode
                     spatialMode = allGenreMatch.spatialMode
                     spatialWidth = allGenreMatch.spatialWidth
@@ -419,7 +423,14 @@ class AbsoluteSoundManifold1B(
                     subMonoCutoff = allGenreMatch.subMonoCutoffHz
                     for (n in 0 until 12) {
                         val key = FLOW_NODE_ORDER[n].key
-                        scratchFlow12[n] = allGenreMatch.flowNodePercentages[key] ?: scratchFlow12[n]
+                        val genrePct = allGenreMatch.flowNodePercentages[key]
+                        if (genrePct != null) {
+                            scratchFlow12[n] = if (allGenreMatch.isExplicitGenreMatch) {
+                                genrePct
+                            } else {
+                                (genrePct * genreWeight + scratchFlow12[n] * baseWeight).roundToInt().coerceIn(0, 100)
+                            }
+                        }
                     }
                 } else {
                     val bassSum = ((fft7.getOrElse(0) { 0.8f } + fft7.getOrElse(1) { 0.8f }) * 0.5f)
@@ -546,7 +557,7 @@ class AbsoluteSoundManifold1B(
                 val clampedGain = (band.gainDb + fmOffset).coerceIn(-bandMaxMag, bandMaxMag)
                 band.copy(gainDb = ((clampedGain * 10f).roundToInt() / 10f))
             }
-        } else if (allGenreMatch != null && allGenreMatch.isExplicitGenreMatch && allGenreMatch.peqBands.size >= 10) {
+        } else if (allGenreMatch != null && (allGenreMatch.isExplicitGenreMatch || allGenreMatch.matchConfidence >= 0.78f) && allGenreMatch.peqBands.size >= 10) {
             allGenreMatch.peqBands.mapIndexed { _, band ->
                 val fmOffset = HardwareDspController.computeFletcherMunsonOffsetDb(
                     freqHz = band.centerHz.toFloat(),

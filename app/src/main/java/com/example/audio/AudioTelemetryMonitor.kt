@@ -208,7 +208,8 @@ class AudioTelemetryMonitor(private val context: Context) {
         fft: ByteArray,
         samplingRate: Int = 48_000,
         nowMs: Long = System.currentTimeMillis(),
-        nowUptimeMs: Long = nowMs
+        nowUptimeMs: Long = nowMs,
+        allowZeroJitterVideoSync: Boolean = false
     ) {
         val prevRunning = isRunning
         isRunning = true
@@ -217,7 +218,8 @@ class AudioTelemetryMonitor(private val context: Context) {
                 fft = fft,
                 samplingRate = samplingRate,
                 nowOverrideMs = nowMs,
-                nowUptimeOverrideMs = nowUptimeMs
+                nowUptimeOverrideMs = nowUptimeMs,
+                allowZeroJitterVideoSyncForTest = allowZeroJitterVideoSync
             )
         } finally {
             isRunning = prevRunning
@@ -228,7 +230,8 @@ class AudioTelemetryMonitor(private val context: Context) {
         fft: ByteArray,
         samplingRate: Int = 48_000,
         nowOverrideMs: Long? = null,
-        nowUptimeOverrideMs: Long? = null
+        nowUptimeOverrideMs: Long? = null,
+        allowZeroJitterVideoSyncForTest: Boolean = false
     ) {
         val peakDbSnapshot: Float
         val focusXSnapshot: Float
@@ -242,7 +245,7 @@ class AudioTelemetryMonitor(private val context: Context) {
             // 33 ms (30 FPS) when Studio EQ UI is visible; 240 ms (~4 Hz) when running in background
             // (unit tests passing nowOverrideMs bypass background throttling)
             val minIntervalMs = if (nowOverrideMs != null || uiForeground) 33L else 240L
-            if (now - lastFrameEmitMs < minIntervalMs) return
+            if (now >= lastFrameEmitMs && now - lastFrameEmitMs < minIntervalMs) return
             lastFrameEmitMs = now
 
             val half = fft.size / 2
@@ -315,7 +318,8 @@ class AudioTelemetryMonitor(private val context: Context) {
                 StudioAudioRuntime.isScreenInteractive.value &&
                 !bypass
             val aiAccess = StudioEqPipeline.snapshot.value.aiAccessEnabled && StudioAudioRuntime.aiAccessEnabled
-            val zeroJitterVideoSync = nowOverrideMs == null && StudioAudioRuntime.shouldUseZeroJitterVideoSyncMode()
+            val zeroJitterVideoSync = (nowOverrideMs == null || allowZeroJitterVideoSyncForTest) &&
+                StudioAudioRuntime.shouldUseZeroJitterVideoSyncMode()
             val decodeActive = audioLive && aiAccess && profile.soundSeparationEnabled && !zeroJitterVideoSync
             if (decodeActive) {
                 val track = StudioAudioRuntime.currentTrack.value
@@ -330,7 +334,7 @@ class AudioTelemetryMonitor(private val context: Context) {
                     masterY = StudioAudioRuntime.liveMasterY,
                     trackPackageName = track.packageName
                 )
-            } else if (!aiAccess || bypass || !profile.soundSeparationEnabled || !audioLive) {
+            } else if (!aiAccess || bypass || !profile.soundSeparationEnabled || !audioLive || zeroJitterVideoSync) {
                 StudioAudioRuntime.hardwareDsp.updateDecodedInstrumentWeightsZeroAlloc(
                     decoder = StudioAudioRuntime.instrumentDecoder,
                     aiAccessEnabled = false,
