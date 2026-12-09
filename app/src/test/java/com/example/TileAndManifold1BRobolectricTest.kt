@@ -2,6 +2,7 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.media.AudioManager
 import android.service.quicksettings.Tile
 import androidx.test.core.app.ApplicationProvider
@@ -9,6 +10,7 @@ import com.example.audio.StudioAudioRuntime
 import com.example.audio.StudioAudioService
 import com.example.audio.StudioEqPipeline
 import com.example.audio.StudioEqTileService
+import com.example.audio.TileStartTrampolineActivity
 import com.example.data.StudioStorageRepository
 import com.example.dsp.AbsoluteSoundManifold1B
 import com.example.dsp.AllGenreMusicManifold100M
@@ -1748,5 +1750,74 @@ class TileAndManifold1BRobolectricTest {
             assertTrue("Dolby Right Post-EQ band $i exceeded ±3.5 dB: $rGain", abs(rGain) <= 3.51f)
         }
         dsp.simulatedDolbyAtmosOverride = null
+    }
+
+    @Test
+    fun quickSettingsTile_api31FgsBlocked_fallsBackToTranslucentTrampolineAndStartsService() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val shadowApp = Shadows.shadowOf(app)
+        StudioAudioRuntime.updateServiceRunning(false)
+
+        val tileController = Robolectric.buildService(StudioEqTileService::class.java).create()
+        val tileService = tileController.get()
+        var launchedTrampolineIntent: Intent? = null
+        tileService.startForegroundServiceDirect = {
+            throw SecurityException("Simulated ForegroundServiceStartNotAllowedException on API 31+")
+        }
+        tileService.trampolineLauncher = { trampolineIntent ->
+            launchedTrampolineIntent = trampolineIntent
+            true
+        }
+
+        tileService.onStartListening()
+        tileService.onClick()
+
+        val capturedTrampoline = launchedTrampolineIntent
+        assertNotNull("Tile must launch trampoline fallback when direct FGS start is blocked", capturedTrampoline)
+        assertEquals(
+            TileStartTrampolineActivity::class.java.name,
+            capturedTrampoline?.component?.className
+        )
+        assertTrue(
+            "Trampoline intent must set EXTRA_START_DSP_FROM_TILE = true",
+            capturedTrampoline?.getBooleanExtra(MainActivity.EXTRA_START_DSP_FROM_TILE, false) == true
+        )
+        assertTrue(
+            "Runtime should mark StudioAudioService running after trampoline launch",
+            StudioAudioRuntime.isServiceRunning.value
+        )
+        assertTrue(
+            "Tile bar animation ticker must run after trampoline fallback start",
+            tileService.isTickerActive()
+        )
+        tileService.onStopListening()
+
+        // Verify TileStartTrampolineActivity starts StudioAudioService and immediately calls finish()
+        StudioAudioRuntime.updateServiceRunning(false)
+        shadowApp.clearStartedServices()
+        val trampolineController = Robolectric.buildActivity(
+            TileStartTrampolineActivity::class.java,
+            capturedTrampoline
+        ).create()
+        val trampolineActivity = trampolineController.get()
+        val startedByTrampoline = shadowApp.nextStartedService
+        assertNotNull("TileStartTrampolineActivity must start StudioAudioService", startedByTrampoline)
+        assertEquals(StudioAudioService::class.java.name, startedByTrampoline.component?.className)
+        assertTrue("TileStartTrampolineActivity must finish immediately", trampolineActivity.isFinishing)
+        assertTrue("Runtime must be active after trampoline starts service", StudioAudioRuntime.isServiceRunning.value)
+
+        // Verify MainActivity also honors EXTRA_START_DSP_FROM_TILE = true and finishes immediately before UI render
+        StudioAudioRuntime.updateServiceRunning(false)
+        shadowApp.clearStartedServices()
+        val mainTrampolineIntent = Intent(app, MainActivity::class.java).apply {
+            putExtra(MainActivity.EXTRA_START_DSP_FROM_TILE, true)
+        }
+        val mainController = Robolectric.buildActivity(MainActivity::class.java, mainTrampolineIntent).create()
+        val mainActivity = mainController.get()
+        val startedByMain = shadowApp.nextStartedService
+        assertNotNull("MainActivity trampoline extra must start StudioAudioService", startedByMain)
+        assertEquals(StudioAudioService::class.java.name, startedByMain.component?.className)
+        assertTrue("MainActivity must finish immediately when launched with EXTRA_START_DSP_FROM_TILE", mainActivity.isFinishing)
+        ShadowLooper.idleMainLooper()
     }
 }

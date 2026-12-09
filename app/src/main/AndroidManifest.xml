@@ -34,6 +34,16 @@
             </intent-filter>
         </activity>
 
+        <!-- Zero-UI translucent trampoline for Android 12-16 Quick Settings Tile background FGS start -->
+        <activity
+            android:name=".audio.TileStartTrampolineActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- Universal API 26->37+ mediaPlayback Foreground Service (Zero Wake Locks, exported=false) -->
         <service
             android:name=".audio.StudioAudioService"

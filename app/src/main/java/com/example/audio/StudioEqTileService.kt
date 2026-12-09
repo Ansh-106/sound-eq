@@ -1,6 +1,7 @@
 package com.example.audio
 
 import android.app.ForegroundServiceStartNotAllowedException
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.example.MainActivity
 import com.example.R
 import com.example.data.StudioStorageRepository
 import kotlinx.coroutines.CoroutineScope
@@ -73,6 +75,10 @@ class StudioEqTileService : TileService() {
 
     internal var tileProvider: () -> Tile? = { qsTile }
     internal var onFrameAppliedListener: ((drawableRes: Int, subtitle: String, serviceRunning: Boolean) -> Unit)? = null
+    internal var startForegroundServiceDirect: (Intent) -> Unit = { intent ->
+        ContextCompat.startForegroundService(this, intent)
+    }
+    internal var trampolineLauncher: ((Intent) -> Boolean)? = null
 
     internal fun isTickerActive(): Boolean = tickerJob?.isActive == true
 
@@ -115,6 +121,23 @@ class StudioEqTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        var executed = false
+        val action = Runnable {
+            if (executed) return@Runnable
+            executed = true
+            handleTileClick()
+        }
+        val locked = runCatching { isLocked }.getOrDefault(false)
+        val unlockDispatched = runCatching {
+            unlockAndRun(action)
+            true
+        }.getOrDefault(false)
+        if (!unlockDispatched || (!executed && !locked)) {
+            action.run()
+        }
+    }
+
+    private fun handleTileClick() {
         resetTileRenderCache()
         val running = StudioAudioRuntime.isServiceRunning.value
         val serviceIntent = Intent(this, StudioAudioService::class.java)
@@ -123,16 +146,21 @@ class StudioEqTileService : TileService() {
                 .onFailure { Log.w(TAG, "Failed to stop StudioAudioService from QS tile: ${it.message}") }
             StudioAudioRuntime.updateServiceRunning(false)
         } else {
-            val started = try {
-                ContextCompat.startForegroundService(this, serviceIntent)
+            val startedDirectly = try {
+                startForegroundServiceDirect(serviceIntent)
                 true
             } catch (e: Throwable) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
-                    Log.w(TAG, "Foreground service start blocked from QS tile on API 31+: ${e.message}")
+                    Log.w(TAG, "Foreground service start blocked from QS tile on API 31+, launching trampoline: ${e.message}")
                 } else {
-                    Log.w(TAG, "Failed to start StudioAudioService from QS tile: ${e.message}")
+                    Log.w(TAG, "Direct StudioAudioService start failed from QS tile, launching trampoline: ${e.message}")
                 }
                 false
+            }
+            val started = if (startedDirectly) {
+                true
+            } else {
+                launchStartTrampolineFallback()
             }
             if (started) {
                 StudioAudioRuntime.updateServiceRunning(true)
@@ -140,6 +168,43 @@ class StudioEqTileService : TileService() {
         }
         refreshTileVisualState()
         syncAnimationTicker(forceRestart = true)
+    }
+
+    internal fun buildTrampolineIntent(): Intent {
+        return Intent(this, TileStartTrampolineActivity::class.java).apply {
+            putExtra(MainActivity.EXTRA_START_DSP_FROM_TILE, true)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+            )
+        }
+    }
+
+    private fun launchStartTrampolineFallback(): Boolean {
+        val trampolineIntent = buildTrampolineIntent()
+        trampolineLauncher?.let { customLauncher ->
+            return runCatching { customLauncher(trampolineIntent) }.getOrDefault(false)
+        }
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pendingIntent = PendingIntent.getActivity(
+                    this,
+                    TRAMPOLINE_REQUEST_CODE,
+                    trampolineIntent,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                startActivityAndCollapse(pendingIntent)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(trampolineIntent)
+            }
+            true
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to launch QS tile trampoline fallback: ${e.message}")
+            false
+        }
     }
 
     private fun ensureListeningScope(): CoroutineScope {
@@ -323,6 +388,7 @@ class StudioEqTileService : TileService() {
     companion object {
         private const val TAG = "StudioEqTileService"
         private const val STATIC_FRAME_INDEX: Int = -1
+        private const val TRAMPOLINE_REQUEST_CODE: Int = 4103
         const val TICK_INTERVAL_MS: Long = 250L
         const val MAX_SUBTITLE_LENGTH: Int = 18
 
