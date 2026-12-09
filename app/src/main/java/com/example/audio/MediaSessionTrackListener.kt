@@ -7,7 +7,6 @@ import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
-import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.util.Log
 import com.example.model.MediaTrackInfo
@@ -182,14 +181,7 @@ class MediaSessionTrackListener : NotificationListenerService() {
     companion object {
         private const val TAG = "MediaSessionTrack"
 
-        fun isEnabled(context: Context): Boolean {
-            val enabledListeners = Settings.Secure.getString(
-                context.contentResolver,
-                "enabled_notification_listeners"
-            ) ?: return false
-            val expected = ComponentName(context, MediaSessionTrackListener::class.java).flattenToString()
-            val shortExpected = ComponentName(context, MediaSessionTrackListener::class.java).flattenToShortString()
-            return enabledListeners.contains(expected) || enabledListeners.contains(shortExpected)
-        }
+        @Suppress("UNUSED_PARAMETER")
+        fun isEnabled(context: Context): Boolean = false
     }
 }

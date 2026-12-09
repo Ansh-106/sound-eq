@@ -9,7 +9,7 @@
 1. Open the **[Releases](../../releases)** page of this repository.
 2. Download the latest `StudioEQ-release.apk` (or `StudioEQ-debug.apk`).
 3. On your Android device (Android 8.0 / API 26 or newer), open the downloaded APK and allow installation from your browser or file manager if prompted.
-4. Launch **Studio EQ**, grant optional notification/media access if you want live track-aware adaptation, and start playing audio in any music, podcast, or video app.
+4. Launch **Studio EQ** and start playing audio in any music, podcast, or video app — **Song IQ Auto-EQ** adapts 100% locally via real-time FFT spectrum, BPM/onset detection, and Per-App Auto Profiles.
 
 ---
 

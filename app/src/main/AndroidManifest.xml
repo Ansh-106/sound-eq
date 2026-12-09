@@ -41,17 +41,6 @@
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 
-        <!-- MediaSession track metadata listener for Song IQ (permission-guarded by OS) -->
-        <service
-            android:name=".audio.MediaSessionTrackListener"
-            android:exported="true"
-            android:label="@string/media_listener_label"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
-            <intent-filter>
-                <action android:name="android.service.notification.NotificationListenerService" />
-            </intent-filter>
-        </service>
-
         <!-- Android Quick Settings Tile (toggle Studio EQ Live/Bypass directly from shade) -->
         <service
             android:name=".audio.StudioEqTileService"

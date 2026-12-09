@@ -40,7 +40,6 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.AlertDialog
@@ -934,15 +933,46 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurface
                     )
 
-                    PermissionActionRow(
-                        icon = Icons.Filled.NotificationsActive,
-                        title = "Notification Access (Song IQ)",
-                        subtitle = "Reads active Spotify / YouTube / Music track titles for Local AI",
-                        granted = state.hasNotificationListenerAccess,
-                        actionLabel = if (state.hasNotificationListenerAccess) "Active" else "Enable",
-                        onClick = onOpenNotificationListenerSettings,
-                        testTag = "perm_notification_listener_button"
-                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("song_iq_local_engine_note")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = "Song IQ Local Engine",
+                                tint = studioColors.liveEmerald,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Song IQ Auto-EQ (No Notification Access Needed)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Runs 100% locally via real-time FFT spectrum, BPM/onset detection, and Per-App Auto Profiles.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
 
                     PermissionActionRow(
                         icon = Icons.Filled.Mic,
