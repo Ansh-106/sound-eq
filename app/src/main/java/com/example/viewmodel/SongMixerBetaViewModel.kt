@@ -2,13 +2,20 @@ package com.example.viewmodel
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
+import androidx.annotation.RequiresApi
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.StudioAudioRuntime
-import com.example.data.AudiusSearchClient
-import com.example.data.AudiusTrack
+import com.example.audio.StudioAudioService
+import com.example.data.YouTubeAudioSearchClient
+import com.example.data.YouTubeAudioTrack
 import com.example.dsp.SongMixerBetaEngine
 import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
@@ -33,7 +40,7 @@ import java.io.File
  * - **Mode 1 (`LIVE_FX`):** Non-destructive Live DJ FX routed through [StudioAudioRuntime]
  *   and `DynamicsProcessing` for Spotify, YouTube, YouTube Music, or any playing app.
  * - **Mode 2 (`DUAL_DECK`):** Parallel 2-deck PCM mixer ([SongMixerBetaEngine]) supporting both
- *   local `OpenDocument` files and Audius online search/streaming, with platter touch hooks.
+ *   local `OpenDocument` files and YouTube Audio search/streaming via `NewPipeExtractor`, with platter touch hooks.
  */
 class SongMixerBetaViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -45,23 +52,106 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     )
 
     @Volatile private var hybridMode: HybridMixerMode = HybridMixerMode.DUAL_DECK
-    @Volatile private var audiusQuery: String = ""
-    @Volatile private var audiusResults: List<AudiusTrack> = emptyList()
-    @Volatile private var isSearchingAudius: Boolean = false
-    @Volatile private var audiusError: String? = null
+    @Volatile private var youtubeQuery: String = ""
+    @Volatile private var youtubeResults: List<YouTubeAudioTrack> = emptyList()
+    @Volatile private var isSearchingYouTube: Boolean = false
+    @Volatile private var resolvingYouTubeTrackId: String? = null
+    @Volatile private var youtubeError: String? = null
     @Volatile private var isOffline: Boolean = false
 
     private val _state = MutableStateFlow(buildMergedState())
     val state: StateFlow<SongMixerBetaState> = _state.asStateFlow()
 
     private var uiTickerJob: Job? = null
-    private var audiusSearchJob: Job? = null
+    private var youtubeSearchJob: Job? = null
+    private var youtubeLoadJob: Job? = null
+
+    private val audioManager: AudioManager? =
+        application.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var activeFocusRequest: Any? = null
+    @Volatile private var hasAudioFocus: Boolean = false
+    @Volatile private var resumeDeckAOnFocusGain: Boolean = false
+    @Volatile private var resumeDeckBOnFocusGain: Boolean = false
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                engine.setDuckGain(0.25f)
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                val snap = engine.snapshotState()
+                resumeDeckAOnFocusGain = snap.deckA.isPlaying
+                resumeDeckBOnFocusGain = snap.deckB.isPlaying
+                engine.pauseAllDecks()
+                // Keep mediaPlayback FGS active during short transient interruptions per Android 17 guidelines
+                StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
+                syncSnapshot()
+                updateTickerState()
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                engine.setDuckGain(1.0f)
+                val shouldResumeA = resumeDeckAOnFocusGain
+                val shouldResumeB = resumeDeckBOnFocusGain
+                resumeDeckAOnFocusGain = false
+                resumeDeckBOnFocusGain = false
+                if ((shouldResumeA || shouldResumeB) &&
+                    (StudioAudioRuntime.isUiForeground.value || StudioAudioRuntime.isServiceRunning.value)
+                ) {
+                    if (shouldResumeA && !engine.snapshotState().deckA.isPlaying) {
+                        engine.togglePlayPause(MixerDeckId.DECK_A)
+                    }
+                    if (shouldResumeB && !engine.snapshotState().deckB.isPlaying) {
+                        engine.togglePlayPause(MixerDeckId.DECK_B)
+                    }
+                    StudioAudioRuntime.updateMixerPlaybackState(
+                        playing = engine.hasAnyDeckPlaying(),
+                        summary = buildPlaybackNotificationSummary()
+                    )
+                    syncSnapshot()
+                    updateTickerState()
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                resumeDeckAOnFocusGain = false
+                resumeDeckBOnFocusGain = false
+                engine.setDuckGain(1.0f)
+                engine.pauseAllDecks()
+                abandonAudioFocus()
+                StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
+                syncSnapshot()
+                updateTickerState()
+            }
+        }
+    }
 
     init {
         StudioAudioRuntime.onMixerMemoryTrimCallback = { level ->
-            if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
                 engine.onMemoryPressure(isPlayingAllowed = StudioAudioRuntime.isUiForeground.value)
                 syncSnapshot()
+            }
+        }
+        StudioAudioRuntime.onBecomingNoisyCallback = {
+            if (engine.hasAnyDeckPlaying()) {
+                resumeDeckAOnFocusGain = false
+                resumeDeckBOnFocusGain = false
+                engine.pauseAllDecks()
+                abandonAudioFocus()
+                StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
+                engine.setStatusMessage("Paused — audio output disconnected")
+                syncSnapshot()
+                updateTickerState()
+            }
+        }
+        StudioAudioRuntime.onServiceStopRequestedCallback = {
+            if (engine.hasAnyDeckPlaying() || hasAudioFocus) {
+                resumeDeckAOnFocusGain = false
+                resumeDeckBOnFocusGain = false
+                engine.pauseAllDecks()
+                abandonAudioFocus()
+                StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
+                syncSnapshot()
+                updateTickerState()
             }
         }
     }
@@ -130,91 +220,124 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         syncSnapshot()
     }
 
-    // --- Audius Online Track Search & Stream Loading ---
+    // --- YouTube Audio Search & Direct Audio Stream Loading (NewPipeExtractor) ---
 
-    fun updateAudiusQuery(query: String) {
-        audiusQuery = query.take(120)
+    fun updateYouTubeQuery(query: String) {
+        youtubeQuery = query.take(120)
         syncSnapshot()
     }
 
-    fun searchAudius(query: String = audiusQuery) {
+    fun searchYouTube(query: String = youtubeQuery) {
         val trimmed = query.trim().take(120)
-        audiusQuery = trimmed
-        audiusSearchJob?.cancel()
+        youtubeQuery = trimmed
+        youtubeSearchJob?.cancel()
         if (trimmed.isEmpty()) {
-            audiusResults = emptyList()
-            audiusError = null
-            isSearchingAudius = false
+            youtubeResults = emptyList()
+            youtubeError = null
+            isSearchingYouTube = false
             syncSnapshot()
             return
         }
 
         val app = getApplication<Application>()
-        if (!AudiusSearchClient.isNetworkAvailable(app)) {
+        if (!YouTubeAudioSearchClient.isNetworkAvailable(app)) {
             isOffline = true
-            isSearchingAudius = false
-            audiusError = "Offline — Local Dual-Deck & Live DJ FX remain ready"
+            isSearchingYouTube = false
+            youtubeError = "Offline — Local Dual-Deck & Live DJ FX remain ready"
             syncSnapshot()
             return
         }
 
         isOffline = false
-        isSearchingAudius = true
-        audiusError = null
+        isSearchingYouTube = true
+        youtubeError = null
         syncSnapshot()
 
-        audiusSearchJob = viewModelScope.launch {
-            val result = AudiusSearchClient.searchTracks(trimmed)
-            isSearchingAudius = false
+        youtubeSearchJob = viewModelScope.launch {
+            val result = YouTubeAudioSearchClient.searchSongs(trimmed)
+            isSearchingYouTube = false
             result.onSuccess { tracks ->
-                audiusResults = tracks
-                audiusError = if (tracks.isEmpty()) "No Audius tracks found for \"$trimmed\"" else null
+                youtubeResults = tracks
+                youtubeError = if (tracks.isEmpty()) "No YouTube audio tracks found for \"$trimmed\"" else null
                 isOffline = false
-            }.onFailure {
-                isOffline = !AudiusSearchClient.isNetworkAvailable(app)
-                audiusError = if (isOffline) {
+            }.onFailure { err ->
+                isOffline = !YouTubeAudioSearchClient.isNetworkAvailable(app)
+                youtubeError = if (isOffline) {
                     "Offline — Local Dual-Deck & Live DJ FX remain ready"
                 } else {
-                    "Audius unreachable right now — Local Dual-Deck & Live FX work offline"
+                    "YouTube search failed (${err.message?.take(64) ?: "unreachable"}) — Local Dual-Deck & Live FX work offline"
                 }
             }
             syncSnapshot()
         }
     }
 
-    fun clearAudiusSearch() {
-        audiusSearchJob?.cancel()
-        audiusQuery = ""
-        audiusResults = emptyList()
-        isSearchingAudius = false
-        audiusError = null
+    fun clearYouTubeSearch() {
+        youtubeSearchJob?.cancel()
+        youtubeQuery = ""
+        youtubeResults = emptyList()
+        isSearchingYouTube = false
+        youtubeError = null
         syncSnapshot()
     }
 
-    fun loadAudiusTrack(deck: MixerDeckId, track: AudiusTrack) {
+    fun loadYouTubeTrack(
+        deck: MixerDeckId,
+        track: YouTubeAudioTrack,
+        onLoaded: () -> Unit = {}
+    ) {
         val app = getApplication<Application>()
-        if (!AudiusSearchClient.isNetworkAvailable(app)) {
+        if (!YouTubeAudioSearchClient.isNetworkAvailable(app)) {
             isOffline = true
-            audiusError = "Offline — connect to stream Audius tracks or load a local file"
-            engine.setStatusMessage("Offline: cannot stream \"${track.title}\"")
+            youtubeError = "Offline — connect to load YouTube audio or pick a local file"
+            engine.setStatusMessage("Offline: cannot load \"${track.title}\"")
             syncSnapshot()
             return
         }
+        youtubeLoadJob?.cancel()
+        isOffline = false
+        youtubeError = null
+        resolvingYouTubeTrackId = track.id
         engine.markDeckLoading(deck, true)
-        engine.setStatusMessage("Loading \"${track.title}\" onto ${deck.label}...")
+        engine.setStatusMessage("Extracting YouTube audio for \"${track.title}\"...")
         syncSnapshot()
-        viewModelScope.launch {
+
+        youtubeLoadJob = viewModelScope.launch {
+            val resolvedResult = YouTubeAudioSearchClient.resolveAudioStreamUrl(track.videoUrl)
+            val streamUrl = resolvedResult.getOrNull()
+            if (streamUrl == null) {
+                val reason = resolvedResult.exceptionOrNull()?.message?.take(80) ?: "stream extraction failed"
+                resolvingYouTubeTrackId = null
+                engine.markDeckLoading(deck, false)
+                youtubeError = "Could not extract audio for \"${track.title}\": $reason"
+                engine.setStatusMessage("YouTube extraction failed: $reason")
+                syncSnapshot()
+                return@launch
+            }
+
+            engine.setStatusMessage("Decoding \"${track.title}\" onto ${deck.label}...")
+            syncSnapshot()
+
             val label = if (track.artist.isNotBlank()) "${track.title} — ${track.artist}" else track.title
-            withContext(Dispatchers.IO) {
+            val decoded = withContext(Dispatchers.IO) {
                 engine.loadTrackFromStreamUrl(
                     context = app,
                     deck = deck,
-                    streamUrl = track.streamUrl,
+                    streamUrl = streamUrl,
                     displayTitle = label,
-                    knownBpm = track.bpm
+                    knownBpm = null
                 )
             }
-            syncSnapshot()
+            resolvingYouTubeTrackId = null
+            if (decoded) {
+                youtubeError = null
+                syncSnapshot()
+                onLoaded()
+            } else {
+                youtubeError = engine.snapshotState().statusMessage
+                    ?: "Could not decode YouTube audio stream for \"${track.title}\""
+                syncSnapshot()
+            }
         }
     }
 
@@ -236,7 +359,20 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun togglePlayPause(deck: MixerDeckId) {
+        val current = engine.snapshotState()
+        val targetDeckState = if (deck == MixerDeckId.DECK_A) current.deckA else current.deckB
+        if (!targetDeckState.isLoaded) return
+
+        val willStartPlayback = !targetDeckState.isPlaying
+        if (willStartPlayback && !prepareForegroundPlaybackAndFocus()) {
+            syncSnapshot()
+            return
+        }
+
+        resumeDeckAOnFocusGain = false
+        resumeDeckBOnFocusGain = false
         engine.togglePlayPause(deck)
+        syncPlaybackServiceAndFocusState()
         syncSnapshot()
         updateTickerState()
     }
@@ -347,24 +483,126 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun triggerMixNow() {
+        if (!prepareForegroundPlaybackAndFocus()) {
+            syncSnapshot()
+            return
+        }
+        resumeDeckAOnFocusGain = false
+        resumeDeckBOnFocusGain = false
         engine.triggerMixNow(startAudioLoop = true)
+        syncPlaybackServiceAndFocusState()
         syncSnapshot()
         updateTickerState()
     }
 
     fun stopAll() {
+        resumeDeckAOnFocusGain = false
+        resumeDeckBOnFocusGain = false
+        engine.setDuckGain(1.0f)
         engine.release()
+        abandonAudioFocus()
+        StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
         syncSnapshot()
         updateTickerState()
+    }
+
+    /**
+     * Android 17 (API 37) Background Audio Hardening:
+     * Ensures `StudioAudioService` (`foregroundServiceType="mediaPlayback"`) is running with an
+     * active ongoing notification (started WIU while foreground) before requesting audio focus and
+     * starting `AudioTrack` output.
+     */
+    private fun prepareForegroundPlaybackAndFocus(): Boolean {
+        val app = getApplication<Application>()
+        if (!StudioAudioRuntime.isUiForeground.value && !StudioAudioRuntime.isServiceRunning.value) {
+            engine.setStatusMessage("Open Studio EQ to start audio playback")
+            return false
+        }
+        StudioAudioService.ensureRunningForForegroundPlayback(app)
+        if (!requestAudioFocusIfNeeded()) {
+            engine.setStatusMessage("Audio focus unavailable — pause other media first")
+            return false
+        }
+        engine.setDuckGain(1.0f)
+        return true
+    }
+
+    private fun requestAudioFocusIfNeeded(): Boolean {
+        if (hasAudioFocus) return true
+        val am = audioManager ?: return true
+        val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val existing = activeFocusRequest
+            val request = existing ?: Api26AudioFocusHelper.buildMusicFocusRequest(audioFocusListener)
+                .also { activeFocusRequest = it }
+            runCatching { Api26AudioFocusHelper.requestFocus(am, request) }
+                .getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                am.requestAudioFocus(
+                    audioFocusListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN
+                )
+            }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        }
+        val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        hasAudioFocus = granted
+        return granted
+    }
+
+    private fun abandonAudioFocus() {
+        val am = audioManager
+        if (am != null && hasAudioFocus) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val request = activeFocusRequest
+                if (request != null) {
+                    runCatching { Api26AudioFocusHelper.abandonFocus(am, request) }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                runCatching { am.abandonAudioFocus(audioFocusListener) }
+            }
+        }
+        hasAudioFocus = false
+    }
+
+    private fun syncPlaybackServiceAndFocusState() {
+        val playing = engine.hasAnyDeckPlaying()
+        if (playing) {
+            StudioAudioRuntime.updateMixerPlaybackState(
+                playing = true,
+                summary = buildPlaybackNotificationSummary()
+            )
+        } else {
+            StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
+            if (!resumeDeckAOnFocusGain && !resumeDeckBOnFocusGain) {
+                abandonAudioFocus()
+            }
+        }
+    }
+
+    private fun buildPlaybackNotificationSummary(): String {
+        val snap = engine.snapshotState()
+        return when {
+            snap.deckA.isPlaying && snap.deckB.isPlaying ->
+                "Deck 1 + Deck 2 Mix"
+            snap.deckA.isPlaying ->
+                snap.deckA.trackTitle.ifBlank { "Deck 1" }
+            snap.deckB.isPlaying ->
+                snap.deckB.trackTitle.ifBlank { "Deck 2" }
+            else -> "Dual-Deck Console"
+        }
     }
 
     private fun buildMergedState(): SongMixerBetaState = engine.snapshotState().copy(
         mode = hybridMode,
         liveDjFx = StudioAudioRuntime.liveDjFxState.value,
-        audiusQuery = audiusQuery,
-        audiusResults = audiusResults,
-        isSearchingAudius = isSearchingAudius,
-        audiusError = audiusError,
+        youtubeQuery = youtubeQuery,
+        youtubeResults = youtubeResults,
+        isSearchingYouTube = isSearchingYouTube,
+        resolvingYouTubeTrackId = resolvingYouTubeTrackId,
+        youtubeError = youtubeError,
         isOffline = isOffline
     )
 
@@ -408,12 +646,44 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     override fun onCleared() {
-        audiusSearchJob?.cancel()
-        audiusSearchJob = null
+        youtubeSearchJob?.cancel()
+        youtubeSearchJob = null
+        youtubeLoadJob?.cancel()
+        youtubeLoadJob = null
         uiTickerJob?.cancel()
         uiTickerJob = null
         StudioAudioRuntime.onMixerMemoryTrimCallback = null
+        StudioAudioRuntime.onBecomingNoisyCallback = null
+        StudioAudioRuntime.onServiceStopRequestedCallback = null
+        StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
+        abandonAudioFocus()
         engine.release()
         super.onCleared()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private object Api26AudioFocusHelper {
+        fun buildMusicFocusRequest(
+            listener: AudioManager.OnAudioFocusChangeListener
+        ): AudioFocusRequest {
+            return AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(listener)
+                .build()
+        }
+
+        fun requestFocus(am: AudioManager, request: Any): Int {
+            return am.requestAudioFocus(request as AudioFocusRequest)
+        }
+
+        fun abandonFocus(am: AudioManager, request: Any) {
+            am.abandonAudioFocusRequest(request as AudioFocusRequest)
+        }
     }
 }

@@ -1,6 +1,7 @@
 package com.example
 
-import com.example.data.AudiusSearchClient
+import com.example.data.AudioStreamCandidate
+import com.example.data.YouTubeAudioSearchClient
 import com.example.dsp.HardwareDspController
 import com.example.dsp.SongMixerBetaEngine
 import com.example.model.AudioTarget
@@ -483,85 +484,81 @@ class SongMixerBetaEngineTest {
     }
 
     @Test
-    fun audiusSearchClient_parsesDiscoveryAndTrackJson_handlesMalformedEmptyAndUnsafeUrls() {
-        // 1. Discovery node JSON parsing filters out unsafe schemes & private/loopback hosts
-        val discoveryJson = """
-            {
-              "data": [
-                "http://insecure-node.audius.co",
-                "https://127.0.0.1/evil",
-                "https://discoveryprovider2.audius.co/",
-                "https://dn1.monophonic.digital"
-              ]
-            }
-        """.trimIndent()
-        val hosts = AudiusSearchClient.parseDiscoveryHostsJson(discoveryJson)
-        assertEquals(2, hosts.size)
-        assertEquals("https://discoveryprovider2.audius.co", hosts[0])
-        assertEquals("https://dn1.monophonic.digital", hosts[1])
+    fun youTubeAudioSearchClient_selectsBestAudioStream_enforcesHttpsSafety_andInitializesIdempotently() {
+        // 1. NewPipeExtractor initialization must be idempotent and safe to invoke repeatedly
+        YouTubeAudioSearchClient.ensureInitialized()
+        YouTubeAudioSearchClient.ensureInitialized()
 
-        // 2. Track search JSON parsing extracts id, title, user.name, duration, valid BPM, and stream URL
-        val tracksJson = """
-            {
-              "data": [
-                {
-                  "id": "D7KyD",
-                  "title": "Midnight Horizon",
-                  "duration": 214,
-                  "bpm": 126.5,
-                  "user": { "name": "Nova Pulse" }
-                },
-                {
-                  "id": "x9_Track-2",
-                  "title": "Out Of Range Bpm",
-                  "duration": 180,
-                  "bpm": 999.0,
-                  "user": { "name": "" }
-                },
-                {
-                  "id": "../bad-path",
-                  "title": "Should Be Dropped",
-                  "duration": 120,
-                  "user": { "name": "Bad" }
-                }
-              ]
-            }
-        """.trimIndent()
-        val tracks = AudiusSearchClient.parseSearchTracksJson(tracksJson, hosts[0])
-        assertEquals(2, tracks.size)
-        assertEquals("D7KyD", tracks[0].id)
-        assertEquals("Midnight Horizon", tracks[0].title)
-        assertEquals("Nova Pulse", tracks[0].artist)
-        assertEquals(214, tracks[0].durationSec)
-        assertEquals(126.5f, tracks[0].bpm ?: -1f, 0.01f)
-        assertEquals(
-            "https://discoveryprovider2.audius.co/v1/tracks/D7KyD/stream?app_name=StudioEQ",
-            tracks[0].streamUrl
+        // 2. Stream selector must prefer highest-bitrate M4A/AAC over WEBM/OPUS for native MediaExtractor/MediaCodec compatibility
+        val mixedCandidates = listOf(
+            AudioStreamCandidate(
+                url = "https://rr1---sn-example.googlevideo.com/videoplayback?itag=251",
+                formatKey = "webm WEBMA_OPUS audio/webm",
+                bitrateKbps = 160
+            ),
+            AudioStreamCandidate(
+                url = "https://rr1---sn-example.googlevideo.com/videoplayback?itag=140",
+                formatKey = "m4a M4A audio/mp4",
+                bitrateKbps = 128
+            ),
+            AudioStreamCandidate(
+                url = "https://rr1---sn-example.googlevideo.com/videoplayback?itag=141",
+                formatKey = "m4a M4A audio/mp4",
+                bitrateKbps = 256
+            ),
+            AudioStreamCandidate(
+                url = "http://insecure.googlevideo.com/videoplayback?itag=999",
+                formatKey = "m4a M4A audio/mp4",
+                bitrateKbps = 512
+            )
         )
-        // Out-of-range BPM sanitizes to null and blank artist gets fallback label
-        assertNull(tracks[1].bpm)
-        assertEquals("Audius Artist", tracks[1].artist)
-
-        // 3. Empty, null, truncated, and malformed JSON fail gracefully with empty lists
-        assertTrue(AudiusSearchClient.parseSearchTracksJson(null).isEmpty())
-        assertTrue(AudiusSearchClient.parseSearchTracksJson("").isEmpty())
-        assertTrue(AudiusSearchClient.parseSearchTracksJson("   ").isEmpty())
-        assertTrue(AudiusSearchClient.parseSearchTracksJson("{}").isEmpty())
-        assertTrue(AudiusSearchClient.parseSearchTracksJson("{\"data\": [{\"id\":").isEmpty())
-        assertTrue(AudiusSearchClient.parseSearchTracksJson("not valid json").isEmpty())
-        assertTrue(AudiusSearchClient.parseDiscoveryHostsJson("not json").isEmpty())
-
-        // 4. Stream URL builder & SSRF/scheme guard
+        val bestMixed = YouTubeAudioSearchClient.selectBestAudioStream(mixedCandidates)
         assertEquals(
-            "https://discoveryprovider.audius.co/v1/tracks/abc123/stream?app_name=StudioEQ",
-            AudiusSearchClient.buildStreamUrl("abc123", "http://bad-host.example")
+            "https://rr1---sn-example.googlevideo.com/videoplayback?itag=141",
+            bestMixed?.url
         )
-        assertEquals("", AudiusSearchClient.buildStreamUrl("../etc/passwd"))
+        assertEquals(256, bestMixed?.bitrateKbps)
+
+        // 3. When no M4A/AAC stream is available, fall back to highest-bitrate WEBM/OPUS
+        val opusOnlyCandidates = listOf(
+            AudioStreamCandidate(
+                url = "https://rr2---sn-example.googlevideo.com/videoplayback?itag=249",
+                formatKey = "webm WEBMA_OPUS audio/webm",
+                bitrateKbps = 64
+            ),
+            AudioStreamCandidate(
+                url = "https://rr2---sn-example.googlevideo.com/videoplayback?itag=251",
+                formatKey = "webm WEBMA_OPUS audio/webm",
+                bitrateKbps = 160
+            )
+        )
+        val bestOpus = YouTubeAudioSearchClient.selectBestAudioStream(opusOnlyCandidates)
+        assertEquals(
+            "https://rr2---sn-example.googlevideo.com/videoplayback?itag=251",
+            bestOpus?.url
+        )
+
+        // 4. Empty or entirely unsafe candidate lists return null safely
+        assertNull(YouTubeAudioSearchClient.selectBestAudioStream(emptyList()))
+        assertNull(
+            YouTubeAudioSearchClient.selectBestAudioStream(
+                listOf(
+                    AudioStreamCandidate("http://127.0.0.1/stream.m4a", "m4a", 256),
+                    AudioStreamCandidate("https://192.168.1.2/stream.m4a", "m4a", 256)
+                )
+            )
+        )
+
+        // 5. HTTPS SSRF & scheme guard allows valid YouTube/CDN URLs and blocks unsafe targets
+        assertEquals(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        )
         val blockedUrls = listOf(
-            "http://discoveryprovider.audius.co/v1/tracks/1/stream",
+            "http://www.youtube.com/watch?v=dQw4w9WgXcQ",
             "file:///etc/passwd",
             "javascript:alert(1)",
-            "https://user:pass@discoveryprovider.audius.co/v1/tracks/1/stream",
+            "https://user:pass@www.youtube.com/watch?v=dQw4w9WgXcQ",
             "https://localhost/stream",
             "https://127.0.0.1/stream",
             "https://10.0.0.8/stream",
@@ -570,7 +567,7 @@ class SongMixerBetaEngineTest {
             "https://[::1]/stream"
         )
         for (url in blockedUrls) {
-            assertNull("Unsafe URL must be blocked: $url", AudiusSearchClient.validateSafeHttpsUrl(url))
+            assertNull("Unsafe URL must be blocked: $url", YouTubeAudioSearchClient.validateSafeHttpsUrl(url))
         }
     }
 
@@ -648,4 +645,48 @@ class SongMixerBetaEngineTest {
         assertTrue("Playhead must resume advancing after releasing vinyl brake", engine.deckA.playheadFrame > posStopped2 + 100.0)
         engine.release()
     }
+
+    @Test
+    fun android17DuckGainPauseAndStaleCachePruning_workCleanlyAndSafely() {
+        val tempDir = java.nio.file.Files.createTempDirectory("song_mixer_android17_test").toFile()
+        try {
+            val staleFile = java.io.File(tempDir, "mixer_deck_a_stale.pcm").apply { writeBytes(ByteArray(128)) }
+            val keepFile = java.io.File(tempDir, "other_user_file.txt").apply { writeText("keep") }
+            assertTrue(staleFile.exists())
+
+            val engine = SongMixerBetaEngine(cacheDir = tempDir)
+            assertFalse("Stale mixer PCM file must be pruned on engine init", staleFile.exists())
+            assertTrue("Non-mixer files must remain untouched", keepFile.exists())
+
+            val tone = synthToneStereoPcm(freqHz = 440f, durationSeconds = 2.0f, amplitude = 0.6f)
+            engine.loadTestPcm(MixerDeckId.DECK_A, tone, "Focus Test", bpm = 120f)
+            engine.setCrossfader(-1.0f)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+            assertTrue(engine.hasAnyDeckPlaying())
+
+            val out = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+            engine.setDuckGain(1.0f)
+            repeat(4) { engine.mixBlockZeroAlloc(out) }
+            val fullRms = rmsOfInterleaved(out)
+
+            engine.setDuckGain(0.25f)
+            repeat(4) { engine.mixBlockZeroAlloc(out) }
+            val duckedRms = rmsOfInterleaved(out)
+            assertTrue("Ducked RMS ($duckedRms) must be < 35% of full RMS ($fullRms)", duckedRms < fullRms * 0.35f)
+
+            // NaN/out-of-range duckGain sanitizes safely
+            engine.setDuckGain(Float.NaN)
+            assertEquals(1.0f, engine.duckGain, 0.001f)
+            engine.setDuckGain(-5.0f)
+            assertEquals(0.15f, engine.duckGain, 0.001f)
+
+            engine.pauseAllDecks()
+            assertFalse("pauseAllDecks must stop playback on both decks", engine.hasAnyDeckPlaying())
+            assertTrue("Loaded track must stay loaded for transient focus resume", engine.snapshotState().deckA.isLoaded)
+            engine.release()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }
+

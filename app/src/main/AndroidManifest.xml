@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Audio, foreground service, Bluetooth, and Audius online track search/streaming permissions (NO WAKE_LOCK, NO BIND_NOTIFICATION_LISTENER_SERVICE) -->
+    <!-- Audio, foreground service, Bluetooth, and YouTube Audio search/streaming permissions (NO WAKE_LOCK, NO BIND_NOTIFICATION_LISTENER_SERVICE) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
@@ -18,12 +18,13 @@
         android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.MyApplication"
         android:usesCleartextTraffic="false">
 
-        <!-- Fully resizable across phones, foldables, tablets (Android 8 -> 17+ compliant) -->
+        <!-- Fully resizable across phones, foldables, tablets (Android 6 -> 17+ compliant) -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -46,7 +47,7 @@
             android:taskAffinity=""
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
-        <!-- Universal API 26->37+ mediaPlayback Foreground Service (Zero Wake Locks, exported=false) -->
+        <!-- Universal API 23->37+ mediaPlayback Foreground Service (Zero Wake Locks, exported=false) -->
         <service
             android:name=".audio.StudioAudioService"
             android:enabled="true"

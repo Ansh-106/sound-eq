@@ -1,7 +1,7 @@
 package com.example.model
 
 import androidx.compose.runtime.Immutable
-import com.example.data.AudiusTrack
+import com.example.data.YouTubeAudioTrack
 
 enum class HybridMixerMode(val id: String, val label: String) {
     LIVE_FX("live_fx", "LIVE FX"),
@@ -129,9 +129,10 @@ data class SongMixerBetaState(
     val masterPeakLevel: Float = 0.0f,
     val audioSessionId: Int = 0,
     val statusMessage: String? = null,
-    val audiusQuery: String = "",
-    val audiusResults: List<AudiusTrack> = emptyList(),
-    val isSearchingAudius: Boolean = false,
-    val audiusError: String? = null,
+    val youtubeQuery: String = "",
+    val youtubeResults: List<YouTubeAudioTrack> = emptyList(),
+    val isSearchingYouTube: Boolean = false,
+    val resolvingYouTubeTrackId: String? = null,
+    val youtubeError: String? = null,
     val isOffline: Boolean = false
 )

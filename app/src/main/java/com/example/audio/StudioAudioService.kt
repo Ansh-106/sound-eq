@@ -26,6 +26,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
@@ -37,11 +38,12 @@ import com.example.model.SpeakerCoordinate
 import com.example.model.SpeakerNode
 
 /**
- * Universal Multi-Brand Core Audio Foreground Service (API 26 -> 37+).
+ * Universal Multi-Brand Core Audio Foreground Service (API 23 -> 37+).
  *
  * Bridges [HardwareDspController] cleanly to system audio via:
  * - [AudioManager.registerAudioDeviceCallback] (Bluetooth / Wired / USB / Phone Speaker)
- * - [AudioManager.registerAudioPlaybackCallback] (reactive playback start/stop)
+ * - [AudioManager.registerAudioPlaybackCallback] on API 26+ (reactive playback start/stop)
+ *   with lightweight screen-on `isMusicActive` fallback on Android 6.0–7.1 (API 23–25)
  * - [AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION] /
  *   [AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION] (per-app audio session binding
  *   for Xiaomi/Oppo/Vivo ROMs + automatic global session 0 fallback)
@@ -49,7 +51,7 @@ import com.example.model.SpeakerNode
  * Battery & Version Guarantees:
  * - ZERO partial wake locks.
  * - Strictly version-gated `startForeground`: API 34+ (`mediaPlayback` + `onTimeout`),
- *   API 29-33 (`mediaPlayback`), API 26-28 (standard foreground service).
+ *   API 29-33 (`mediaPlayback`), API 23-28 (standard foreground service).
  * - Immediately suspends ALL Visualizer/FFT polling on screen-off (`!PowerManager.isInteractive`)
  *   or silence (`!AudioManager.isMusicActive`), keeping hardware DSP active at ~0% CPU.
  */
@@ -69,6 +71,7 @@ class StudioAudioService : Service() {
     private var isDeviceCallbackRegistered: Boolean = false
     private var isDolbyObserverRegistered: Boolean = false
     private var spatializerStateListener: Any? = null
+    private var audioPlaybackCallback: Any? = null
 
     private val dolbySettingsObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
@@ -81,7 +84,10 @@ class StudioAudioService : Service() {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> onScreenStateChanged(false)
                 Intent.ACTION_SCREEN_ON -> onScreenStateChanged(true)
-                AudioManager.ACTION_AUDIO_BECOMING_NOISY,
+                AudioManager.ACTION_AUDIO_BECOMING_NOISY -> {
+                    StudioAudioRuntime.onBecomingNoisyCallback?.invoke()
+                    if (!StudioAudioRuntime.isDeviceMonitorActive()) refreshDetectedAudioOutput()
+                }
                 AudioManager.ACTION_HEADSET_PLUG -> if (!StudioAudioRuntime.isDeviceMonitorActive()) refreshDetectedAudioOutput()
                 StudioAudioRuntime.ACTION_VOLUME_CHANGED -> if (!StudioAudioRuntime.isDeviceMonitorActive()) {
                     StudioAudioRuntime.handleSystemVolumeChanged(applicationContext)
@@ -137,22 +143,21 @@ class StudioAudioService : Service() {
         }
     }
 
-    private val audioPlaybackCallback = object : AudioManager.AudioPlaybackCallback() {
-        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
-            val hasActivePlayback = !configs.isNullOrEmpty() || (audioManager?.isMusicActive == true)
-            val heldActive = StudioAudioRuntime.evaluateQuietPassageHold(hasActivePlayback)
-            evaluateTelemetryState(heldActive)
-            if (isScreenInteractive && heldActive) {
-                mainHandler.removeCallbacks(activityPollRunnable)
-                mainHandler.postDelayed(activityPollRunnable, ACTIVE_POLL_INTERVAL_MS)
-            } else if (!heldActive) {
-                mainHandler.removeCallbacks(activityPollRunnable)
-            }
+    private fun onPlaybackConfigurationsChanged(hasActiveConfig: Boolean) {
+        val hasActivePlayback = hasActiveConfig || (audioManager?.isMusicActive == true)
+        val heldActive = StudioAudioRuntime.evaluateQuietPassageHold(hasActivePlayback)
+        evaluateTelemetryState(heldActive)
+        if (isScreenInteractive && heldActive) {
+            mainHandler.removeCallbacks(activityPollRunnable)
+            mainHandler.postDelayed(activityPollRunnable, ACTIVE_POLL_INTERVAL_MS)
+        } else if (!heldActive) {
+            mainHandler.removeCallbacks(activityPollRunnable)
         }
     }
 
-    // Runs ONLY while screen is ON and playback (or 4s quiet-passage hold) is active;
-    // stops rescheduling on genuine silence so AudioPlaybackCallback acts as the zero-cost wake trigger.
+    // Runs while screen is ON and playback (or 4s quiet-passage hold) is active;
+    // on API 26+ stops rescheduling on genuine silence so AudioPlaybackCallback wakes it at 0% idle cost.
+    // On Android 6.0–7.1 (API 23–25), falls back to a light 2.5s screen-on check when idle.
     private val activityPollRunnable = object : Runnable {
         override fun run() {
             if (!isScreenInteractive) return
@@ -161,6 +166,8 @@ class StudioAudioService : Service() {
             evaluateTelemetryState(heldActive)
             if (heldActive) {
                 mainHandler.postDelayed(this, ACTIVE_POLL_INTERVAL_MS)
+            } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                mainHandler.postDelayed(this, LEGACY_IDLE_POLL_INTERVAL_MS)
             }
         }
     }
@@ -248,8 +255,15 @@ class StudioAudioService : Service() {
             bypass = StudioAudioRuntime.activeBypass,
             clippingGuard = StudioAudioRuntime.activeClippingGuard
         )
+        StudioAudioRuntime.onMixerNotificationRefreshCallback = {
+            mainHandler.post {
+                if (StudioAudioRuntime.isServiceRunning.value) {
+                    updateNotification(isSleeping = !isScreenInteractive)
+                }
+            }
+        }
         StudioAudioRuntime.updateServiceRunning(true)
-        StudioEqTileService.requestTileUpdate(applicationContext)
+        StudioEqTileHelper.requestTileUpdate(applicationContext)
         scheduleOrSuspendPolling()
     }
 
@@ -268,7 +282,7 @@ class StudioAudioService : Service() {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
                 )
             } else {
-                // Android 8.0-9 (API 26-28) standard Foreground Service
+                // Android 6.0-9 (API 23-28) standard Foreground Service
                 startForeground(NOTIFICATION_ID, notification)
             }
         }.onFailure {
@@ -277,7 +291,7 @@ class StudioAudioService : Service() {
         }
 
         StudioAudioRuntime.updateServiceRunning(true)
-        StudioEqTileService.requestTileUpdate(applicationContext)
+        StudioEqTileHelper.requestTileUpdate(applicationContext)
         refreshDetectedAudioOutput()
         scheduleOrSuspendPolling()
         return START_STICKY
@@ -303,6 +317,9 @@ class StudioAudioService : Service() {
         isOrbitLoopRunning = false
         StudioAudioRuntime.isOrbitLoopActive = false
         lastOrbitTickMs = 0L
+        StudioAudioRuntime.onMixerNotificationRefreshCallback = null
+        // Android 17 bg-audio hardening: ensure Dual-Deck mixer pauses & abandons audio focus when FGS stops
+        StudioAudioRuntime.onServiceStopRequestedCallback?.invoke()
         telemetryMonitor?.stopAndRelease()
         telemetryMonitor = null
         unregisterSystemCallbacks()
@@ -311,8 +328,15 @@ class StudioAudioService : Service() {
         if (!StudioAudioRuntime.isUiForeground.value) {
             StudioAudioRuntime.releaseHardwareAndBanks()
         }
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-        StudioEqTileService.requestTileUpdate(applicationContext)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        }
+        StudioEqTileHelper.requestTileUpdate(applicationContext)
     }
 
     private fun stopSelfCleanly() {
@@ -388,6 +412,8 @@ class StudioAudioService : Service() {
         evaluateTelemetryState(heldActive)
         if (heldActive) {
             mainHandler.postDelayed(activityPollRunnable, ACTIVE_POLL_INTERVAL_MS)
+        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            mainHandler.postDelayed(activityPollRunnable, LEGACY_IDLE_POLL_INTERVAL_MS)
         }
     }
 
@@ -430,7 +456,13 @@ class StudioAudioService : Service() {
             audioManager?.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
             isDeviceCallbackRegistered = true
         }
-        audioManager?.registerAudioPlaybackCallback(audioPlaybackCallback, mainHandler)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioPlaybackCallback == null) {
+            audioManager?.let { am ->
+                audioPlaybackCallback = Api26PlaybackCallbackHelper.register(am, mainHandler) { hasActive ->
+                    onPlaybackConfigurationsChanged(hasActive)
+                }
+            }
+        }
         registerLiveDolbyAtmosObservers()
     }
 
@@ -503,7 +535,13 @@ class StudioAudioService : Service() {
             runCatching { contentResolver.unregisterContentObserver(dolbySettingsObserver) }
             isDolbyObserverRegistered = false
         }
-        runCatching { audioManager?.unregisterAudioPlaybackCallback(audioPlaybackCallback) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val cb = audioPlaybackCallback
+            if (cb != null) {
+                runCatching { audioManager?.let { Api26PlaybackCallbackHelper.unregister(it, cb) } }
+                audioPlaybackCallback = null
+            }
+        }
     }
 
     private fun refreshDetectedAudioOutput() {
@@ -514,6 +552,7 @@ class StudioAudioService : Service() {
     }
 
     private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -556,10 +595,13 @@ class StudioAudioService : Service() {
         val sessionTag = StudioAudioRuntime.activeAudioSessionId.value.let { sid ->
             if (sid == 0) "Global Mix" else "Session #$sid"
         }
-        val contentText = if (isSleeping) {
-            getString(R.string.service_notif_sleep)
-        } else {
-            getString(R.string.service_notif_active, "$profileName ($sessionTag)")
+        val mixerSummary = StudioAudioRuntime.activeMixerNotificationSummary
+        val contentText = when {
+            StudioAudioRuntime.isMixerPlaybackActive -> {
+                getString(R.string.service_notif_mixer_active, mixerSummary ?: "$profileName ($sessionTag)")
+            }
+            isSleeping -> getString(R.string.service_notif_sleep)
+            else -> getString(R.string.service_notif_active, "$profileName ($sessionTag)")
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -579,6 +621,7 @@ class StudioAudioService : Service() {
         private const val CHANNEL_ID = "studio_eq_dsp_channel"
         private const val NOTIFICATION_ID = 4102
         private const val ACTIVE_POLL_INTERVAL_MS = 1000L
+        private const val LEGACY_IDLE_POLL_INTERVAL_MS = 2500L
         private const val ORBIT_TICK_INTERVAL_MS = 80L
         private const val BACKGROUND_ORBIT_TICK_INTERVAL_MS = 200L
         const val ACTION_STOP = "com.example.audio.ACTION_STOP_DSP_SERVICE"
@@ -598,6 +641,18 @@ class StudioAudioService : Service() {
             }
         }
 
+        /**
+         * Ensures the `mediaPlayback` Foreground Service is started while the app is in the
+         * foreground (WIU) before beginning Dual-Deck `AudioTrack` playback on Android 17 (API 37+).
+         */
+        fun ensureRunningForForegroundPlayback(context: Context): Boolean {
+            if (StudioAudioRuntime.isServiceRunning.value) {
+                StudioAudioRuntime.onMixerNotificationRefreshCallback?.invoke()
+                return true
+            }
+            return start(context)
+        }
+
         fun stop(context: Context) {
             val intent = Intent(context, StudioAudioService::class.java)
             runCatching { context.stopService(intent) }
@@ -609,6 +664,27 @@ class StudioAudioService : Service() {
         ): Pair<AudioTarget, String> {
             val detected = StudioAudioRuntime.detectPrimaryOutputDetails(outputs, context)
             return detected.target to detected.deviceName
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private object Api26PlaybackCallbackHelper {
+        fun register(
+            am: AudioManager,
+            handler: Handler,
+            onChanged: (Boolean) -> Unit
+        ): AudioManager.AudioPlaybackCallback {
+            val callback = object : AudioManager.AudioPlaybackCallback() {
+                override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+                    onChanged(!configs.isNullOrEmpty())
+                }
+            }
+            am.registerAudioPlaybackCallback(callback, handler)
+            return callback
+        }
+
+        fun unregister(am: AudioManager, callback: Any) {
+            am.unregisterAudioPlaybackCallback(callback as AudioManager.AudioPlaybackCallback)
         }
     }
 }

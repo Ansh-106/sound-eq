@@ -206,6 +206,29 @@ object StudioAudioRuntime {
     var onMixerMemoryTrimCallback: ((Int) -> Unit)? = null
 
     @Volatile
+    var onBecomingNoisyCallback: (() -> Unit)? = null
+
+    @Volatile
+    var onServiceStopRequestedCallback: (() -> Unit)? = null
+
+    @Volatile
+    var onMixerNotificationRefreshCallback: (() -> Unit)? = null
+
+    @Volatile
+    var isMixerPlaybackActive: Boolean = false
+        private set
+
+    @Volatile
+    var activeMixerNotificationSummary: String? = null
+        private set
+
+    fun updateMixerPlaybackState(playing: Boolean, summary: String? = null) {
+        isMixerPlaybackActive = playing
+        activeMixerNotificationSummary = if (playing) summary?.takeIf { it.isNotBlank() } else null
+        onMixerNotificationRefreshCallback?.invoke()
+    }
+
+    @Volatile
     var bluetoothConnectGrantedOverride: Boolean? = null
 
     data class RawOutputDescriptor(
@@ -1263,19 +1286,21 @@ object StudioAudioRuntime {
     }
 
     /**
-     * Responds to [ComponentCallbacks2.onTrimMemory] on 4 GB RAM devices by immediately dropping
-     * UI meter buffers, releasing idle cooldown/history state, and closing idle manifold readers
-     * while backgrounded (auto-reopening via `ensureInitialized()` on next query) while preserving
-     * hardware DSP.
+     * Responds to [ComponentCallbacks2.onTrimMemory] under Android 17 App Memory Limits by
+     * immediately dropping UI meter buffers, releasing idle cooldown/history state, and closing
+     * idle manifold readers while backgrounded (auto-reopening via `ensureInitialized()` on next
+     * query) while preserving hardware DSP.
      */
     fun onMemoryPressure(level: Int) {
         clearLiveMeters()
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             songIqEngineInstance?.resetShiftHistory()
             if (!_isUiForeground.value) {
                 runCatching { pahariManifold100MInstance?.close() }
                 runCatching { allGenreManifold100MInstance?.close() }
                 runCatching { deviceManifold100MInstance?.close() }
+                runCatching { phoneSpeakerManifoldInstance?.close() }
+                runCatching { absoluteManifold1BInstance?.close() }
             }
         }
         onMemoryTrimCallback?.invoke(level)

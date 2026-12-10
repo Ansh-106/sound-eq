@@ -423,10 +423,10 @@ class WholeAppE2ERobolectricTest {
         composeRule.waitForIdle()
         assertEquals(!initialPerApp, vm.uiState.value.perAppAutoProfilesEnabled)
 
-        // 7. Verify hardened manifest permissions (INTERNET for Audius Song Mixer Beta; zero WAKE_LOCK, BOOT, NotificationListener)
+        // 7. Verify hardened manifest permissions (INTERNET for YouTube Audio Song Mixer Beta; zero WAKE_LOCK, BOOT, NotificationListener)
         val pkgInfo = app.packageManager.getPackageInfo(app.packageName, PackageManager.GET_PERMISSIONS)
         val perms = pkgInfo.requestedPermissions?.toSet() ?: emptySet()
-        assertTrue("INTERNET permission is declared for Audius Song Mixer (Beta)", perms.contains("android.permission.INTERNET"))
+        assertTrue("INTERNET permission is declared for YouTube Audio Song Mixer (Beta)", perms.contains("android.permission.INTERNET"))
         assertFalse("App must NEVER declare WAKE_LOCK permission", perms.contains("android.permission.WAKE_LOCK"))
         assertFalse("App must NEVER declare RECEIVE_BOOT_COMPLETED permission", perms.contains("android.permission.RECEIVE_BOOT_COMPLETED"))
         assertFalse("App must NEVER declare BIND_NOTIFICATION_LISTENER_SERVICE", perms.contains("android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"))

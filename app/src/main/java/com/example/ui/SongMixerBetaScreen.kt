@@ -20,7 +20,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -63,7 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
-import com.example.data.AudiusTrack
+import com.example.data.YouTubeAudioTrack
 import com.example.dsp.SongMixerBetaEngine
 import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
@@ -72,8 +75,8 @@ import com.example.model.HybridMixerMode
 import com.example.model.LiveStemFocus
 import com.example.model.MixerDeckId
 import com.example.model.SongMixerBetaState
-import com.example.ui.components.AudiusSearchModalOverlay
 import com.example.ui.components.DeckTurntableDisc
+import com.example.ui.components.YouTubeSearchModalOverlay
 import com.example.ui.theme.LocalStudioColors
 import java.util.Locale
 import kotlin.math.abs
@@ -82,7 +85,7 @@ import kotlin.math.abs
  * Fullscreen Auto-Landscape 50/50 Hybrid "Song Mixer (Beta)" DJ Console inspired by djay Pro.
  *
  * - **Slim Top Strip:** Compact Back/Exit button (top-left), `LIVE FX` | `DUAL DECK` switcher,
- *   and compact Audius Online Search button launching a modal overlay (never pushes decks off screen).
+ *   and compact YouTube Audio search button launching a modal overlay (never pushes decks off screen).
  * - **Fixed 50/50 Dual-Deck Split (Zero Vertical Scrolling):**
  *   - Left Half (Deck 1): Large animated [DeckTurntableDisc] on left + mirrored channel strip on right.
  *   - Right Half (Deck 2): Mirrored channel strip on left + equally large [DeckTurntableDisc] on right.
@@ -130,10 +133,10 @@ fun SongMixerBetaScreen(
     onSetLiveMomentaryKillHigh: (Boolean) -> Unit = {},
     onSelectLiveStemFocus: (LiveStemFocus) -> Unit = {},
     onResetLiveDjFx: () -> Unit = {},
-    onUpdateAudiusQuery: (String) -> Unit = {},
-    onSearchAudius: (String) -> Unit = {},
-    onClearAudiusSearch: () -> Unit = {},
-    onLoadAudiusTrack: (MixerDeckId, AudiusTrack) -> Unit = { _, _ -> }
+    onUpdateYouTubeQuery: (String) -> Unit = {},
+    onSearchYouTube: (String) -> Unit = {},
+    onClearYouTubeSearch: () -> Unit = {},
+    onLoadYouTubeTrack: (MixerDeckId, YouTubeAudioTrack, () -> Unit) -> Unit = { _, _, _ -> }
 ) {
     // Preserve hybrid mode, deck mode & curve toggles across configuration changes via rememberSaveable
     var savedHybridModeId by rememberSaveable { mutableStateOf(state.mode.id) }
@@ -141,7 +144,7 @@ fun SongMixerBetaScreen(
     var savedDeckBModeId by rememberSaveable { mutableStateOf(state.deckB.controlMode.id) }
     var savedCurveId by rememberSaveable { mutableStateOf(state.crossfaderCurve.id) }
     var savedAutomixOn by rememberSaveable { mutableStateOf(state.automixEnabled) }
-    var showAudiusOverlay by rememberSaveable { mutableStateOf(false) }
+    var showYouTubeOverlay by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         val restoredMode = HybridMixerMode.fromId(savedHybridModeId)
@@ -181,7 +184,10 @@ fun SongMixerBetaScreen(
             .fillMaxSize()
             .testTag("song_mixer_beta_screen")
     ) {
-        val useSideBySide = isLandscape || maxWidth >= 560.dp
+        val isCompactWidth = maxWidth < 560.dp
+        val isUltraNarrow = maxWidth < 400.dp
+        val useSideBySideLiveFx = maxWidth >= 560.dp && maxHeight >= 300.dp
+        val useSideBySideDecks = maxWidth >= 560.dp && maxWidth >= maxHeight * 1.05f && maxHeight >= 300.dp
 
         Column(
             modifier = Modifier
@@ -189,11 +195,13 @@ fun SongMixerBetaScreen(
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // 1. Slim Fullscreen Top Strip (Exit | LIVE FX / DUAL DECK Switcher | Audius Search)
+            // 1. Slim Fullscreen Top Strip (Exit | LIVE FX / DUAL DECK Switcher | YouTube Audio Search)
             SlimConsoleTopStrip(
                 state = state,
+                isCompactWidth = isCompactWidth,
+                isUltraNarrow = isUltraNarrow,
                 onSelectMode = handleModeChange,
-                onOpenAudiusSearch = { showAudiusOverlay = true },
+                onOpenYouTubeSearch = { showYouTubeOverlay = true },
                 onBackToStudio = onBackToStudio
             )
 
@@ -201,7 +209,7 @@ fun SongMixerBetaScreen(
             if (state.mode == HybridMixerMode.LIVE_FX) {
                 LiveDjFxConsoleSection(
                     fx = state.liveDjFx,
-                    useSideBySide = useSideBySide,
+                    useSideBySide = useSideBySideLiveFx,
                     onSetFilterSweep = onSetLiveFilterSweep,
                     onResetFilterSweep = onResetLiveFilterSweep,
                     onToggleKillLow = onToggleLiveKillLow,
@@ -217,83 +225,159 @@ fun SongMixerBetaScreen(
                         .weight(1f)
                 )
             } else {
-                // Fixed 50/50 Dual-Deck Split (Zero Vertical Scrolling)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    // Left Half: Deck 1 (Disc on outer left, Channel Strip toward center)
-                    DeckHalfConsole(
-                        deck = state.deckA,
-                        accentColor = deck1Accent,
-                        discOnLeft = true,
-                        onRequestLocalLoad = { onRequestLoadTrack(MixerDeckId.DECK_A) },
-                        onRequestOnlineLoad = { showAudiusOverlay = true },
-                        onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_A) },
-                        onScrubRelativeMs = { onScrubRelativeMs(MixerDeckId.DECK_A, it) },
-                        onNudgePitchBend = { onNudgePitchBend(MixerDeckId.DECK_A, it) },
-                        onSetVinylBrake = { onSetVinylBrake(MixerDeckId.DECK_A, it) },
-                        onSetMode = { handleDeckModeChange(MixerDeckId.DECK_A, it) },
-                        onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_A, slot, g) },
-                        onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_A, it) },
-                        onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_A, it) },
-                        onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_A, it) },
-                        onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_A, slot, g) },
-                        onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_A, it) },
-                        onResetFilter = { onResetFilter(MixerDeckId.DECK_A) },
-                        onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_A, it) },
-                        onResetTempo = { onResetTempo(MixerDeckId.DECK_A) },
-                        onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_A) },
-                        onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_A, it) },
-                        onClearCue = { onClearHotCue(MixerDeckId.DECK_A, it) },
-                        onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_A, it) },
+                if (useSideBySideDecks) {
+                    // Fixed 50/50 Dual-Deck Split (Zero Vertical Scrolling on Landscape / Wide Displays)
+                    Row(
                         modifier = Modifier
+                            .fillMaxWidth()
                             .weight(1f)
-                            .fillMaxHeight()
-                    )
+                            .testTag("dual_deck_landscape_row"),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        // Left Half: Deck 1 (Disc on outer left, Channel Strip toward center)
+                        DeckHalfConsole(
+                            deck = state.deckA,
+                            accentColor = deck1Accent,
+                            discOnLeft = true,
+                            compactStacked = false,
+                            onRequestLocalLoad = { onRequestLoadTrack(MixerDeckId.DECK_A) },
+                            onRequestOnlineLoad = { showYouTubeOverlay = true },
+                            onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_A) },
+                            onScrubRelativeMs = { onScrubRelativeMs(MixerDeckId.DECK_A, it) },
+                            onNudgePitchBend = { onNudgePitchBend(MixerDeckId.DECK_A, it) },
+                            onSetVinylBrake = { onSetVinylBrake(MixerDeckId.DECK_A, it) },
+                            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_A, it) },
+                            onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_A, slot, g) },
+                            onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_A, it) },
+                            onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_A, it) },
+                            onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_A, it) },
+                            onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_A, slot, g) },
+                            onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_A, it) },
+                            onResetFilter = { onResetFilter(MixerDeckId.DECK_A) },
+                            onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_A, it) },
+                            onResetTempo = { onResetTempo(MixerDeckId.DECK_A) },
+                            onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_A) },
+                            onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_A, it) },
+                            onClearCue = { onClearHotCue(MixerDeckId.DECK_A, it) },
+                            onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_A, it) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                        )
 
-                    VerticalDivider(
-                        thickness = 0.5.dp,
-                        color = studioColors.cardBorder,
-                        modifier = Modifier.fillMaxHeight()
-                    )
+                        VerticalDivider(
+                            thickness = 0.5.dp,
+                            color = studioColors.cardBorder,
+                            modifier = Modifier.fillMaxHeight()
+                        )
 
-                    // Right Half: Deck 2 (Mirrored — Channel Strip toward center, Disc on outer right)
-                    DeckHalfConsole(
-                        deck = state.deckB,
-                        accentColor = deck2Accent,
-                        discOnLeft = false,
-                        onRequestLocalLoad = { onRequestLoadTrack(MixerDeckId.DECK_B) },
-                        onRequestOnlineLoad = { showAudiusOverlay = true },
-                        onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_B) },
-                        onScrubRelativeMs = { onScrubRelativeMs(MixerDeckId.DECK_B, it) },
-                        onNudgePitchBend = { onNudgePitchBend(MixerDeckId.DECK_B, it) },
-                        onSetVinylBrake = { onSetVinylBrake(MixerDeckId.DECK_B, it) },
-                        onSetMode = { handleDeckModeChange(MixerDeckId.DECK_B, it) },
-                        onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_B, slot, g) },
-                        onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_B, it) },
-                        onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_B, it) },
-                        onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_B, it) },
-                        onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_B, slot, g) },
-                        onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_B, it) },
-                        onResetFilter = { onResetFilter(MixerDeckId.DECK_B) },
-                        onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_B, it) },
-                        onResetTempo = { onResetTempo(MixerDeckId.DECK_B) },
-                        onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_B) },
-                        onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_B, it) },
-                        onClearCue = { onClearHotCue(MixerDeckId.DECK_B, it) },
-                        onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_B, it) },
+                        // Right Half: Deck 2 (Mirrored — Channel Strip toward center, Disc on outer right)
+                        DeckHalfConsole(
+                            deck = state.deckB,
+                            accentColor = deck2Accent,
+                            discOnLeft = false,
+                            compactStacked = false,
+                            onRequestLocalLoad = { onRequestLoadTrack(MixerDeckId.DECK_B) },
+                            onRequestOnlineLoad = { showYouTubeOverlay = true },
+                            onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_B) },
+                            onScrubRelativeMs = { onScrubRelativeMs(MixerDeckId.DECK_B, it) },
+                            onNudgePitchBend = { onNudgePitchBend(MixerDeckId.DECK_B, it) },
+                            onSetVinylBrake = { onSetVinylBrake(MixerDeckId.DECK_B, it) },
+                            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_B, it) },
+                            onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_B, slot, g) },
+                            onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_B, it) },
+                            onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_B, it) },
+                            onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_B, it) },
+                            onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_B, slot, g) },
+                            onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_B, it) },
+                            onResetFilter = { onResetFilter(MixerDeckId.DECK_B) },
+                            onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_B, it) },
+                            onResetTempo = { onResetTempo(MixerDeckId.DECK_B) },
+                            onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_B) },
+                            onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_B, it) },
+                            onClearCue = { onClearHotCue(MixerDeckId.DECK_B, it) },
+                            onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_B, it) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                        )
+                    }
+                } else {
+                    // Android 17 Adaptive Stacked Dual-Deck Layout (Portrait / Split-Screen / Foldable / Short Window)
+                    Column(
                         modifier = Modifier
+                            .fillMaxWidth()
                             .weight(1f)
-                            .fillMaxHeight()
-                    )
+                            .verticalScroll(rememberScrollState())
+                            .testTag("dual_deck_stacked_column"),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        DeckHalfConsole(
+                            deck = state.deckA,
+                            accentColor = deck1Accent,
+                            discOnLeft = true,
+                            compactStacked = true,
+                            onRequestLocalLoad = { onRequestLoadTrack(MixerDeckId.DECK_A) },
+                            onRequestOnlineLoad = { showYouTubeOverlay = true },
+                            onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_A) },
+                            onScrubRelativeMs = { onScrubRelativeMs(MixerDeckId.DECK_A, it) },
+                            onNudgePitchBend = { onNudgePitchBend(MixerDeckId.DECK_A, it) },
+                            onSetVinylBrake = { onSetVinylBrake(MixerDeckId.DECK_A, it) },
+                            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_A, it) },
+                            onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_A, slot, g) },
+                            onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_A, it) },
+                            onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_A, it) },
+                            onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_A, it) },
+                            onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_A, slot, g) },
+                            onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_A, it) },
+                            onResetFilter = { onResetFilter(MixerDeckId.DECK_A) },
+                            onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_A, it) },
+                            onResetTempo = { onResetTempo(MixerDeckId.DECK_A) },
+                            onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_A) },
+                            onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_A, it) },
+                            onClearCue = { onClearHotCue(MixerDeckId.DECK_A, it) },
+                            onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_A, it) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .wrapContentHeight()
+                        )
+
+                        DeckHalfConsole(
+                            deck = state.deckB,
+                            accentColor = deck2Accent,
+                            discOnLeft = false,
+                            compactStacked = true,
+                            onRequestLocalLoad = { onRequestLoadTrack(MixerDeckId.DECK_B) },
+                            onRequestOnlineLoad = { showYouTubeOverlay = true },
+                            onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_B) },
+                            onScrubRelativeMs = { onScrubRelativeMs(MixerDeckId.DECK_B, it) },
+                            onNudgePitchBend = { onNudgePitchBend(MixerDeckId.DECK_B, it) },
+                            onSetVinylBrake = { onSetVinylBrake(MixerDeckId.DECK_B, it) },
+                            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_B, it) },
+                            onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_B, slot, g) },
+                            onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_B, it) },
+                            onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_B, it) },
+                            onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_B, it) },
+                            onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_B, slot, g) },
+                            onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_B, it) },
+                            onResetFilter = { onResetFilter(MixerDeckId.DECK_B) },
+                            onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_B, it) },
+                            onResetTempo = { onResetTempo(MixerDeckId.DECK_B) },
+                            onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_B) },
+                            onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_B, it) },
+                            onClearCue = { onClearHotCue(MixerDeckId.DECK_B, it) },
+                            onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_B, it) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .wrapContentHeight()
+                        )
+                    }
                 }
 
-                // 3. Compact Bottom Master Crossfader & Automix AI Anchor
+                // 3. Adaptive Bottom Master Crossfader & Automix AI Anchor
                 BottomMasterCrossfaderBar(
                     state = state,
+                    isCompactWidth = isCompactWidth,
                     onSetCrossfader = onSetCrossfader,
                     onSetCurve = handleCurveChange,
                     onSetAutomixEnabled = handleAutomixChange,
@@ -303,18 +387,19 @@ fun SongMixerBetaScreen(
         }
     }
 
-    if (showAudiusOverlay) {
-        AudiusSearchModalOverlay(
-            query = state.audiusQuery,
-            results = state.audiusResults,
-            isSearching = state.isSearchingAudius,
-            errorMessage = state.audiusError,
+    if (showYouTubeOverlay) {
+        YouTubeSearchModalOverlay(
+            query = state.youtubeQuery,
+            results = state.youtubeResults,
+            isSearching = state.isSearchingYouTube,
+            resolvingTrackId = state.resolvingYouTubeTrackId,
+            errorMessage = state.youtubeError,
             isOffline = state.isOffline,
-            onQueryChange = onUpdateAudiusQuery,
-            onSearch = { onSearchAudius(state.audiusQuery) },
-            onClear = onClearAudiusSearch,
-            onLoadToDeck = onLoadAudiusTrack,
-            onDismiss = { showAudiusOverlay = false }
+            onQueryChange = onUpdateYouTubeQuery,
+            onSearch = { onSearchYouTube(state.youtubeQuery) },
+            onClear = onClearYouTubeSearch,
+            onLoadToDeck = onLoadYouTubeTrack,
+            onDismiss = { showYouTubeOverlay = false }
         )
     }
 }
@@ -322,8 +407,10 @@ fun SongMixerBetaScreen(
 @Composable
 private fun SlimConsoleTopStrip(
     state: SongMixerBetaState,
+    isCompactWidth: Boolean,
+    isUltraNarrow: Boolean,
     onSelectMode: (HybridMixerMode) -> Unit,
-    onOpenAudiusSearch: () -> Unit,
+    onOpenYouTubeSearch: () -> Unit,
     onBackToStudio: () -> Unit
 ) {
     val studioColors = LocalStudioColors.current
@@ -332,14 +419,14 @@ private fun SlimConsoleTopStrip(
             .fillMaxWidth()
             .height(40.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 6.dp else 8.dp)
     ) {
         // Top-left Exit / Back button
         OutlinedButton(
             onClick = onBackToStudio,
             border = BorderStroke(0.5.dp, studioColors.cardBorder),
             shape = RoundedCornerShape(8.dp),
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            contentPadding = PaddingValues(horizontal = if (isUltraNarrow) 6.dp else 8.dp, vertical = 2.dp),
             modifier = Modifier
                 .minimumInteractiveComponentSize()
                 .height(34.dp)
@@ -350,11 +437,13 @@ private fun SlimConsoleTopStrip(
                 contentDescription = stringResource(R.string.cd_mixer_exit),
                 modifier = Modifier.size(15.dp)
             )
-            Spacer(modifier = Modifier.width(4.dp))
-            Text(
-                text = stringResource(R.string.mixer_exit_console),
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
-            )
+            if (!isUltraNarrow) {
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = stringResource(R.string.mixer_exit_console),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+                )
+            }
         }
 
         // Center-left LIVE FX | DUAL DECK segmented switcher
@@ -385,7 +474,7 @@ private fun SlimConsoleTopStrip(
                             .testTag("hybrid_mode_${mode.id}")
                     ) {
                         Box(
-                            modifier = Modifier.padding(horizontal = 10.dp),
+                            modifier = Modifier.padding(horizontal = if (isCompactWidth) 8.dp else 10.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -403,53 +492,59 @@ private fun SlimConsoleTopStrip(
             }
         }
 
-        // Compact status readout (middle spacer)
-        Text(
-            text = state.statusMessage ?: if (state.mode == HybridMixerMode.LIVE_FX) {
-                if (state.liveDjFx.isActive) "LIVE FX ACTIVE" else "READY • SPOTIFY / YT"
-            } else {
-                "48kHz STEREO • 0-ALLOC"
-            },
-            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-            color = if (state.liveDjFx.isActive && state.mode == HybridMixerMode.LIVE_FX) {
-                studioColors.liveEmerald
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
+        // Compact status readout (hidden on compact widths so Exit/Mode/Search never clip)
+        if (!isCompactWidth) {
+            Text(
+                text = state.statusMessage ?: if (state.mode == HybridMixerMode.LIVE_FX) {
+                    if (state.liveDjFx.isActive) "LIVE FX ACTIVE" else "READY • SPOTIFY / YT"
+                } else {
+                    "48kHz STEREO • 0-ALLOC"
+                },
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                color = if (state.liveDjFx.isActive && state.mode == HybridMixerMode.LIVE_FX) {
+                    studioColors.liveEmerald
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        } else {
+            Spacer(modifier = Modifier.weight(1f))
+        }
 
-        // Top-right Compact Online Search (Audius) button
+        // Top-right Compact Online Search (YouTube Audio) button
         OutlinedButton(
-            onClick = onOpenAudiusSearch,
+            onClick = onOpenYouTubeSearch,
             border = BorderStroke(0.8.dp, studioColors.betaViolet),
             colors = ButtonDefaults.outlinedButtonColors(
                 containerColor = studioColors.betaVioletContainer.copy(alpha = 0.45f),
                 contentColor = studioColors.betaViolet
             ),
             shape = RoundedCornerShape(8.dp),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+            contentPadding = PaddingValues(horizontal = if (isUltraNarrow) 8.dp else 10.dp, vertical = 2.dp),
             modifier = Modifier
                 .minimumInteractiveComponentSize()
                 .height(34.dp)
-                .testTag("open_audius_search_button")
+                .testTag("open_youtube_search_button")
         ) {
             Icon(
                 imageVector = Icons.Filled.Search,
                 contentDescription = stringResource(R.string.cd_mixer_online_search),
                 modifier = Modifier.size(14.dp)
             )
-            Spacer(modifier = Modifier.width(4.dp))
-            Text(
-                text = stringResource(R.string.mixer_online_search_button),
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
-                ),
-                maxLines = 1
-            )
+            if (!isUltraNarrow) {
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = if (isCompactWidth) "YouTube" else stringResource(R.string.mixer_online_search_button),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    maxLines = 1
+                )
+            }
         }
     }
 }
@@ -460,6 +555,7 @@ private fun DeckHalfConsole(
     deck: DeckUiState,
     accentColor: Color,
     discOnLeft: Boolean,
+    compactStacked: Boolean,
     onRequestLocalLoad: () -> Unit,
     onRequestOnlineLoad: () -> Unit,
     onTogglePlayPause: () -> Unit,
@@ -493,7 +589,7 @@ private fun DeckHalfConsole(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .then(if (compactStacked) Modifier.fillMaxWidth() else Modifier.fillMaxSize())
                 .padding(horizontal = 6.dp, vertical = 5.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
@@ -548,7 +644,7 @@ private fun DeckHalfConsole(
                     )
                 }
 
-                // Online Audius load icon
+                // Online YouTube Audio load icon
                 IconButton(
                     onClick = onRequestOnlineLoad,
                     modifier = Modifier
@@ -627,18 +723,23 @@ private fun DeckHalfConsole(
             }
 
             // Main Deck Row: Mirrored [Disc | Controls] for Deck 1 and [Controls | Disc] for Deck 2
+            val deckRowModifier = if (compactStacked) {
+                Modifier.fillMaxWidth().wrapContentHeight()
+            } else {
+                Modifier.fillMaxWidth().weight(1f)
+            }
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
+                modifier = deckRowModifier,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (discOnLeft) {
                     Box(
-                        modifier = Modifier
-                            .weight(0.47f)
-                            .fillMaxHeight(),
+                        modifier = if (compactStacked) {
+                            Modifier.size(132.dp)
+                        } else {
+                            Modifier.weight(0.47f).fillMaxHeight()
+                        },
                         contentAlignment = Alignment.Center
                     ) {
                         DeckTurntableDisc(
@@ -654,10 +755,16 @@ private fun DeckHalfConsole(
 
                 // Channel Strip: Mode/FX row, 3 Stems/EQ faders, Filter & Tempo sliders, 4 Hot Cues + Loops
                 Column(
-                    modifier = Modifier
-                        .weight(0.53f)
-                        .fillMaxHeight(),
-                    verticalArrangement = Arrangement.SpaceBetween
+                    modifier = if (compactStacked) {
+                        Modifier.weight(1f).wrapContentHeight()
+                    } else {
+                        Modifier.weight(0.53f).fillMaxHeight()
+                    },
+                    verticalArrangement = if (compactStacked) {
+                        Arrangement.spacedBy(4.dp)
+                    } else {
+                        Arrangement.SpaceBetween
+                    }
                 ) {
                     // Row A: Stems / EQ Mode + Mute FX toggle
                     Row(
@@ -841,9 +948,11 @@ private fun DeckHalfConsole(
 
                 if (!discOnLeft) {
                     Box(
-                        modifier = Modifier
-                            .weight(0.47f)
-                            .fillMaxHeight(),
+                        modifier = if (compactStacked) {
+                            Modifier.size(132.dp)
+                        } else {
+                            Modifier.weight(0.47f).fillMaxHeight()
+                        },
                         contentAlignment = Alignment.Center
                     ) {
                         DeckTurntableDisc(
@@ -1078,6 +1187,7 @@ private fun CompactBipolarSliderRow(
 @Composable
 private fun BottomMasterCrossfaderBar(
     state: SongMixerBetaState,
+    isCompactWidth: Boolean,
     onSetCrossfader: (Float) -> Unit,
     onSetCurve: (CrossfaderCurve) -> Unit,
     onSetAutomixEnabled: (Boolean) -> Unit,
@@ -1093,113 +1203,227 @@ private fun BottomMasterCrossfaderBar(
         border = BorderStroke(0.5.dp, if (state.isAutomixing) studioColors.betaViolet else studioColors.cardBorder),
         modifier = Modifier
             .fillMaxWidth()
-            .height(50.dp)
+            .then(if (isCompactWidth) Modifier.wrapContentHeight() else Modifier.height(50.dp))
             .testTag("master_crossfader_bar")
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            // Left: Crossfader Curve Selector (Smooth / Cut / Bass-Swap)
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                CrossfaderCurve.entries.forEach { curve ->
-                    val selected = state.crossfaderCurve == curve
-                    CompactModePill(
-                        label = curve.label.uppercase(Locale.US),
-                        selected = selected,
-                        accent = MaterialTheme.colorScheme.primary,
-                        onClick = { onSetCurve(curve) },
-                        modifier = Modifier
-                            .height(28.dp)
-                            .testTag("crossfader_curve_${curve.id}")
-                    )
-                }
-            }
-
-            // Center: Master Crossfader (Deck 1 <-> Deck 2)
-            Row(
-                modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+        if (isCompactWidth) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Text(
-                    text = "D1",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = deck1Accent
-                )
-                Slider(
-                    value = state.crossfader.coerceIn(-1f, 1f),
-                    onValueChange = onSetCrossfader,
-                    valueRange = -1f..1f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = MaterialTheme.colorScheme.onSurface,
-                        activeTrackColor = deck1Accent,
-                        inactiveTrackColor = deck2Accent
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("master_crossfader_slider")
-                )
-                Text(
-                    text = "D2",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = deck2Accent
-                )
-            }
-
-            // Right: Automix AI toggle + Mix Now button
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = "AUTO",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = if (state.automixEnabled) studioColors.betaViolet else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Switch(
-                    checked = state.automixEnabled,
-                    onCheckedChange = onSetAutomixEnabled,
-                    modifier = Modifier.testTag("automix_ai_switch")
-                )
-                Button(
-                    onClick = onTriggerMixNow,
-                    enabled = state.deckA.isLoaded && state.deckB.isLoaded,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = studioColors.betaViolet,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier
-                        .height(34.dp)
-                        .testTag("automix_mix_now_button")
+                // Row 1: Full-width Master Crossfader
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.AutoAwesome,
-                        contentDescription = stringResource(R.string.cd_mixer_automix_ai),
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = if (state.isAutomixing) "${(state.automixProgress * 100).toInt()}%" else "Mix Now",
+                        text = "D1",
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold
                         ),
-                        maxLines = 1
+                        color = deck1Accent
                     )
+                    Slider(
+                        value = state.crossfader.coerceIn(-1f, 1f),
+                        onValueChange = onSetCrossfader,
+                        valueRange = -1f..1f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.onSurface,
+                            activeTrackColor = deck1Accent,
+                            inactiveTrackColor = deck2Accent
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("master_crossfader_slider")
+                    )
+                    Text(
+                        text = "D2",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = deck2Accent
+                    )
+                }
+
+                // Row 2: Curve pills + Automix switch + Mix Now
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        CrossfaderCurve.entries.forEach { curve ->
+                            val selected = state.crossfaderCurve == curve
+                            CompactModePill(
+                                label = curve.label.uppercase(Locale.US),
+                                selected = selected,
+                                accent = MaterialTheme.colorScheme.primary,
+                                onClick = { onSetCurve(curve) },
+                                modifier = Modifier
+                                    .height(26.dp)
+                                    .testTag("crossfader_curve_${curve.id}")
+                            )
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "AUTO",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = if (state.automixEnabled) studioColors.betaViolet else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Switch(
+                            checked = state.automixEnabled,
+                            onCheckedChange = onSetAutomixEnabled,
+                            modifier = Modifier.testTag("automix_ai_switch")
+                        )
+                        Button(
+                            onClick = onTriggerMixNow,
+                            enabled = state.deckA.isLoaded && state.deckB.isLoaded,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = studioColors.betaViolet,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .height(32.dp)
+                                .testTag("automix_mix_now_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = stringResource(R.string.cd_mixer_automix_ai),
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = if (state.isAutomixing) "${(state.automixProgress * 100).toInt()}%" else "Mix",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                // Left: Crossfader Curve Selector (Smooth / Cut / Bass-Swap)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    CrossfaderCurve.entries.forEach { curve ->
+                        val selected = state.crossfaderCurve == curve
+                        CompactModePill(
+                            label = curve.label.uppercase(Locale.US),
+                            selected = selected,
+                            accent = MaterialTheme.colorScheme.primary,
+                            onClick = { onSetCurve(curve) },
+                            modifier = Modifier
+                                .height(28.dp)
+                                .testTag("crossfader_curve_${curve.id}")
+                        )
+                    }
+                }
+
+                // Center: Master Crossfader (Deck 1 <-> Deck 2)
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "D1",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = deck1Accent
+                    )
+                    Slider(
+                        value = state.crossfader.coerceIn(-1f, 1f),
+                        onValueChange = onSetCrossfader,
+                        valueRange = -1f..1f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.onSurface,
+                            activeTrackColor = deck1Accent,
+                            inactiveTrackColor = deck2Accent
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("master_crossfader_slider")
+                    )
+                    Text(
+                        text = "D2",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = deck2Accent
+                    )
+                }
+
+                // Right: Automix AI toggle + Mix Now button
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "AUTO",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = if (state.automixEnabled) studioColors.betaViolet else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Switch(
+                        checked = state.automixEnabled,
+                        onCheckedChange = onSetAutomixEnabled,
+                        modifier = Modifier.testTag("automix_ai_switch")
+                    )
+                    Button(
+                        onClick = onTriggerMixNow,
+                        enabled = state.deckA.isLoaded && state.deckB.isLoaded,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = studioColors.betaViolet,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .height(34.dp)
+                            .testTag("automix_mix_now_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = stringResource(R.string.cd_mixer_automix_ai),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (state.isAutomixing) "${(state.automixProgress * 100).toInt()}%" else "Mix Now",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }

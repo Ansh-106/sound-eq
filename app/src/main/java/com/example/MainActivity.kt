@@ -220,14 +220,17 @@ fun StudioEqAppShell(
     var mixerWasOpened by rememberSaveable { mutableStateOf(false) }
     var pendingMixerDeckName by rememberSaveable { mutableStateOf(MixerDeckId.DECK_A.name) }
 
-    // After returning from Song Mixer Beta (which snaps orientation back to portrait on dispose),
-    // release orientation back to UNSPECIFIED once portrait settles so regular screens remain adaptive.
+    // After returning from Song Mixer Beta (which requests portrait on dispose on compact phones),
+    // release orientation back to UNSPECIFIED once settled so regular screens remain adaptive.
+    // On Android 17 (API 37) large screens / multi-window, requestedOrientation is ignored cleanly.
     LaunchedEffect(showSongMixerBeta) {
         if (showSongMixerBeta) {
             mixerWasOpened = true
         } else if (mixerWasOpened) {
             delay(500L)
-            context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            runCatching {
+                context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
             mixerWasOpened = false
         }
     }
@@ -402,71 +405,81 @@ fun StudioEqAppShell(
     }
 
     if (showSongMixerBeta && mixerViewModel != null) {
-        // Auto-rotate into Sensor Landscape on enter and restore Portrait cleanly on exit
+        // Request Sensor Landscape on compact phones; on Android 17 (API 37) tablets, foldables,
+        // and multi-window displays where orientation locks are ignored, SongMixerBetaScreen adapts
+        // automatically via BoxWithConstraints without crashing or clipping.
         DisposableEffect(Unit) {
             val activity = context.findActivity()
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            runCatching {
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
             onDispose {
-                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                runCatching {
+                    activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
             }
         }
 
         val mixerState by mixerViewModel.state.collectAsStateWithLifecycle()
-        val configuration = LocalConfiguration.current
         Surface(
             color = MaterialTheme.colorScheme.background,
             modifier = Modifier.fillMaxSize()
         ) {
-            SongMixerBetaScreen(
-                state = mixerState,
-                onRequestLoadTrack = { deck ->
-                    pendingMixerDeckName = deck.name
-                    loadMixerTrackLauncher.launch(arrayOf("audio/*"))
-                },
-                onTogglePlayPause = mixerViewModel::togglePlayPause,
-                onSeekMs = mixerViewModel::seekToMs,
-                onScrubRelativeMs = mixerViewModel::scrubRelativeMs,
-                onNudgePitchBend = mixerViewModel::nudgePitchBend,
-                onSetVinylBrake = mixerViewModel::setVinylBrake,
-                onSetDeckControlMode = mixerViewModel::setDeckControlMode,
-                onSetStemGain = mixerViewModel::setStemGain,
-                onToggleStemMute = mixerViewModel::toggleStemMute,
-                onToggleStemSolo = mixerViewModel::toggleStemSolo,
-                onSetMuteFxEchoEnabled = mixerViewModel::setMuteFxEchoEnabled,
-                onSetClassicEqGain = mixerViewModel::setClassicEqGain,
-                onSetFilterPosition = mixerViewModel::setFilterPosition,
-                onResetFilter = mixerViewModel::resetFilter,
-                onSetTempoPercent = mixerViewModel::setTempoPercent,
-                onResetTempo = mixerViewModel::resetTempo,
-                onSyncDeckBpm = mixerViewModel::syncDeckBpm,
-                onTriggerHotCue = mixerViewModel::triggerHotCue,
-                onClearHotCue = mixerViewModel::clearHotCue,
-                onToggleAutoLoop = mixerViewModel::toggleAutoLoop,
-                onSetCrossfader = mixerViewModel::setCrossfader,
-                onSetCrossfaderCurve = mixerViewModel::setCrossfaderCurve,
-                onSetAutomixEnabled = mixerViewModel::setAutomixEnabled,
-                onTriggerMixNow = mixerViewModel::triggerMixNow,
-                onBackToStudio = { showSongMixerBeta = false },
-                isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE,
-                onSetHybridMode = mixerViewModel::setHybridMode,
-                onSetLiveFilterSweep = mixerViewModel::setLiveFilterSweep,
-                onResetLiveFilterSweep = mixerViewModel::resetLiveFilterSweep,
-                onToggleLiveKillLow = mixerViewModel::toggleLiveKillLow,
-                onToggleLiveKillMid = mixerViewModel::toggleLiveKillMid,
-                onToggleLiveKillHigh = mixerViewModel::toggleLiveKillHigh,
-                onSetLiveMomentaryKillLow = mixerViewModel::setLiveMomentaryKillLow,
-                onSetLiveMomentaryKillMid = mixerViewModel::setLiveMomentaryKillMid,
-                onSetLiveMomentaryKillHigh = mixerViewModel::setLiveMomentaryKillHigh,
-                onSelectLiveStemFocus = mixerViewModel::selectLiveStemFocus,
-                onResetLiveDjFx = mixerViewModel::resetLiveDjFx,
-                onUpdateAudiusQuery = mixerViewModel::updateAudiusQuery,
-                onSearchAudius = mixerViewModel::searchAudius,
-                onClearAudiusSearch = mixerViewModel::clearAudiusSearch,
-                onLoadAudiusTrack = mixerViewModel::loadAudiusTrack,
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
                     .windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.displayCutout))
-            )
+            ) {
+                val windowIsLandscape = maxWidth >= 560.dp && maxWidth >= maxHeight
+                SongMixerBetaScreen(
+                    state = mixerState,
+                    onRequestLoadTrack = { deck ->
+                        pendingMixerDeckName = deck.name
+                        loadMixerTrackLauncher.launch(arrayOf("audio/*"))
+                    },
+                    onTogglePlayPause = mixerViewModel::togglePlayPause,
+                    onSeekMs = mixerViewModel::seekToMs,
+                    onScrubRelativeMs = mixerViewModel::scrubRelativeMs,
+                    onNudgePitchBend = mixerViewModel::nudgePitchBend,
+                    onSetVinylBrake = mixerViewModel::setVinylBrake,
+                    onSetDeckControlMode = mixerViewModel::setDeckControlMode,
+                    onSetStemGain = mixerViewModel::setStemGain,
+                    onToggleStemMute = mixerViewModel::toggleStemMute,
+                    onToggleStemSolo = mixerViewModel::toggleStemSolo,
+                    onSetMuteFxEchoEnabled = mixerViewModel::setMuteFxEchoEnabled,
+                    onSetClassicEqGain = mixerViewModel::setClassicEqGain,
+                    onSetFilterPosition = mixerViewModel::setFilterPosition,
+                    onResetFilter = mixerViewModel::resetFilter,
+                    onSetTempoPercent = mixerViewModel::setTempoPercent,
+                    onResetTempo = mixerViewModel::resetTempo,
+                    onSyncDeckBpm = mixerViewModel::syncDeckBpm,
+                    onTriggerHotCue = mixerViewModel::triggerHotCue,
+                    onClearHotCue = mixerViewModel::clearHotCue,
+                    onToggleAutoLoop = mixerViewModel::toggleAutoLoop,
+                    onSetCrossfader = mixerViewModel::setCrossfader,
+                    onSetCrossfaderCurve = mixerViewModel::setCrossfaderCurve,
+                    onSetAutomixEnabled = mixerViewModel::setAutomixEnabled,
+                    onTriggerMixNow = mixerViewModel::triggerMixNow,
+                    onBackToStudio = { showSongMixerBeta = false },
+                    isLandscape = windowIsLandscape,
+                    onSetHybridMode = mixerViewModel::setHybridMode,
+                    onSetLiveFilterSweep = mixerViewModel::setLiveFilterSweep,
+                    onResetLiveFilterSweep = mixerViewModel::resetLiveFilterSweep,
+                    onToggleLiveKillLow = mixerViewModel::toggleLiveKillLow,
+                    onToggleLiveKillMid = mixerViewModel::toggleLiveKillMid,
+                    onToggleLiveKillHigh = mixerViewModel::toggleLiveKillHigh,
+                    onSetLiveMomentaryKillLow = mixerViewModel::setLiveMomentaryKillLow,
+                    onSetLiveMomentaryKillMid = mixerViewModel::setLiveMomentaryKillMid,
+                    onSetLiveMomentaryKillHigh = mixerViewModel::setLiveMomentaryKillHigh,
+                    onSelectLiveStemFocus = mixerViewModel::selectLiveStemFocus,
+                    onResetLiveDjFx = mixerViewModel::resetLiveDjFx,
+                    onUpdateYouTubeQuery = mixerViewModel::updateYouTubeQuery,
+                    onSearchYouTube = mixerViewModel::searchYouTube,
+                    onClearYouTubeSearch = mixerViewModel::clearYouTubeSearch,
+                    onLoadYouTubeTrack = mixerViewModel::loadYouTubeTrack,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
         return
     }
@@ -674,9 +687,8 @@ fun StudioEqAppShell(
         }
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val configuration = LocalConfiguration.current
-            val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE || maxWidth >= 600.dp
-            val useNavigationRail = isLandscape || maxWidth >= 720.dp
+            val isLandscape = maxWidth >= 600.dp || (maxWidth > maxHeight && maxWidth >= 480.dp)
+            val useNavigationRail = maxWidth >= 600.dp
 
             Scaffold(
                 modifier = Modifier.fillMaxSize(),

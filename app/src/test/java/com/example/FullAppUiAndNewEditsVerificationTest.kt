@@ -671,7 +671,7 @@ class FullAppUiAndNewEditsVerificationTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_screen").assertIsDisplayed()
 
-        // Verify hardened manifest permissions (INTERNET for Audius Song Mixer Beta; zero WAKE_LOCK/BOOT/NotificationListener)
+        // Verify hardened manifest permissions (INTERNET for YouTube Audio Song Mixer Beta; zero WAKE_LOCK/BOOT/NotificationListener)
         val pkgInfo = app.packageManager.getPackageInfo(app.packageName, PackageManager.GET_PERMISSIONS)
         val perms = pkgInfo.requestedPermissions?.toSet() ?: emptySet()
         assertTrue(perms.contains("android.permission.INTERNET"))

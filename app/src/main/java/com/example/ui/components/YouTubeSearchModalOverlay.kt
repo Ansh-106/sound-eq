@@ -10,10 +10,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,6 +30,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -47,31 +49,33 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
-import com.example.data.AudiusTrack
+import com.example.data.YouTubeAudioTrack
 import com.example.model.MixerDeckId
 import com.example.ui.theme.LocalStudioColors
 import java.util.Locale
 
 /**
- * Lightweight modal dialog overlay for Audius Online Search so browsing tracks never pushes the
+ * Lightweight modal dialog overlay for YouTube Audio search so browsing tracks never pushes the
  * 50/50 Dual-Deck DJ console off screen.
  */
 @Composable
-fun AudiusSearchModalOverlay(
+fun YouTubeSearchModalOverlay(
     query: String,
-    results: List<AudiusTrack>,
+    results: List<YouTubeAudioTrack>,
     isSearching: Boolean,
+    resolvingTrackId: String?,
     errorMessage: String?,
     isOffline: Boolean,
     onQueryChange: (String) -> Unit,
     onSearch: () -> Unit,
     onClear: () -> Unit,
-    onLoadToDeck: (MixerDeckId, AudiusTrack) -> Unit,
+    onLoadToDeck: (MixerDeckId, YouTubeAudioTrack, () -> Unit) -> Unit,
     onDismiss: () -> Unit
 ) {
     val studioColors = LocalStudioColors.current
     val deck1Color = MaterialTheme.colorScheme.primary
     val deck2Color = MaterialTheme.colorScheme.tertiary
+    val isResolvingAny = !resolvingTrackId.isNullOrBlank()
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -82,9 +86,11 @@ fun AudiusSearchModalOverlay(
             shape = RoundedCornerShape(16.dp),
             border = BorderStroke(1.dp, studioColors.cardBorder),
             modifier = Modifier
-                .fillMaxWidth(0.88f)
-                .fillMaxHeight(0.86f)
-                .testTag("audius_search_overlay")
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 720.dp)
+                .fillMaxHeight(0.88f)
+                .heightIn(max = 560.dp)
+                .testTag("youtube_search_overlay")
         ) {
             Column(
                 modifier = Modifier
@@ -136,11 +142,11 @@ fun AudiusSearchModalOverlay(
                     }
                     IconButton(
                         onClick = onDismiss,
-                        modifier = Modifier.testTag("audius_search_close_button")
+                        modifier = Modifier.testTag("youtube_search_close_button")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Close,
-                            contentDescription = "Close Audius search"
+                            contentDescription = "Close YouTube Audio search"
                         )
                     }
                 }
@@ -176,7 +182,7 @@ fun AudiusSearchModalOverlay(
                         } else null,
                         modifier = Modifier
                             .weight(1f)
-                            .testTag("audius_search_input")
+                            .testTag("youtube_search_input")
                     )
                     Button(
                         onClick = onSearch,
@@ -184,15 +190,53 @@ fun AudiusSearchModalOverlay(
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         modifier = Modifier
                             .defaultMinSize(minHeight = 48.dp)
-                            .testTag("audius_search_submit_button")
+                            .testTag("youtube_search_submit_button")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Search,
-                            contentDescription = "Search Audius",
+                            contentDescription = "Search YouTube Audio",
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Search")
+                    }
+                }
+
+                // Active Stream Extraction / Decode Banner
+                if (isResolvingAny) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("youtube_resolving_banner"),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = "Extracting & decoding YouTube audio stream…",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                // Inline Extraction/Search Error Banner (shown even when search results remain visible)
+                if (!errorMessage.isNullOrBlank() && results.isNotEmpty()) {
+                    Surface(
+                        color = studioColors.bypassAmberContainer,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(0.5.dp, studioColors.bypassAmber),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("youtube_search_error_banner")
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = studioColors.bypassAmber,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
                     }
                 }
 
@@ -213,7 +257,7 @@ fun AudiusSearchModalOverlay(
                             ) {
                                 CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
                                 Text(
-                                    text = "Searching Audius discovery nodes…",
+                                    text = "Searching YouTube audio…",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -227,11 +271,12 @@ fun AudiusSearchModalOverlay(
                                 modifier = Modifier
                                     .align(Alignment.Center)
                                     .padding(16.dp)
+                                    .testTag("youtube_search_error_text")
                             )
                         }
                         results.isEmpty() -> {
                             Text(
-                                text = "Search any track, artist, or genre on Audius and tap Load 1 or Load 2 to cue it straight onto a turntable deck.",
+                                text = "Search any song, artist, or mix on YouTube and tap Load 1 or Load 2 to extract its audio straight onto a turntable deck.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier
@@ -246,13 +291,17 @@ fun AudiusSearchModalOverlay(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .fillMaxHeight()
-                                    .testTag("audius_results_list")
+                                    .testTag("youtube_results_list")
                             ) {
                                 items(results, key = { it.id }) { track ->
+                                    val isThisResolving = resolvingTrackId == track.id
                                     Surface(
                                         color = MaterialTheme.colorScheme.surfaceVariant,
                                         shape = RoundedCornerShape(10.dp),
-                                        border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                                        border = BorderStroke(
+                                            width = if (isThisResolving) 1.dp else 0.5.dp,
+                                            color = if (isThisResolving) deck1Color else studioColors.cardBorder
+                                        ),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Row(
@@ -274,28 +323,33 @@ fun AudiusSearchModalOverlay(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 val durText = formatSeconds(track.durationSec)
-                                                val bpmText = track.bpm?.let {
-                                                    " • ${String.format(Locale.US, "%.0f BPM", it)}"
-                                                }.orEmpty()
                                                 Text(
-                                                    text = "${track.artist} • $durText$bpmText",
+                                                    text = "${track.artist} • $durText",
                                                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                             }
+                                            if (isThisResolving) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier
+                                                        .size(22.dp)
+                                                        .testTag("youtube_track_resolving_${track.id}"),
+                                                    strokeWidth = 2.dp
+                                                )
+                                            }
                                             OutlinedButton(
                                                 onClick = {
-                                                    onLoadToDeck(MixerDeckId.DECK_A, track)
-                                                    onDismiss()
+                                                    onLoadToDeck(MixerDeckId.DECK_A, track, onDismiss)
                                                 },
+                                                enabled = !isResolvingAny,
                                                 border = BorderStroke(1.dp, deck1Color),
                                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = deck1Color),
                                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                                 modifier = Modifier
                                                     .defaultMinSize(minHeight = 48.dp)
-                                                    .testTag("audius_load_deck1_${track.id}")
+                                                    .testTag("youtube_load_deck1_${track.id}")
                                             ) {
                                                 Text(
                                                     text = "Load 1",
@@ -304,15 +358,15 @@ fun AudiusSearchModalOverlay(
                                             }
                                             OutlinedButton(
                                                 onClick = {
-                                                    onLoadToDeck(MixerDeckId.DECK_B, track)
-                                                    onDismiss()
+                                                    onLoadToDeck(MixerDeckId.DECK_B, track, onDismiss)
                                                 },
+                                                enabled = !isResolvingAny,
                                                 border = BorderStroke(1.dp, deck2Color),
                                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = deck2Color),
                                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                                 modifier = Modifier
                                                     .defaultMinSize(minHeight = 48.dp)
-                                                    .testTag("audius_load_deck2_${track.id}")
+                                                    .testTag("youtube_load_deck2_${track.id}")
                                             ) {
                                                 Text(
                                                     text = "Load 2",

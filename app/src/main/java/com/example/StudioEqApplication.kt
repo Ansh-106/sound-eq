@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.app.Application
 import android.content.ComponentCallbacks2
 import com.example.audio.StudioAudioRuntime
+import com.example.data.YouTubeAudioSearchClient
 
 /**
  * Low-RAM (4 GB phone) aware Application class implementing [ComponentCallbacks2.onTrimMemory]
@@ -17,6 +18,7 @@ class StudioEqApplication : Application() {
         val isLowRam = am?.isLowRamDevice ?: false
         StudioAudioRuntime.updateLowRamDevice(isLowRam)
         StudioAudioRuntime.registerRealTimeDeviceMonitor(this)
+        runCatching { YouTubeAudioSearchClient.ensureInitialized() }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -30,6 +32,6 @@ class StudioEqApplication : Application() {
 
     override fun onLowMemory() {
         super.onLowMemory()
-        StudioAudioRuntime.onMemoryPressure(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+        StudioAudioRuntime.onMemoryPressure(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
     }
 }

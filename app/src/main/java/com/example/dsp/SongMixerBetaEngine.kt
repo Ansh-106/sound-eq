@@ -9,7 +9,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Process
-import com.example.data.AudiusSearchClient
+import com.example.data.YouTubeAudioSearchClient
 import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
 import com.example.model.DeckUiState
@@ -468,6 +468,24 @@ class SongMixerBetaEngine(
         private set
     @Volatile var statusMessage: String? = null
         private set
+    @Volatile var duckGain: Float = 1.0f
+        private set
+
+    init {
+        pruneStaleCacheFiles()
+    }
+
+    private fun pruneStaleCacheFiles() {
+        val dir = cacheDir ?: return
+        if (!dir.exists() || !dir.isDirectory) return
+        runCatching {
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile && file.name.startsWith("mixer_") && file.name.endsWith(".pcm")) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+    }
 
     // Pre-allocated PCM output block buffer (0-alloc audio thread)
     private val outputPcmBlock = ShortArray(BLOCK_FRAMES * 2)
@@ -543,7 +561,7 @@ class SongMixerBetaEngine(
     }
 
     /**
-     * Decodes a validated Audius HTTPS stream URL on a background I/O thread via built-in
+     * Decodes a validated YouTube HTTPS audio stream URL on a background I/O thread via built-in
      * Android [MediaExtractor] + [MediaCodec] into a bounded read-only mmap PCM cache file.
      */
     fun loadTrackFromStreamUrl(
@@ -555,7 +573,7 @@ class SongMixerBetaEngine(
     ): Boolean {
         val ch = channelFor(deck)
         ch.isLoading = true
-        val safeUrl = AudiusSearchClient.resolveSafeFinalStreamUrl(streamUrl)
+        val safeUrl = YouTubeAudioSearchClient.validateSafeHttpsUrl(streamUrl)
         if (safeUrl == null) {
             ch.isLoading = false
             statusMessage = "Blocked unsafe stream URL."
@@ -565,7 +583,7 @@ class SongMixerBetaEngine(
         return try {
             extractor.setDataSource(
                 safeUrl,
-                mapOf("User-Agent" to AudiusSearchClient.APP_NAME)
+                mapOf("User-Agent" to YouTubeAudioSearchClient.USER_AGENT)
             )
             decodeExtractorToDeck(
                 context = context,
@@ -577,7 +595,7 @@ class SongMixerBetaEngine(
             )
         } catch (t: Throwable) {
             ch.isLoading = false
-            statusMessage = "Could not load online stream: ${t.message ?: "network unavailable"}"
+            statusMessage = "Could not load YouTube audio stream: ${t.message ?: "network unavailable"}"
             false
         } finally {
             runCatching { extractor.release() }
@@ -763,7 +781,7 @@ class SongMixerBetaEngine(
             val bpm = knownBpm?.takeIf { it.isFinite() && it in 60f..195f }
                 ?: estimateBpmFromOnsetEnvelope(onsetEnergy, onsetCount)
             val cleanTitle = displayTitle.substringBeforeLast('.').trim().take(48)
-                .ifBlank { if (onlineSource) "Audius Track" else "Local Track" }
+                .ifBlank { if (onlineSource) "YouTube Audio" else "Local Track" }
             ch.attachMappedFile(tempFile, outFramesWritten, cleanTitle, bpm, onlineSource = onlineSource)
             statusMessage = "Loaded \"$cleanTitle\" (${String.format(java.util.Locale.US, "%.1f", bpm)} BPM)"
             return true
@@ -803,6 +821,25 @@ class SongMixerBetaEngine(
             ch.isPlaying = true
             ensureAudioPlaybackLoopStarted()
         }
+    }
+
+    fun hasAnyDeckPlaying(): Boolean = deckA.isPlaying || deckB.isPlaying
+
+    /**
+     * Smoothly ducks or restores master output gain (`0.15f..1.0f`) on `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK`
+     * with strictly 0 heap allocations in the audio loop.
+     */
+    fun setDuckGain(gain: Float) {
+        duckGain = sanitizeFinite(gain, 1.0f).coerceIn(0.15f, 1.0f)
+    }
+
+    /**
+     * Pauses both decks and stops the `AudioTrack` loop while keeping loaded tracks ready to resume.
+     */
+    fun pauseAllDecks() {
+        deckA.isPlaying = false
+        deckB.isPlaying = false
+        stopAudioPlaybackLoop()
     }
 
     fun setPlayingForTest(deck: MixerDeckId, playing: Boolean) {
@@ -1103,11 +1140,12 @@ class SongMixerBetaEngine(
         val bRestL = deckB.blockRestL
         val bRestR = deckB.blockRestR
 
+        val masterDuck = sanitizeFinite(duckGain, 1.0f).coerceIn(0.15f, 1.0f)
         var peak = 0f
         var outIdx = 0
         for (i in 0 until frames) {
-            val rawL = aLowL[i] * lowGainA + aRestL[i] * gainA + bLowL[i] * lowGainB + bRestL[i] * gainB
-            val rawR = aLowR[i] * lowGainA + aRestR[i] * gainA + bLowR[i] * lowGainB + bRestR[i] * gainB
+            val rawL = (aLowL[i] * lowGainA + aRestL[i] * gainA + bLowL[i] * lowGainB + bRestL[i] * gainB) * masterDuck
+            val rawR = (aLowR[i] * lowGainA + aRestR[i] * gainA + bLowR[i] * lowGainB + bRestR[i] * gainB) * masterDuck
 
             val limL = softClipSample(rawL)
             val limR = softClipSample(rawR)
@@ -1474,7 +1512,7 @@ class SongMixerBetaEngine(
     companion object {
         const val OUTPUT_SAMPLE_RATE = 48_000
         const val BLOCK_FRAMES = 512
-        const val MAX_TRACK_SECONDS = 720 // 12-minute safety cap per deck
+        const val MAX_TRACK_SECONDS = 480 // 8-minute cap per deck to respect Android 17 App Memory Limits
         const val MAX_STEM_GAIN = 1.5f
         const val MAX_TEMPO_PERCENT = 16.0f
         const val MAX_PITCH_BEND_PERCENT = 8.0f

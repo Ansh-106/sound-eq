@@ -11,6 +11,7 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
@@ -43,6 +44,7 @@ import java.io.File
  * - Formats the API 29+ tile subtitle cleanly (`<= 18` chars) on word boundaries with zero mid-word
  *   clipping and zero synchronous Main-thread disk I/O.
  */
+@RequiresApi(Build.VERSION_CODES.N)
 class StudioEqTileService : TileService() {
 
     private var listeningScope: CoroutineScope? = null
@@ -418,99 +420,142 @@ class StudioEqTileService : TileService() {
             profileName: String,
             liveDeviceName: String = "",
             aiActive: Boolean = false
-        ): String {
-            if (!serviceRunning) return "Off"
+        ): String = StudioEqTileHelper.formatTileSubtitle(
+            serviceRunning = serviceRunning,
+            profileName = profileName,
+            liveDeviceName = liveDeviceName,
+            aiActive = aiActive
+        )
 
-            var clean = profileName.trim()
-                .removePrefix("Smart Auto:")
-                .removePrefix("Smart Audio Tracking:")
-                .removePrefix("100M:")
-                .removePrefix("Song IQ:")
-                .trim()
-                .replace(TRAILING_ROUTE_REGEX, "")
-                .trim()
-
-            // Strip compound "Device • Preset" -> keep most informative clean token
-            if (clean.contains("•")) {
-                val parts = clean.split("•").map { it.trim() }.filter { it.isNotEmpty() }
-                if (parts.isNotEmpty()) {
-                    val last = parts.last()
-                        .removePrefix("Master:")
-                        .removePrefix("1M Stereo:")
-                        .trim()
-                    val first = parts.first()
-                        .removePrefix("Master:")
-                        .removePrefix("1M Stereo:")
-                        .trim()
-                    clean = if (last.isNotBlank() && last.length <= MAX_SUBTITLE_LENGTH) last else first
-                }
-            }
-
-            clean = clean
-                .removePrefix("Master:")
-                .removePrefix("1M Stereo:")
-                .replace(MULTI_SPACE_REGEX, " ")
-                .trim()
-
-            val fallbackDevice = liveDeviceName.trim()
-                .replace("Phone Internal Speaker", "Phone Speaker")
-                .replace(MULTI_SPACE_REGEX, " ")
-                .trim()
-
-            val base = when {
-                clean.isBlank() ||
-                    clean.equals("Smart Auto-Routing", ignoreCase = true) ||
-                    clean.equals("Studio EQ", ignoreCase = true) ||
-                    clean.equals("Custom EQ", ignoreCase = true) ->
-                    fallbackDevice.ifBlank { "Background ON" }
-                else -> clean
-            }
-
-            if (aiActive && !base.startsWith("AI", ignoreCase = true)) {
-                val aiCandidate = "AI • $base"
-                if (aiCandidate.length <= MAX_SUBTITLE_LENGTH) {
-                    return aiCandidate
-                }
-                val maxBaseLen = MAX_SUBTITLE_LENGTH - 5 // "AI • " is 5 chars
-                val firstWord = base.substringBefore(' ')
-                if (firstWord.length <= maxBaseLen) {
-                    val shortWordFitted = truncateOnWordBoundary(base, maxBaseLen)
-                    if (shortWordFitted.isNotBlank()) {
-                        val combined = "AI • $shortWordFitted"
-                        if (combined.length <= MAX_SUBTITLE_LENGTH) return combined
-                    }
-                }
-            }
-
-            return truncateOnWordBoundary(base, MAX_SUBTITLE_LENGTH)
-        }
-
-        internal fun truncateOnWordBoundary(text: String, maxLen: Int = MAX_SUBTITLE_LENGTH): String {
-            val normalized = text.trim().replace(MULTI_SPACE_REGEX, " ")
-            if (normalized.isEmpty()) return "Background ON"
-            if (normalized.length <= maxLen) return normalized
-
-            val words = normalized.split(' ')
-            val sb = StringBuilder()
-            for (word in words) {
-                if (word.isEmpty()) continue
-                val nextLen = if (sb.isEmpty()) word.length else sb.length + 1 + word.length
-                if (nextLen <= maxLen) {
-                    if (sb.isNotEmpty()) sb.append(' ')
-                    sb.append(word)
-                } else {
-                    break
-                }
-            }
-            if (sb.isEmpty()) {
-                return words.first().take(maxLen)
-            }
-            return sb.toString().trimEnd('•', '-', ':', ' ')
-        }
+        internal fun truncateOnWordBoundary(text: String, maxLen: Int = MAX_SUBTITLE_LENGTH): String =
+            StudioEqTileHelper.truncateOnWordBoundary(text, maxLen)
 
         fun requestTileUpdate(context: Context) {
+            StudioEqTileHelper.requestTileUpdate(context)
+        }
+    }
+}
+
+/**
+ * API 23-safe Quick Settings Tile helper.
+ *
+ * Isolates subtitle formatting and `TileService.requestListeningState` away from
+ * [StudioEqTileService] (which extends API 24 `TileService`) so Android 6.0 (API 23) devices
+ * never trigger class loading of `android.service.quicksettings.TileService`.
+ */
+object StudioEqTileHelper {
+
+    const val MAX_SUBTITLE_LENGTH: Int = 18
+
+    private val TRAILING_ROUTE_REGEX =
+        Regex("\\s*\\((SPK|BT|USB|AUTO|Phone Spk|TWS|Car Audio)\\)\\s*$", RegexOption.IGNORE_CASE)
+    private val MULTI_SPACE_REGEX = Regex("\\s+")
+
+    fun formatTileSubtitle(
+        serviceRunning: Boolean,
+        profileName: String,
+        liveDeviceName: String = "",
+        aiActive: Boolean = false
+    ): String {
+        if (!serviceRunning) return "Off"
+
+        var clean = profileName.trim()
+            .removePrefix("Smart Auto:")
+            .removePrefix("Smart Audio Tracking:")
+            .removePrefix("100M:")
+            .removePrefix("Song IQ:")
+            .trim()
+            .replace(TRAILING_ROUTE_REGEX, "")
+            .trim()
+
+        // Strip compound "Device • Preset" -> keep most informative clean token
+        if (clean.contains("•")) {
+            val parts = clean.split("•").map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.isNotEmpty()) {
+                val last = parts.last()
+                    .removePrefix("Master:")
+                    .removePrefix("1M Stereo:")
+                    .trim()
+                val first = parts.first()
+                    .removePrefix("Master:")
+                    .removePrefix("1M Stereo:")
+                    .trim()
+                clean = if (last.isNotBlank() && last.length <= MAX_SUBTITLE_LENGTH) last else first
+            }
+        }
+
+        clean = clean
+            .removePrefix("Master:")
+            .removePrefix("1M Stereo:")
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
+
+        val fallbackDevice = liveDeviceName.trim()
+            .replace("Phone Internal Speaker", "Phone Speaker")
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
+
+        val base = when {
+            clean.isBlank() ||
+                clean.equals("Smart Auto-Routing", ignoreCase = true) ||
+                clean.equals("Studio EQ", ignoreCase = true) ||
+                clean.equals("Custom EQ", ignoreCase = true) ->
+                fallbackDevice.ifBlank { "Background ON" }
+            else -> clean
+        }
+
+        if (aiActive && !base.startsWith("AI", ignoreCase = true)) {
+            val aiCandidate = "AI • $base"
+            if (aiCandidate.length <= MAX_SUBTITLE_LENGTH) {
+                return aiCandidate
+            }
+            val maxBaseLen = MAX_SUBTITLE_LENGTH - 5 // "AI • " is 5 chars
+            val firstWord = base.substringBefore(' ')
+            if (firstWord.length <= maxBaseLen) {
+                val shortWordFitted = truncateOnWordBoundary(base, maxBaseLen)
+                if (shortWordFitted.isNotBlank()) {
+                    val combined = "AI • $shortWordFitted"
+                    if (combined.length <= MAX_SUBTITLE_LENGTH) return combined
+                }
+            }
+        }
+
+        return truncateOnWordBoundary(base, MAX_SUBTITLE_LENGTH)
+    }
+
+    internal fun truncateOnWordBoundary(text: String, maxLen: Int = MAX_SUBTITLE_LENGTH): String {
+        val normalized = text.trim().replace(MULTI_SPACE_REGEX, " ")
+        if (normalized.isEmpty()) return "Background ON"
+        if (normalized.length <= maxLen) return normalized
+
+        val words = normalized.split(' ')
+        val sb = StringBuilder()
+        for (word in words) {
+            if (word.isEmpty()) continue
+            val nextLen = if (sb.isEmpty()) word.length else sb.length + 1 + word.length
+            if (nextLen <= maxLen) {
+                if (sb.isNotEmpty()) sb.append(' ')
+                sb.append(word)
+            } else {
+                break
+            }
+        }
+        if (sb.isEmpty()) {
+            return words.first().take(maxLen)
+        }
+        return sb.toString().trimEnd('•', '-', ':', ' ')
+    }
+
+    fun requestTileUpdate(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        Api24TileUpdater.requestListeningState(context)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.N)
+    private object Api24TileUpdater {
+        fun requestListeningState(context: Context) {
             runCatching {
-                requestListeningState(
+                TileService.requestListeningState(
                     context.applicationContext,
                     ComponentName(context.applicationContext, StudioEqTileService::class.java)
                 )

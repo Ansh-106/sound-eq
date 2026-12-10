@@ -12,10 +12,14 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.RestartAlt
@@ -91,6 +95,7 @@ internal fun LiveDjFxConsoleSection(
                 )
                 LiveMasterFilterSweepCard(
                     filterSweep = fx.filterSweep,
+                    fillHeight = true,
                     onSetFilterSweep = onSetFilterSweep,
                     onResetFilterSweep = onResetFilterSweep,
                     modifier = Modifier.weight(1f)
@@ -104,6 +109,7 @@ internal fun LiveDjFxConsoleSection(
             ) {
                 LiveThreeBandKillCard(
                     fx = fx,
+                    fillHeight = true,
                     onToggleKillLow = onToggleKillLow,
                     onToggleKillMid = onToggleKillMid,
                     onToggleKillHigh = onToggleKillHigh,
@@ -122,17 +128,20 @@ internal fun LiveDjFxConsoleSection(
         Column(
             modifier = modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .testTag("live_dj_fx_console"),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             LiveFxBannerAndResetCard(fx = fx, onResetAllFx = onResetAllFx)
             LiveMasterFilterSweepCard(
                 filterSweep = fx.filterSweep,
+                fillHeight = false,
                 onSetFilterSweep = onSetFilterSweep,
                 onResetFilterSweep = onResetFilterSweep
             )
             LiveThreeBandKillCard(
                 fx = fx,
+                fillHeight = false,
                 onToggleKillLow = onToggleKillLow,
                 onToggleKillMid = onToggleKillMid,
                 onToggleKillHigh = onToggleKillHigh,
@@ -227,6 +236,7 @@ private fun LiveFxBannerAndResetCard(
 @Composable
 private fun LiveMasterFilterSweepCard(
     filterSweep: Float,
+    fillHeight: Boolean,
     onSetFilterSweep: (Float) -> Unit,
     onResetFilterSweep: () -> Unit,
     modifier: Modifier = Modifier
@@ -246,9 +256,9 @@ private fun LiveMasterFilterSweepCard(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .then(if (fillHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().wrapContentHeight())
                 .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+            verticalArrangement = if (fillHeight) Arrangement.SpaceBetween else Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -360,6 +370,7 @@ private fun LiveMasterFilterSweepCard(
 @Composable
 private fun LiveThreeBandKillCard(
     fx: LiveDjFxState,
+    fillHeight: Boolean,
     onToggleKillLow: () -> Unit,
     onToggleKillMid: () -> Unit,
     onToggleKillHigh: () -> Unit,
@@ -379,7 +390,7 @@ private fun LiveThreeBandKillCard(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .then(if (fillHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().wrapContentHeight())
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -404,9 +415,11 @@ private fun LiveThreeBandKillCard(
             }
 
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
+                modifier = if (fillHeight) {
+                    Modifier.fillMaxWidth().weight(1f)
+                } else {
+                    Modifier.fillMaxWidth().height(104.dp)
+                },
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 KillBandColumn(

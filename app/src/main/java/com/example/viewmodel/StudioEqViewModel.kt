@@ -13,7 +13,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.audio.MediaSessionTrackListener
 import com.example.audio.StudioAudioRuntime
 import com.example.audio.StudioAudioService
-import com.example.audio.StudioEqTileService
+import com.example.audio.StudioEqTileHelper
 import com.example.data.StudioStorageRepository
 import com.example.dsp.DeviceAcousticManifold100M
 import com.example.dsp.DeviceMediaAgent
@@ -4680,7 +4680,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             activeGenreLabel = state.activeMusicGenreLabel,
             deviceCategoryOverride = state.matched100MCategory
         )
-        StudioEqTileService.requestTileUpdate(getApplication())
+        StudioEqTileHelper.requestTileUpdate(getApplication())
     }
 
     private fun persistDeviceMemoryAsync() {

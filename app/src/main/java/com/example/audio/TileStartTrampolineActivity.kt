@@ -24,7 +24,7 @@ class TileStartTrampolineActivity : Activity() {
             if (started) {
                 StudioAudioRuntime.updateServiceRunning(true)
             }
-            StudioEqTileService.requestTileUpdate(applicationContext)
+            StudioEqTileHelper.requestTileUpdate(applicationContext)
         }
         finish()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

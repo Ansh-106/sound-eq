@@ -96,13 +96,29 @@ fun DeckTurntableDisc(
     val latestScrub by rememberUpdatedState(onScrubRelativeMs)
     val latestBrake by rememberUpdatedState(onVinylBrakeChange)
 
-    // Pre-allocated Stroke objects & unit-circle strobe trig tables (0-alloc Canvas draw pass)
+    // Pre-allocated Stroke objects & unit-circle strobe trig tables (0-alloc Canvas draw pass;
+    // zero offscreen bitmaps/layers to respect Android 17 conservative App Memory Limits).
     val progressTrackStroke = remember { Stroke(width = 5f, cap = StrokeCap.Butt) }
     val progressFillStroke = remember { Stroke(width = 5f, cap = StrokeCap.Round) }
     val bezelStroke = remember { Stroke(width = 2.5f) }
     val grooveStroke = remember { Stroke(width = 1.1f) }
     val stemArcStroke = remember { Stroke(width = 5.5f, cap = StrokeCap.Round) }
     val beatRingStroke = remember { Stroke(width = 2.2f) }
+    val strobeUnitCos = remember {
+        FloatArray(STROBE_DOT_COUNT) { i ->
+            cos((2.0 * PI * i) / STROBE_DOT_COUNT).toFloat()
+        }
+    }
+    val strobeUnitSin = remember {
+        FloatArray(STROBE_DOT_COUNT) { i ->
+            sin((2.0 * PI * i) / STROBE_DOT_COUNT).toFloat()
+        }
+    }
+    val grooveRatios = remember {
+        FloatArray(VINYL_GROOVE_COUNT) { g ->
+            0.50f + (0.36f * g) / VINYL_GROOVE_COUNT
+        }
+    }
 
     // Battery-isolated 60fps platter loop: stops completely when paused & spun down or backgrounded
     LaunchedEffect(deck.isPlaying, deck.vinylBrakeActive, isUiForeground) {
@@ -193,9 +209,11 @@ fun DeckTurntableDisc(
     val harmNorm = if (deck.harmonicsMuted) 0f else (deck.harmonicsGain / 1.5f).coerceIn(0f, 1f)
     val vocalsNorm = if (deck.vocalsMuted) 0f else (deck.vocalsGain / 1.5f).coerceIn(0f, 1f)
 
-    val discDescription = "Deck ${deck.deckId.shortLabel} turntable platter, " +
-        "${String.format(Locale.US, "%.1f", deck.effectiveBpm)} BPM, " +
-        if (deck.isPlaying) "playing" else "paused"
+    val discDescription = remember(deck.deckId, deck.effectiveBpm, deck.isPlaying) {
+        "Deck ${deck.deckId.shortLabel} turntable platter, " +
+            "${String.format(Locale.US, "%.1f", deck.effectiveBpm)} BPM, " +
+            if (deck.isPlaying) "playing" else "paused"
+    }
 
     Box(
         modifier = modifier
@@ -344,30 +362,31 @@ fun DeckTurntableDisc(
             val vinylR = outerR * 0.875f
             drawCircle(color = vinylBase, radius = vinylR, center = center)
 
-            // 5. Technics-style rotating outer strobe dots
+            // 5. Technics-style rotating outer strobe dots (2 trig calls/frame via precomputed table)
             val strobeR = vinylR * 0.945f
             val dotRadius = (minDim * 0.0085f).coerceIn(1.2f, 2.8f)
+            val majorDotRadius = dotRadius * 1.25f
             val rotRad = rotationDeg * DEG_TO_RAD
-            val stepRad = (2.0 * PI / STROBE_DOT_COUNT).toFloat()
+            val cosR = cos(rotRad)
+            val sinR = sin(rotRad)
             for (i in 0 until STROBE_DOT_COUNT) {
-                val angle = rotRad + i * stepRad
-                val dx = cx + cos(angle) * strobeR
-                val dy = cy + sin(angle) * strobeR
+                val uCos = strobeUnitCos[i]
+                val uSin = strobeUnitSin[i]
+                val dx = cx + (uCos * cosR - uSin * sinR) * strobeR
+                val dy = cy + (uSin * cosR + uCos * sinR) * strobeR
+                val isMajor = (i % 5 == 0)
                 drawCircle(
-                    color = if (i % 5 == 0) stripeColor else strobeDotColor,
-                    radius = if (i % 5 == 0) dotRadius * 1.25f else dotRadius,
+                    color = if (isMajor) stripeColor else strobeDotColor,
+                    radius = if (isMajor) majorDotRadius else dotRadius,
                     center = Offset(dx, dy)
                 )
             }
 
             // 6. Concentric matte vinyl grooves (no gradients/blur)
-            val grooveOuter = vinylR * 0.86f
-            val grooveInner = vinylR * 0.50f
-            val grooveStep = (grooveOuter - grooveInner) / VINYL_GROOVE_COUNT
             for (g in 0 until VINYL_GROOVE_COUNT) {
                 drawCircle(
                     color = vinylGrooveColor,
-                    radius = grooveInner + g * grooveStep,
+                    radius = vinylR * grooveRatios[g],
                     center = center,
                     style = grooveStroke
                 )

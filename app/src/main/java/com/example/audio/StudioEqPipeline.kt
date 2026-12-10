@@ -151,7 +151,7 @@ object StudioEqPipeline {
         )
         val decoder = StudioAudioRuntime.instrumentDecoder
         val serviceRunning = StudioAudioRuntime.isServiceRunning.value
-        val subtitle = StudioEqTileService.formatTileSubtitle(
+        val subtitle = StudioEqTileHelper.formatTileSubtitle(
             serviceRunning = serviceRunning,
             profileName = profile.profileName,
             liveDeviceName = liveDevice.deviceName,
