@@ -98,6 +98,8 @@ class StudioAudioService : Service() {
     private val audioEffectSessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
+            val sourcePackage = intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME)?.trim().orEmpty()
+            if (sourcePackage.isEmpty() || sourcePackage == applicationContext.packageName) return
             val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, AudioEffect.ERROR)
             if (sessionId <= 0) return
 
@@ -254,15 +256,20 @@ class StudioAudioService : Service() {
         }
 
         val notification = buildNotification(isSleeping = !isScreenInteractive)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            )
-        } else {
-            // Android 8.0-9 (API 26-28) standard Foreground Service
-            startForeground(NOTIFICATION_ID, notification)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                // Android 8.0-9 (API 26-28) standard Foreground Service
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        }.onFailure {
+            stopSelfCleanly()
+            return START_NOT_STICKY
         }
 
         StudioAudioRuntime.updateServiceRunning(true)
@@ -453,15 +460,6 @@ class StudioAudioService : Service() {
                     runCatching {
                         resolver.registerContentObserver(
                             Settings.Global.getUriFor(key),
-                            false,
-                            dolbySettingsObserver
-                        )
-                    }
-                }
-                for (key in com.example.dsp.HardwareDspController.DOLBY_SYSTEM_SETTING_KEYS) {
-                    runCatching {
-                        resolver.registerContentObserver(
-                            Settings.Secure.getUriFor(key),
                             false,
                             dolbySettingsObserver
                         )

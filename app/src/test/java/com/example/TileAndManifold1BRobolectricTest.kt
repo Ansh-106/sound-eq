@@ -1806,7 +1806,7 @@ class TileAndManifold1BRobolectricTest {
         assertTrue("TileStartTrampolineActivity must finish immediately", trampolineActivity.isFinishing)
         assertTrue("Runtime must be active after trampoline starts service", StudioAudioRuntime.isServiceRunning.value)
 
-        // Verify MainActivity also honors EXTRA_START_DSP_FROM_TILE = true and finishes immediately before UI render
+        // Verify exported MainActivity ignores EXTRA_START_DSP_FROM_TILE (cannot be dismissed by external intents)
         StudioAudioRuntime.updateServiceRunning(false)
         shadowApp.clearStartedServices()
         val mainTrampolineIntent = Intent(app, MainActivity::class.java).apply {
@@ -1814,10 +1814,10 @@ class TileAndManifold1BRobolectricTest {
         }
         val mainController = Robolectric.buildActivity(MainActivity::class.java, mainTrampolineIntent).create()
         val mainActivity = mainController.get()
-        val startedByMain = shadowApp.nextStartedService
-        assertNotNull("MainActivity trampoline extra must start StudioAudioService", startedByMain)
-        assertEquals(StudioAudioService::class.java.name, startedByMain.component?.className)
-        assertTrue("MainActivity must finish immediately when launched with EXTRA_START_DSP_FROM_TILE", mainActivity.isFinishing)
+        assertFalse(
+            "Exported MainActivity must NOT finish or dismiss on external EXTRA_START_DSP_FROM_TILE intent",
+            mainActivity.isFinishing
+        )
         ShadowLooper.idleMainLooper()
     }
 }

@@ -128,11 +128,15 @@ class StudioEqTileService : TileService() {
             handleTileClick()
         }
         val locked = runCatching { isLocked }.getOrDefault(false)
-        val unlockDispatched = runCatching {
-            unlockAndRun(action)
-            true
-        }.getOrDefault(false)
-        if (!unlockDispatched || (!executed && !locked)) {
+        if (locked) {
+            val unlockDispatched = runCatching {
+                unlockAndRun(action)
+                true
+            }.getOrDefault(false)
+            if (!unlockDispatched) {
+                action.run()
+            }
+        } else {
             action.run()
         }
     }

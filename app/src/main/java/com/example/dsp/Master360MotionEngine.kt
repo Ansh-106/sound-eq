@@ -253,62 +253,44 @@ object Master360MotionEngine {
         }
 
         // Rule 3: Select ideal continuous surround motion pattern + live AI Speed & 360° Sweep Radius
-        val (basePattern, baseSpeed, baseRadius, baseLabel) = when {
+        val basePattern: MasterOrbitMode
+        val baseSpeed: Float
+        val baseRadius: Float
+        val baseLabel: String
+        when {
             trackFlavor == "Symphonic 3D" || cinemaOrbitRegex.containsMatchIn(lower) -> {
-                val spd = (0.40f + energyDrive * 0.22f + dynamicCrest * 0.10f).coerceIn(0.36f, 0.72f)
-                val rad = ((0.24f + energyDrive * 0.08f) * targetRadiusScale).coerceIn(0.14f, 0.33f)
-                Quad(
-                    MasterOrbitMode.ORBIT_360,
-                    spd,
-                    rad,
-                    "AI 360° ORBIT • CINEMA WRAP"
-                )
+                basePattern = MasterOrbitMode.ORBIT_360
+                baseSpeed = (0.40f + energyDrive * 0.22f + dynamicCrest * 0.10f).coerceIn(0.36f, 0.72f)
+                baseRadius = ((0.24f + energyDrive * 0.08f) * targetRadiusScale).coerceIn(0.14f, 0.33f)
+                baseLabel = "AI 360° ORBIT • CINEMA WRAP"
             }
             trackFlavor == "Synth Horizon" || synthSweepRegex.containsMatchIn(lower) -> {
-                val spd = (0.64f + energyDrive * 0.38f + (highEnergy - 0.9f).coerceIn(0f, 0.2f)).coerceIn(0.58f, 1.18f)
-                val rad = ((0.24f + energyDrive * 0.09f) * targetRadiusScale).coerceIn(0.16f, 0.34f)
-                Quad(
-                    MasterOrbitMode.FIGURE_8,
-                    spd,
-                    rad,
-                    "AI 8D SWEEP • SYNTH STAGE"
-                )
+                basePattern = MasterOrbitMode.FIGURE_8
+                baseSpeed = (0.64f + energyDrive * 0.38f + (highEnergy - 0.9f).coerceIn(0f, 0.2f)).coerceIn(0.58f, 1.18f)
+                baseRadius = ((0.24f + energyDrive * 0.09f) * targetRadiusScale).coerceIn(0.16f, 0.34f)
+                baseLabel = "AI 8D SWEEP • SYNTH STAGE"
             }
             trackFlavor == "Sub-Bass Punch" -> {
-                val pattern = if (highEnergy >= 1.05f) MasterOrbitMode.FIGURE_8 else MasterOrbitMode.AUDIO_DRIFT
-                val spd = (0.58f + (bassEnergy - 0.9f).coerceIn(0f, 0.40f) + energyDrive * 0.20f).coerceIn(0.52f, 1.24f)
-                val rad = ((0.22f + (bassEnergy - 0.8f).coerceIn(0f, 0.10f)) * targetRadiusScale).coerceIn(0.14f, 0.32f)
-                Quad(
-                    pattern,
-                    spd,
-                    rad,
-                    if (pattern == MasterOrbitMode.FIGURE_8) "AI 8D SWEEP • CLUB DROP" else "AI BEAT DRIFT • CLUB GROOVE"
-                )
+                basePattern = if (highEnergy >= 1.05f) MasterOrbitMode.FIGURE_8 else MasterOrbitMode.AUDIO_DRIFT
+                baseSpeed = (0.58f + (bassEnergy - 0.9f).coerceIn(0f, 0.40f) + energyDrive * 0.20f).coerceIn(0.52f, 1.24f)
+                baseRadius = ((0.22f + (bassEnergy - 0.8f).coerceIn(0f, 0.10f)) * targetRadiusScale).coerceIn(0.14f, 0.32f)
+                baseLabel = if (basePattern == MasterOrbitMode.FIGURE_8) "AI 8D SWEEP • CLUB DROP" else "AI BEAT DRIFT • CLUB GROOVE"
             }
             trackFlavor == "Rock Dynamics" || trackFlavor == "Smooth Groove" || trackFlavor == "Modern Vocal" -> {
-                val spd = (0.38f + energyDrive * 0.24f + dynamicCrest * 0.10f).coerceIn(0.34f, 0.74f)
-                val rad = ((0.16f + energyDrive * 0.08f) * targetRadiusScale).coerceIn(0.12f, 0.26f)
-                Quad(
-                    MasterOrbitMode.AUDIO_DRIFT,
-                    spd,
-                    rad,
-                    "AI BEAT DRIFT • GROOVE BREATH"
-                )
+                basePattern = MasterOrbitMode.AUDIO_DRIFT
+                baseSpeed = (0.38f + energyDrive * 0.24f + dynamicCrest * 0.10f).coerceIn(0.34f, 0.74f)
+                baseRadius = ((0.16f + energyDrive * 0.08f) * targetRadiusScale).coerceIn(0.12f, 0.26f)
+                baseLabel = "AI BEAT DRIFT • GROOVE BREATH"
             }
             else -> {
-                val pattern = if (highEnergy > 1.0f || bassEnergy > 1.15f) {
+                basePattern = if (highEnergy > 1.0f || bassEnergy > 1.15f) {
                     MasterOrbitMode.ORBIT_360
                 } else {
                     MasterOrbitMode.AUDIO_DRIFT
                 }
-                val spd = (0.44f + energyDrive * 0.28f).coerceIn(0.36f, 0.82f)
-                val rad = ((0.19f + energyDrive * 0.09f) * targetRadiusScale).coerceIn(0.12f, 0.30f)
-                Quad(
-                    pattern,
-                    spd,
-                    rad,
-                    if (pattern == MasterOrbitMode.ORBIT_360) "AI 360° ORBIT • IMMERSIVE" else "AI BEAT DRIFT • ADAPTIVE"
-                )
+                baseSpeed = (0.44f + energyDrive * 0.28f).coerceIn(0.36f, 0.82f)
+                baseRadius = ((0.19f + energyDrive * 0.09f) * targetRadiusScale).coerceIn(0.12f, 0.30f)
+                baseLabel = if (basePattern == MasterOrbitMode.ORBIT_360) "AI 360° ORBIT • IMMERSIVE" else "AI BEAT DRIFT • ADAPTIVE"
             }
         }
 
@@ -651,5 +633,4 @@ object Master360MotionEngine {
         return "$sign${deg}° $sector"
     }
 
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }

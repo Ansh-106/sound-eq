@@ -172,6 +172,7 @@ class AudioTelemetryMonitor(private val context: Context) {
         Log.w(TAG, "Visualizer session $failedSessionId returned consecutive silent frames; falling back to global session 0")
         silentFallbackSessionId = failedSessionId
         consecutiveSilentFrames = 0
+        StudioAudioRuntime.bindAudioSession(0)
         stopAndRelease()
         startIfPermitted()
     }

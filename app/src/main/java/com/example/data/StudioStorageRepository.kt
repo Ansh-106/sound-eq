@@ -939,6 +939,7 @@ class StudioStorageRepository(private val rootDir: File) {
         }
     }
 
+    @Synchronized
     fun loadTasteResiduals(): Map<String, DeviceTasteResidual> {
         val file = tasteResidualsFile
         if (!file.exists() || file.length() > MAX_TASTE_RESIDUAL_BYTES) return emptyMap()
@@ -981,6 +982,7 @@ class StudioStorageRepository(private val rootDir: File) {
         }.getOrDefault(emptyMap())
     }
 
+    @Synchronized
     fun saveTasteResiduals(residuals: Map<String, DeviceTasteResidual>) {
         val trimmed = residuals.entries
             .filter { it.key.isNotBlank() && (it.value.sampleCount > 0 || it.value.trainedSepWeights.size == 5) }
@@ -998,6 +1000,7 @@ class StudioStorageRepository(private val rootDir: File) {
         }
     }
 
+    @Synchronized
     fun tasteResidualsFileBytes(): Long {
         val f = tasteResidualsFile
         return if (f.exists()) f.length() else 0L

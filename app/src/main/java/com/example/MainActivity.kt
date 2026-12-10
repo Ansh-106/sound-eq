@@ -91,8 +91,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio.StudioAudioRuntime
-import com.example.audio.StudioAudioService
-import com.example.audio.StudioEqTileService
 import com.example.data.StudioStorageRepository
 import com.example.model.AppTab
 import com.example.ui.DspStudioScreen
@@ -115,9 +113,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (handleTileStartTrampolineIfRequested(intent)) {
-            return
-        }
         enableEdgeToEdge()
 
         setContent {
@@ -149,32 +144,6 @@ class MainActivity : ComponentActivity() {
                 StudioEqAppShell(viewModel = viewModel)
             }
         }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleTileStartTrampolineIfRequested(intent)
-    }
-
-    private fun handleTileStartTrampolineIfRequested(launchIntent: Intent?): Boolean {
-        if (launchIntent?.getBooleanExtra(EXTRA_START_DSP_FROM_TILE, false) != true) {
-            return false
-        }
-        val started = StudioAudioService.start(applicationContext)
-        if (started) {
-            StudioAudioRuntime.updateServiceRunning(true)
-        }
-        StudioEqTileService.requestTileUpdate(applicationContext)
-        finish()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
-            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
-        } else {
-            @Suppress("DEPRECATION")
-            overridePendingTransition(0, 0)
-        }
-        return true
     }
 
     companion object {
