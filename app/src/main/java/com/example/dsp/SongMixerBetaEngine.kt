@@ -561,15 +561,58 @@ class SongMixerBetaEngine(
     }
 
     /**
+     * Decodes a downloaded local seekable audio [file] (e.g. `mixer_deck_a.m4a` / `.webm`)
+     * on a background I/O thread via built-in Android [MediaExtractor] + [MediaCodec] into a
+     * bounded read-only mmap PCM cache file. Opening a local file avoids native `MediaExtractor`
+     * remote-stream failures (`Failed to instantiate extractor.`) on `googlevideo.com` URLs.
+     */
+    fun loadTrackFromLocalFile(
+        context: Context,
+        deck: MixerDeckId,
+        file: File,
+        displayTitle: String,
+        knownBpm: Float? = null,
+        onlineSource: Boolean = true
+    ): Boolean {
+        val ch = channelFor(deck)
+        ch.isLoading = true
+        if (!file.exists() || !file.isFile || file.length() <= 0L) {
+            ch.isLoading = false
+            statusMessage = "Downloaded audio cache file is missing or empty."
+            return false
+        }
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            decodeExtractorToDeck(
+                context = context,
+                deck = deck,
+                extractor = extractor,
+                displayTitle = displayTitle,
+                knownBpm = knownBpm,
+                onlineSource = onlineSource
+            )
+        } catch (t: Throwable) {
+            ch.isLoading = false
+            statusMessage = "Could not decode downloaded audio: ${t.message ?: "unsupported format"}"
+            false
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    /**
      * Decodes a validated YouTube HTTPS audio stream URL on a background I/O thread via built-in
      * Android [MediaExtractor] + [MediaCodec] into a bounded read-only mmap PCM cache file.
+     * Prefer downloading to a local cache file and calling [loadTrackFromLocalFile].
      */
     fun loadTrackFromStreamUrl(
         context: Context,
         deck: MixerDeckId,
         streamUrl: String,
         displayTitle: String,
-        knownBpm: Float? = null
+        knownBpm: Float? = null,
+        userAgent: String = YouTubeAudioSearchClient.USER_AGENT
     ): Boolean {
         val ch = channelFor(deck)
         ch.isLoading = true
@@ -583,7 +626,7 @@ class SongMixerBetaEngine(
         return try {
             extractor.setDataSource(
                 safeUrl,
-                mapOf("User-Agent" to YouTubeAudioSearchClient.USER_AGENT)
+                mapOf("User-Agent" to userAgent.ifBlank { YouTubeAudioSearchClient.USER_AGENT })
             )
             decodeExtractorToDeck(
                 context = context,
@@ -1492,12 +1535,13 @@ class SongMixerBetaEngine(
             if (!isPlayingAllowed) {
                 deckA.releaseBacking(deleteFile = true)
                 deckB.releaseBacking(deleteFile = true)
+                cleanupStaleTempAudioCacheFiles()
             }
         }
     }
 
     /**
-     * Releases all `AudioTrack`, threads, mapped buffers, and temporary PCM cache files cleanly.
+     * Releases all `AudioTrack`, threads, mapped buffers, and temporary PCM/audio cache files cleanly.
      */
     fun release() {
         deckA.isPlaying = false
@@ -1507,6 +1551,22 @@ class SongMixerBetaEngine(
         stopAudioPlaybackLoop()
         deckA.releaseBacking(deleteFile = true)
         deckB.releaseBacking(deleteFile = true)
+        cleanupStaleTempAudioCacheFiles()
+    }
+
+    private fun cleanupStaleTempAudioCacheFiles() {
+        val appCacheDir = cacheDir?.parentFile ?: return
+        runCatching {
+            appCacheDir.listFiles()?.forEach { file ->
+                if (!file.isFile) return@forEach
+                val name = file.name.lowercase(java.util.Locale.US)
+                if (name.startsWith("mixer_deck_") &&
+                    (name.endsWith(".m4a") || name.endsWith(".webm") || name.endsWith(".tmp"))
+                ) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
     }
 
     companion object {

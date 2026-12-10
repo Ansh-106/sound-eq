@@ -129,7 +129,11 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     init {
         StudioAudioRuntime.onMixerMemoryTrimCallback = { level ->
             if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-                engine.onMemoryPressure(isPlayingAllowed = StudioAudioRuntime.isUiForeground.value)
+                val uiForeground = StudioAudioRuntime.isUiForeground.value
+                engine.onMemoryPressure(isPlayingAllowed = uiForeground)
+                if (!uiForeground) {
+                    deleteDeckYouTubeCacheFiles(deck = null)
+                }
                 syncSnapshot()
             }
         }
@@ -305,45 +309,87 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         syncSnapshot()
 
         youtubeLoadJob = viewModelScope.launch {
-            val resolvedResult = YouTubeAudioSearchClient.resolveAudioStreamUrl(track.videoUrl)
-            val streamUrl = resolvedResult.getOrNull()
-            if (streamUrl == null) {
-                val reason = resolvedResult.exceptionOrNull()?.message?.take(80) ?: "stream extraction failed"
-                resolvingYouTubeTrackId = null
-                engine.markDeckLoading(deck, false)
-                youtubeError = "Could not extract audio for \"${track.title}\": $reason"
-                engine.setStatusMessage("YouTube extraction failed: $reason")
-                syncSnapshot()
-                return@launch
-            }
+            var downloadedFile: File? = null
+            var finished = false
+            try {
+                val resolvedResult = YouTubeAudioSearchClient.resolveAudioStream(track.videoUrl)
+                val resolvedAudio = resolvedResult.getOrNull()
+                if (resolvedAudio == null) {
+                    val reason = resolvedResult.exceptionOrNull()?.message?.take(80) ?: "stream extraction failed"
+                    youtubeError = "Could not extract audio for \"${track.title}\": $reason"
+                    engine.setStatusMessage("YouTube extraction failed: $reason")
+                    return@launch
+                }
 
-            engine.setStatusMessage("Decoding \"${track.title}\" onto ${deck.label}...")
-            syncSnapshot()
+                engine.setStatusMessage("Downloading \"${track.title}\" onto ${deck.label}...")
+                syncSnapshot()
 
-            val label = if (track.artist.isNotBlank()) "${track.title} — ${track.artist}" else track.title
-            val decoded = withContext(Dispatchers.IO) {
-                engine.loadTrackFromStreamUrl(
-                    context = app,
-                    deck = deck,
-                    streamUrl = streamUrl,
-                    displayTitle = label,
-                    knownBpm = null
+                val safeExt = if (resolvedAudio.extension == "webm") "webm" else "m4a"
+                val cacheTarget = withContext(Dispatchers.IO) {
+                    deleteDeckYouTubeCacheFiles(deck)
+                    File(app.cacheDir, "mixer_${deck.name.lowercase()}.$safeExt")
+                }
+
+                val downloadResult = YouTubeAudioSearchClient.downloadAudioToCacheFile(
+                    resolved = resolvedAudio,
+                    targetFile = cacheTarget
                 )
-            }
-            resolvingYouTubeTrackId = null
-            if (decoded) {
-                youtubeError = null
-                publishDeckTrackMetadataForAi(
-                    title = track.title,
-                    artist = track.artist,
-                    isPlaying = engine.hasAnyDeckPlaying()
-                )
+                downloadedFile = downloadResult.getOrNull()
+                if (downloadedFile == null) {
+                    val reason = downloadResult.exceptionOrNull()?.message?.take(80) ?: "download failed"
+                    youtubeError = "Could not download audio for \"${track.title}\": $reason"
+                    engine.setStatusMessage("YouTube audio download failed: $reason")
+                    return@launch
+                }
+
+                engine.setStatusMessage("Decoding \"${track.title}\" onto ${deck.label}...")
                 syncSnapshot()
-                onLoaded()
-            } else {
-                youtubeError = engine.snapshotState().statusMessage
-                    ?: "Could not decode YouTube audio stream for \"${track.title}\""
-                syncSnapshot()
+
+                val label = if (track.artist.isNotBlank()) "${track.title} — ${track.artist}" else track.title
+                val localAudioFile = downloadedFile
+                val decoded = withContext(Dispatchers.IO) {
+                    try {
+                        engine.loadTrackFromLocalFile(
+                            context = app,
+                            deck = deck,
+                            file = localAudioFile,
+                            displayTitle = label,
+                            knownBpm = null,
+                            onlineSource = true
+                        )
+                    } finally {
+                        runCatching { localAudioFile.delete() }
+                    }
+                }
+                downloadedFile = null
+                finished = true
+                if (decoded) {
+                    youtubeError = null
+                    publishDeckTrackMetadataForAi(
+                        title = track.title,
+                        artist = track.artist,
+                        isPlaying = engine.hasAnyDeckPlaying()
+                    )
+                    syncSnapshot()
+                    onLoaded()
+                } else {
+                    youtubeError = engine.snapshotState().statusMessage
+                        ?: "Could not decode YouTube audio stream for \"${track.title}\""
+                    syncSnapshot()
+                }
+            } finally {
+                // Once decoded into the deck's mmap PCM file (or on failure/cancellation),
+                // remove the temporary compressed .m4a/.webm download so cache stays bounded.
+                if (downloadedFile != null) {
+                    runCatching { downloadedFile.delete() }
+                }
+                if (resolvingYouTubeTrackId == track.id) {
+                    resolvingYouTubeTrackId = null
+                }
+                if (!finished) {
+                    engine.markDeckLoading(deck, false)
+                    syncSnapshot()
+                }
             }
         }
     }
@@ -356,6 +402,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         syncSnapshot()
         viewModelScope.launch {
             val displayName = withContext(Dispatchers.IO) {
+                deleteDeckYouTubeCacheFiles(deck)
                 resolveDisplayName(app, uri)
             }
             val loaded = withContext(Dispatchers.IO) {
@@ -531,10 +578,14 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun stopAll() {
+        youtubeLoadJob?.cancel()
+        youtubeLoadJob = null
+        resolvingYouTubeTrackId = null
         resumeDeckAOnFocusGain = false
         resumeDeckBOnFocusGain = false
         engine.setDuckGain(1.0f)
         engine.release()
+        deleteDeckYouTubeCacheFiles(deck = null)
         abandonAudioFocus()
         StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
         syncSnapshot()
@@ -719,6 +770,25 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment ?: "Local Track"
     }
 
+    private fun deleteDeckYouTubeCacheFiles(deck: MixerDeckId?) {
+        val cacheRoot = getApplication<Application>().cacheDir
+        val prefixes = if (deck != null) {
+            listOf("mixer_${deck.name.lowercase()}.")
+        } else {
+            listOf("mixer_deck_a.", "mixer_deck_b.")
+        }
+        runCatching {
+            cacheRoot.listFiles()?.forEach { file ->
+                if (!file.isFile) return@forEach
+                val lower = file.name.lowercase(java.util.Locale.US)
+                val matchesDeck = prefixes.any { lower.startsWith(it) }
+                if (matchesDeck && (lower.endsWith(".m4a") || lower.endsWith(".webm") || lower.endsWith(".tmp"))) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+    }
+
     override fun onCleared() {
         youtubeSearchJob?.cancel()
         youtubeSearchJob = null
@@ -732,6 +802,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
         abandonAudioFocus()
         engine.release()
+        deleteDeckYouTubeCacheFiles(deck = null)
         super.onCleared()
     }
 

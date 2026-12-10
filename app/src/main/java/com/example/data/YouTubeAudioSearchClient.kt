@@ -26,6 +26,9 @@ import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -35,6 +38,9 @@ import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 @Immutable
 data class YouTubeAudioTrack(
@@ -56,6 +62,19 @@ data class AudioStreamCandidate(
     val url: String,
     val formatKey: String,
     val bitrateKbps: Int
+)
+
+/**
+ * Resolved YouTube audio stream together with the exact `User-Agent` used by the winning
+ * extractor client (`ANDROID_VR` / `IOS` / `TVHTML5_SIMPLY_EMBEDDED_PLAYER` / `NewPipeExtractor`)
+ * and normalized container extension (`"m4a"` or `"webm"`) so local cache downloading sends
+ * matching headers and cookies.
+ */
+@Immutable
+data class ResolvedYouTubeAudio(
+    val url: String,
+    val userAgent: String,
+    val extension: String
 )
 
 /**
@@ -84,8 +103,12 @@ object YouTubeAudioSearchClient {
     private const val READ_TIMEOUT_SEC = 15L
     private const val WRITE_TIMEOUT_SEC = 15L
     private const val CALL_TIMEOUT_SEC = 20L
+    private const val DOWNLOAD_READ_TIMEOUT_SEC = 30L
+    private const val DOWNLOAD_CALL_TIMEOUT_SEC = 90L
     private const val MAX_SEARCH_RESULTS = 20
     private const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024 // 4 MB safety cap for low-RAM phones
+    const val MAX_AUDIO_DOWNLOAD_BYTES = 30L * 1024L * 1024L // 30 MB safety cap for local audio cache
+    private const val DOWNLOAD_BUFFER_BYTES = 8 * 1024
     private const val MAX_SESSION_COOKIES = 64
     private const val INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
     private const val INNERTUBE_VISITOR_ID_URL = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false"
@@ -116,7 +139,14 @@ object YouTubeAudioSearchClient {
             .build()
     }
 
-    private val newPipeDownloader: Downloader by lazy {
+    private val downloadOkHttpClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .readTimeout(DOWNLOAD_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .callTimeout(DOWNLOAD_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val newPipeDownloader: OkHttpNewPipeDownloader by lazy {
         OkHttpNewPipeDownloader(okHttpClient)
     }
 
@@ -290,6 +320,33 @@ object YouTubeAudioSearchClient {
     }
 
     /**
+     * Maps a stream format/MIME hint strictly to a safe local container extension (`"m4a"` or `"webm"`).
+     */
+    fun inferAudioExtension(formatKey: String): String {
+        val key = formatKey.lowercase(Locale.US)
+        return when {
+            key.contains("m4a") || key.contains("mp4") || key.contains("aac") -> "m4a"
+            key.contains("webm") || key.contains("opus") -> "webm"
+            else -> "m4a"
+        }
+    }
+
+    /**
+     * Verifies that an audio download HTTP response is `200` or `206` and carries an audio or
+     * binary stream `Content-Type` (rejecting HTML consent/error pages).
+     */
+    fun isValidAudioDownloadResponse(httpCode: Int, contentType: String?): Boolean {
+        if (httpCode != 200 && httpCode != 206) return false
+        val normalized = contentType
+            ?.substringBefore(';')
+            ?.trim()
+            ?.lowercase(Locale.US)
+            .orEmpty()
+        if (normalized.isEmpty() || normalized.startsWith("text/")) return false
+        return normalized.startsWith("audio/") || normalized == "application/octet-stream"
+    }
+
+    /**
      * Searches YouTube for audio tracks asynchronously on [Dispatchers.IO] via `NewPipeExtractor`.
      */
     suspend fun searchSongs(query: String): Result<List<YouTubeAudioTrack>> = withContext(Dispatchers.IO) {
@@ -337,19 +394,21 @@ object YouTubeAudioSearchClient {
 
     /**
      * Resolves a YouTube watch/video URL to the highest-bitrate compatible direct HTTPS audio
-     * stream URL (preferring `M4A`/`AAC`, falling back to `WEBM`/`OPUS`) on [Dispatchers.IO].
+     * stream together with the exact `User-Agent` used by the winning client and its container
+     * extension (`"m4a"` or `"webm"`), on [Dispatchers.IO].
      *
      * If `NewPipeExtractor` fails with `"The page needs to be reloaded."`, `LOGIN_REQUIRED`, or
      * returns an empty stream list, automatically runs a lightweight multi-client InnerTube
      * fallback chain (`ANDROID_VR` -> `IOS` -> `TVHTML5_SIMPLY_EMBEDDED_PLAYER`) with fresh
      * `visitorData` over the same hardened [okHttpClient].
      */
-    suspend fun resolveAudioStreamUrl(videoUrl: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun resolveAudioStream(videoUrl: String): Result<ResolvedYouTubeAudio> = withContext(Dispatchers.IO) {
         val safeVideoUrl = validateSafeHttpsUrl(videoUrl)
             ?: return@withContext Result.failure(IllegalArgumentException("Invalid YouTube URL"))
 
         val primaryResult = runCatching {
             ensureInitialized()
+            newPipeDownloader.resetLastPlayerUserAgent()
             val streamExtractor = ServiceList.YouTube.getStreamExtractor(safeVideoUrl)
             streamExtractor.fetchPage()
 
@@ -365,8 +424,13 @@ object YouTubeAudioSearchClient {
                 )
             }
 
-            selectBestAudioStream(candidates)?.url
+            val best = selectBestAudioStream(candidates)
                 ?: throw IOException("Empty audio stream list from NewPipeExtractor")
+            ResolvedYouTubeAudio(
+                url = best.url,
+                userAgent = newPipeDownloader.lastPlayerUserAgent.ifBlank { USER_AGENT },
+                extension = inferAudioExtension(best.formatKey)
+            )
         }
 
         if (primaryResult.isSuccess) {
@@ -376,15 +440,117 @@ object YouTubeAudioSearchClient {
         val primaryError = primaryResult.exceptionOrNull()
         val videoId = extractVideoId(safeVideoUrl)
         if (videoId != null && shouldTriggerInnerTubeFallback(primaryError)) {
-            val fallbackUrl = resolveViaInnerTubeFallbackChain(videoId)
-            if (fallbackUrl != null) {
-                return@withContext Result.success(fallbackUrl)
+            val fallbackAudio = resolveViaInnerTubeFallbackChain(videoId)
+            if (fallbackAudio != null) {
+                return@withContext Result.success(fallbackAudio)
             }
         }
 
         Result.failure(
             primaryError ?: IOException("No compatible audio stream found for this YouTube video")
         )
+    }
+
+    /**
+     * Backwards-compatible wrapper returning only the resolved HTTPS stream URL.
+     */
+    suspend fun resolveAudioStreamUrl(videoUrl: String): Result<String> =
+        resolveAudioStream(videoUrl).map { it.url }
+
+    /**
+     * Downloads a [ResolvedYouTubeAudio] stream into a local seekable [targetFile] on [Dispatchers.IO]
+     * using the same hardened [okHttpClient] stack (shared [CookieJar], [SafePublicDns],
+     * [SafeRedirectNetworkInterceptor], and the exact matched `User-Agent`).
+     *
+     * Enforces:
+     * - Strict HTTPS + non-private destination validation.
+     * - HTTP `200`/`206` and `audio/` or `application/octet-stream` `Content-Type` verification.
+     * - 30 MB streaming size safety cap.
+     * - Atomic `.tmp` -> [targetFile] replacement with full cleanup on error or cancellation.
+     */
+    suspend fun downloadAudioToCacheFile(
+        resolved: ResolvedYouTubeAudio,
+        targetFile: File
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val safeUrl = validateSafeHttpsUrl(resolved.url)
+            ?: return@withContext Result.failure(IllegalArgumentException("Blocked unsafe audio stream URL"))
+
+        val parentDir = targetFile.parentFile
+            ?: return@withContext Result.failure(IllegalArgumentException("Invalid cache target path"))
+        if (!parentDir.exists() && !parentDir.mkdirs()) {
+            return@withContext Result.failure(IOException("Could not create audio cache directory"))
+        }
+
+        val tmpFile = File(parentDir, "${targetFile.name}.tmp")
+        runCatching { if (tmpFile.exists()) tmpFile.delete() }
+
+        val effectiveUserAgent = resolved.userAgent.trim().ifBlank { USER_AGENT }
+        val request = okhttp3.Request.Builder()
+            .url(safeUrl)
+            .get()
+            .header("User-Agent", effectiveUserAgent)
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity")
+            .build()
+
+        val call = downloadOkHttpClient.newCall(request)
+        try {
+            currentCoroutineContext().ensureActive()
+            call.execute().use { resp ->
+                val contentType = resp.header("Content-Type")
+                if (!isValidAudioDownloadResponse(resp.code, contentType)) {
+                    throw IOException(
+                        "Unexpected YouTube audio response (HTTP ${resp.code}, ${contentType ?: "unknown"})"
+                    )
+                }
+
+                val body = resp.body ?: throw IOException("Empty YouTube audio response body")
+                val declaredLength = body.contentLength()
+                if (declaredLength > MAX_AUDIO_DOWNLOAD_BYTES) {
+                    throw IOException("YouTube audio stream exceeds 30 MB safety limit")
+                }
+
+                var totalWritten = 0L
+                val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
+                body.byteStream().use { input ->
+                    BufferedOutputStream(FileOutputStream(tmpFile), DOWNLOAD_BUFFER_BYTES * 2).use { output ->
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            totalWritten += read.toLong()
+                            if (totalWritten > MAX_AUDIO_DOWNLOAD_BYTES) {
+                                throw IOException("YouTube audio stream exceeded 30 MB safety limit")
+                            }
+                            output.write(buffer, 0, read)
+                        }
+                        output.flush()
+                    }
+                }
+
+                if (totalWritten <= 0L) {
+                    throw IOException("Downloaded YouTube audio file was empty")
+                }
+            }
+
+            if (targetFile.exists()) {
+                targetFile.delete()
+            }
+            if (!tmpFile.renameTo(targetFile)) {
+                tmpFile.copyTo(targetFile, overwrite = true)
+                tmpFile.delete()
+            }
+            Result.success(targetFile)
+        } catch (ce: CancellationException) {
+            runCatching { call.cancel() }
+            runCatching { tmpFile.delete() }
+            throw ce
+        } catch (t: Throwable) {
+            runCatching { call.cancel() }
+            runCatching { tmpFile.delete() }
+            Result.failure(t)
+        }
     }
 
     internal fun shouldTriggerInnerTubeFallback(error: Throwable?): Boolean {
@@ -451,13 +617,17 @@ object YouTubeAudioSearchClient {
         )
     )
 
-    private fun resolveViaInnerTubeFallbackChain(videoId: String): String? {
+    private fun resolveViaInnerTubeFallbackChain(videoId: String): ResolvedYouTubeAudio? {
         for (client in FALLBACK_CLIENTS) {
             val visitorData = fetchFreshVisitorData(client)
             val candidates = fetchInnerTubePlayerAudioCandidates(videoId, client, visitorData)
             val best = selectBestAudioStream(candidates)
             if (best != null) {
-                return best.url
+                return ResolvedYouTubeAudio(
+                    url = best.url,
+                    userAgent = client.userAgent,
+                    extension = inferAudioExtension(best.formatKey)
+                )
             }
         }
         return null
@@ -711,6 +881,14 @@ object YouTubeAudioSearchClient {
         private val client: OkHttpClient
     ) : Downloader() {
 
+        @Volatile
+        var lastPlayerUserAgent: String = USER_AGENT
+            private set
+
+        fun resetLastPlayerUserAgent() {
+            lastPlayerUserAgent = USER_AGENT
+        }
+
         override fun execute(request: Request): Response {
             val safeUrl = validateSafeHttpsUrl(request.url())
                 ?: throw IOException("Blocked non-HTTPS or unsafe extractor URL")
@@ -729,10 +907,14 @@ object YouTubeAudioSearchClient {
                 .url(safeUrl)
 
             val incomingHeaders = request.headers()
+            var effectiveUserAgent: String? = null
             incomingHeaders.forEach { (headerName, headerValues) ->
                 reqBuilder.removeHeader(headerName)
                 headerValues.forEach { value ->
                     reqBuilder.addHeader(headerName, value)
+                    if (headerName.equals("User-Agent", ignoreCase = true) && value.isNotBlank()) {
+                        effectiveUserAgent = value
+                    }
                 }
             }
 
@@ -740,6 +922,11 @@ object YouTubeAudioSearchClient {
             // so mobile InnerTube ANDROID/IOS requests keep their native client headers intact.
             if (!hasCustomUserAgent(incomingHeaders)) {
                 reqBuilder.header("User-Agent", USER_AGENT)
+                effectiveUserAgent = USER_AGENT
+            }
+
+            if (safeUrl.contains("/youtubei/v1/player", ignoreCase = true)) {
+                lastPlayerUserAgent = effectiveUserAgent?.ifBlank { USER_AGENT } ?: USER_AGENT
             }
 
             client.newCall(reqBuilder.build()).execute().use { resp ->
