@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -74,6 +75,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,13 +95,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio.StudioAudioRuntime
 import com.example.data.StudioStorageRepository
 import com.example.model.AppTab
+import com.example.model.MixerDeckId
 import com.example.ui.DspStudioScreen
 import com.example.ui.EqConsoleScreen
 import com.example.ui.FlowSpeakerMapScreen
 import com.example.ui.SettingsScreen
+import com.example.ui.SongMixerBetaScreen
 import com.example.ui.components.openBatteryOptimizationSettingsSafely
 import com.example.ui.theme.LocalStudioColors
 import com.example.ui.theme.StudioEqTheme
+import com.example.viewmodel.SongMixerBetaViewModel
 import com.example.viewmodel.StudioEqViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -110,6 +115,7 @@ import java.io.InputStream
 class MainActivity : ComponentActivity() {
 
     private val viewModel: StudioEqViewModel by viewModels()
+    private val mixerViewModel: SongMixerBetaViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -141,7 +147,10 @@ class MainActivity : ComponentActivity() {
             }
 
             StudioEqTheme(darkTheme = state.darkTheme) {
-                StudioEqAppShell(viewModel = viewModel)
+                StudioEqAppShell(
+                    viewModel = viewModel,
+                    mixerViewModel = mixerViewModel
+                )
             }
         }
     }
@@ -185,7 +194,10 @@ private data class DrawerDestination(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun StudioEqAppShell(viewModel: StudioEqViewModel) {
+fun StudioEqAppShell(
+    viewModel: StudioEqViewModel,
+    mixerViewModel: SongMixerBetaViewModel? = null
+) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -193,6 +205,8 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val coroutineScope = rememberCoroutineScope()
     val studioColors = LocalStudioColors.current
+    var showSongMixerBeta by rememberSaveable { mutableStateOf(false) }
+    var pendingMixerDeckName by rememberSaveable { mutableStateOf(MixerDeckId.DECK_A.name) }
 
     // Pause background UI telemetry & FLOW map rendering immediately when app goes to background
     DisposableEffect(lifecycleOwner) {
@@ -216,12 +230,12 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
     }
 
     // Predictive Back handling (API 33+ OnBackInvokedCallback & below API 33 fallback):
-    // Closes slide bar drawer first if open, otherwise returns cleanly from secondary tabs to EQ Console.
-    BackHandler(enabled = drawerState.isOpen || state.selectedTab != AppTab.EQ) {
-        if (drawerState.isOpen) {
-            coroutineScope.launch { drawerState.close() }
-        } else {
-            viewModel.selectTab(AppTab.EQ)
+    // Closes slide bar drawer first if open, then closes Song Mixer (Beta), otherwise returns to EQ Console.
+    BackHandler(enabled = drawerState.isOpen || showSongMixerBeta || state.selectedTab != AppTab.EQ) {
+        when {
+            drawerState.isOpen -> coroutineScope.launch { drawerState.close() }
+            showSongMixerBeta -> showSongMixerBeta = false
+            else -> viewModel.selectTab(AppTab.EQ)
         }
     }
 
@@ -305,6 +319,15 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                     snackbarHostState.showSnackbar("Failed to export APO preset file.")
                 }
             }
+        }
+    }
+
+    val loadMixerTrackLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null && mixerViewModel != null) {
+            val deck = MixerDeckId.entries.firstOrNull { it.name == pendingMixerDeckName } ?: MixerDeckId.DECK_A
+            mixerViewModel.loadTrackFromUri(deck, uri)
         }
     }
 
@@ -437,12 +460,13 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
 
                     // Slide Bar Navigation Items
                     drawerDestinations.forEach { dest ->
-                        val selected = state.selectedTab == dest.tab
+                        val selected = !showSongMixerBeta && state.selectedTab == dest.tab
                         val title = stringResource(dest.titleRes)
                         val subtitle = stringResource(dest.subtitleRes)
                         NavigationDrawerItem(
                             selected = selected,
                             onClick = {
+                                showSongMixerBeta = false
                                 viewModel.selectTab(dest.tab)
                                 coroutineScope.launch { drawerState.close() }
                             },
@@ -481,6 +505,50 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                                 .testTag(dest.testTag)
                         )
                     }
+
+                    // Song Mixer (Beta) Console Entry in Slide Bar
+                    val mixerTitle = stringResource(R.string.drawer_item_mixer_title)
+                    val mixerSubtitle = stringResource(R.string.drawer_item_mixer_subtitle)
+                    NavigationDrawerItem(
+                        selected = showSongMixerBeta,
+                        onClick = {
+                            showSongMixerBeta = true
+                            coroutineScope.launch { drawerState.close() }
+                        },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Filled.Tune,
+                                contentDescription = mixerTitle,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        },
+                        label = {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = mixerTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = mixerSubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = NavigationDrawerItemDefaults.colors(
+                            selectedContainerColor = studioColors.betaVioletContainer,
+                            selectedIconColor = studioColors.betaViolet,
+                            selectedTextColor = studioColors.betaViolet
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("drawer_item_song_mixer_beta")
+                    )
 
                     HorizontalDivider(thickness = 0.5.dp, color = studioColors.cardBorder)
 
@@ -593,8 +661,11 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                                 navItems.forEach { (tab, labelRes, icon) ->
                                     val label = stringResource(labelRes)
                                     NavigationBarItem(
-                                        selected = state.selectedTab == tab,
-                                        onClick = { viewModel.selectTab(tab) },
+                                        selected = !showSongMixerBeta && state.selectedTab == tab,
+                                        onClick = {
+                                            showSongMixerBeta = false
+                                            viewModel.selectTab(tab)
+                                        },
                                         icon = {
                                             Icon(
                                                 imageVector = icon,
@@ -629,8 +700,11 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                             navItems.forEach { (tab, labelRes, icon) ->
                                 val label = stringResource(labelRes)
                                 NavigationRailItem(
-                                    selected = state.selectedTab == tab,
-                                    onClick = { viewModel.selectTab(tab) },
+                                    selected = !showSongMixerBeta && state.selectedTab == tab,
+                                    onClick = {
+                                        showSongMixerBeta = false
+                                        viewModel.selectTab(tab)
+                                    },
                                     icon = {
                                         Icon(
                                             imageVector = icon,
@@ -652,7 +726,44 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                     }
 
                     Box(modifier = Modifier.weight(1f)) {
-                        when (state.selectedTab) {
+                        if (showSongMixerBeta && mixerViewModel != null) {
+                            val mixerState by mixerViewModel.state.collectAsStateWithLifecycle()
+                            SongMixerBetaScreen(
+                                state = mixerState,
+                                onRequestLoadTrack = { deck ->
+                                    pendingMixerDeckName = deck.name
+                                    loadMixerTrackLauncher.launch(arrayOf("audio/*"))
+                                },
+                                onTogglePlayPause = mixerViewModel::togglePlayPause,
+                                onSeekMs = mixerViewModel::seekToMs,
+                                onSetDeckControlMode = mixerViewModel::setDeckControlMode,
+                                onSetStemGain = mixerViewModel::setStemGain,
+                                onToggleStemMute = mixerViewModel::toggleStemMute,
+                                onToggleStemSolo = mixerViewModel::toggleStemSolo,
+                                onSetMuteFxEchoEnabled = mixerViewModel::setMuteFxEchoEnabled,
+                                onSetClassicEqGain = mixerViewModel::setClassicEqGain,
+                                onSetFilterPosition = mixerViewModel::setFilterPosition,
+                                onResetFilter = mixerViewModel::resetFilter,
+                                onSetTempoPercent = mixerViewModel::setTempoPercent,
+                                onResetTempo = mixerViewModel::resetTempo,
+                                onSyncDeckBpm = mixerViewModel::syncDeckBpm,
+                                onTriggerHotCue = mixerViewModel::triggerHotCue,
+                                onClearHotCue = mixerViewModel::clearHotCue,
+                                onToggleAutoLoop = mixerViewModel::toggleAutoLoop,
+                                onSetCrossfader = mixerViewModel::setCrossfader,
+                                onSetCrossfaderCurve = mixerViewModel::setCrossfaderCurve,
+                                onSetAutomixEnabled = mixerViewModel::setAutomixEnabled,
+                                onTriggerMixNow = mixerViewModel::triggerMixNow,
+                                onBackToStudio = { showSongMixerBeta = false },
+                                isLandscape = isLandscape,
+                                onSearchOnlineTracks = mixerViewModel::searchOnlineTracks,
+                                onLoadOnlineCandidate = mixerViewModel::loadOnlineCandidate,
+                                onLoadTrackFromUrl = mixerViewModel::loadTrackFromUrl,
+                                onRequestMixSuggestion = mixerViewModel::requestMixSuggestion,
+                                onApplyMixSuggestion = mixerViewModel::applyMixSuggestion,
+                                onRefreshConnectivity = mixerViewModel::refreshConnectivity
+                            )
+                        } else when (state.selectedTab) {
                             AppTab.EQ -> EqConsoleScreen(
                                 state = state,
                                 onSelectTarget = viewModel::selectTarget,
@@ -759,6 +870,7 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                                     pendingExportText = payload
                                     exportApoLauncher.launch(fileName)
                                 },
+                                onOpenSongMixerBeta = { showSongMixerBeta = true },
                                 isLandscape = isLandscape
                             )
 

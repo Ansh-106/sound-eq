@@ -167,6 +167,7 @@ fun DspStudioScreen(
     onApplyDevicePreset100M: (DevicePresetMatch100M) -> Unit = {},
     onRequestImportApoTxt: () -> Unit = {},
     onRequestExportApoTxt: () -> Unit = {},
+    onOpenSongMixerBeta: () -> Unit = {},
     isLandscape: Boolean = false,
     modifier: Modifier = Modifier
 ) {
@@ -602,6 +603,83 @@ fun DspStudioScreen(
     }
 
     fun androidx.compose.foundation.lazy.LazyListScope.subTabBarItem() {
+        item(key = "dsp_song_mixer_beta_launch") {
+            Surface(
+                onClick = onOpenSongMixerBeta,
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(0.5.dp, studioColors.betaViolet.copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 680.dp)
+                    .heightIn(min = 48.dp)
+                    .testTag("open_song_mixer_beta_button")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SurroundSound,
+                            contentDescription = "Open Song Mixer Beta",
+                            tint = studioColors.betaViolet,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Song Mixer (Beta)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Surface(
+                                    color = studioColors.betaVioletContainer,
+                                    shape = RoundedCornerShape(5.dp),
+                                    border = BorderStroke(0.5.dp, studioColors.betaViolet)
+                                ) {
+                                    Text(
+                                        text = "BETA",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = studioColors.betaViolet,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "Dual Decks • 3-Stem Neural EQ • Automix AI",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(0.5.dp, primaryColor)
+                    ) {
+                        Text(
+                            text = "Open",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = primaryColor,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+        }
         item(key = "dsp_subtab_bar_item") {
             Surface(
                 color = MaterialTheme.colorScheme.surface,

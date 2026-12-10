@@ -202,6 +202,9 @@ object StudioAudioRuntime {
     var onMemoryTrimCallback: ((Int) -> Unit)? = null
 
     @Volatile
+    var onMixerMemoryTrimCallback: ((Int) -> Unit)? = null
+
+    @Volatile
     var bluetoothConnectGrantedOverride: Boolean? = null
 
     data class RawOutputDescriptor(
@@ -1241,6 +1244,7 @@ object StudioAudioRuntime {
             }
         }
         onMemoryTrimCallback?.invoke(level)
+        onMixerMemoryTrimCallback?.invoke(level)
     }
 
     fun publishTelemetry(

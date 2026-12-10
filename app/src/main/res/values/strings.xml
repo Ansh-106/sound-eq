@@ -39,4 +39,21 @@
     <string name="tile_studio_eq_label">Studio EQ</string>
     <string name="cd_rta_toggle">Toggle real-time FFT spectrum overlay</string>
     <string name="cd_match_ab_bypass">Toggle loudness-matched A/B bypass</string>
+    <string name="drawer_item_mixer_title">Song Mixer (Beta)</string>
+    <string name="drawer_item_mixer_subtitle">Dual Decks, 3-Stem Neural EQ &amp; Automix AI</string>
+    <string name="mixer_beta_title">Song Mixer (Beta)</string>
+    <string name="mixer_beta_subtitle">Local + Optional Online 2-Deck Stems, BPM Sync &amp; Automix AI</string>
+    <string name="mixer_empty_deck_hint">Load local file or online HTTPS preview</string>
+    <string name="mixer_online_panel_title">Online Track Previews &amp; HTTPS Audio URL</string>
+    <string name="mixer_online_search_placeholder">Search artist or track preview...</string>
+    <string name="mixer_online_url_placeholder">https://... direct audio stream URL</string>
+    <string name="mixer_helper_title">Mix Helper</string>
+    <string name="cd_mixer_load_track">Load local audio track into %1$s</string>
+    <string name="cd_mixer_play_pause">Play or pause %1$s</string>
+    <string name="cd_mixer_sync_bpm">Sync %1$s BPM</string>
+    <string name="cd_mixer_loop">Auto-loop controls for %1$s</string>
+    <string name="cd_mixer_automix_ai">Automix AI transition toggle</string>
+    <string name="cd_mixer_online_toggle">Toggle online track search and HTTPS URL loader</string>
+    <string name="cd_mixer_search_online">Search online track previews</string>
+    <string name="cd_mixer_mix_helper">Compute online or offline mix suggestion</string>
 </resources>

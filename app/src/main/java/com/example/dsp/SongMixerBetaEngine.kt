@@ -1,0 +1,1648 @@
+package com.example.dsp
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
+import android.os.Process
+import com.example.audio.SongMixerOnlineClient
+import com.example.model.CrossfaderCurve
+import com.example.model.DeckControlMode
+import com.example.model.DeckUiState
+import com.example.model.MixerDeckId
+import com.example.model.SongMixerBetaState
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.ShortBuffer
+import java.nio.channels.FileChannel
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * 100% local, offline 2-deck PCM audio mixer inspired by djay Pro ("Song Mixer (Beta)").
+ *
+ * Key architecture & performance guarantees:
+ * - Decodes local audio tracks via built-in Android [MediaExtractor] + [MediaCodec] to a bounded
+ *   temporary 48 kHz stereo PCM cache file mapped via read-only `MappedByteBuffer` (0 Java heap
+ *   for track audio buffers; stays strictly under the 25 MB Java heap target).
+ * - Strictly **0-byte heap allocation** inside the PCM rendering hot path ([mixBlockZeroAlloc]).
+ * - All DSP parameters are sanitized against `NaN`/`Infinity` and clamped safely.
+ * - Attaches the [AudioTrack] session ID to [onAudioSessionChanged] so Studio EQ's hardware
+ *   `DynamicsProcessing` engine processes the live mix seamlessly.
+ */
+class SongMixerBetaEngine(
+    private val cacheDir: File? = null,
+    private val onAudioSessionChanged: ((Int) -> Unit)? = null
+) {
+
+    enum class StemSlot { DRUMS, HARMONICS, VOCALS }
+    enum class EqSlot { LOW, MID, HIGH }
+
+    /**
+     * Zero-allocation stereo 2nd-order RBJ biquad filter with denormal and non-finite guards.
+     */
+    internal class StereoBiquad {
+        var b0 = 1.0f
+        var b1 = 0.0f
+        var b2 = 0.0f
+        var a1 = 0.0f
+        var a2 = 0.0f
+
+        var z1L = 0.0f
+        var z2L = 0.0f
+        var z1R = 0.0f
+        var z2R = 0.0f
+
+        fun resetState() {
+            z1L = 0f
+            z2L = 0f
+            z1R = 0f
+            z2R = 0f
+        }
+
+        fun setLowPass(cutoffHz: Float, q: Float, sampleRate: Int = OUTPUT_SAMPLE_RATE) {
+            val fc = sanitizeFinite(cutoffHz, 1000f).coerceIn(30f, sampleRate * 0.45f)
+            val safeQ = sanitizeFinite(q, 0.7071f).coerceIn(0.4f, 4.5f)
+            val w0 = 2.0 * PI * fc.toDouble() / sampleRate.toDouble()
+            val cosW0 = cos(w0)
+            val alpha = sin(w0) / (2.0 * safeQ.toDouble())
+            val a0 = 1.0 + alpha
+            val invA0 = 1.0 / a0
+            b0 = (((1.0 - cosW0) * 0.5) * invA0).toFloat()
+            b1 = ((1.0 - cosW0) * invA0).toFloat()
+            b2 = b0
+            a1 = ((-2.0 * cosW0) * invA0).toFloat()
+            a2 = ((1.0 - alpha) * invA0).toFloat()
+        }
+
+        fun setHighPass(cutoffHz: Float, q: Float, sampleRate: Int = OUTPUT_SAMPLE_RATE) {
+            val fc = sanitizeFinite(cutoffHz, 1000f).coerceIn(25f, sampleRate * 0.45f)
+            val safeQ = sanitizeFinite(q, 0.7071f).coerceIn(0.4f, 4.5f)
+            val w0 = 2.0 * PI * fc.toDouble() / sampleRate.toDouble()
+            val cosW0 = cos(w0)
+            val alpha = sin(w0) / (2.0 * safeQ.toDouble())
+            val a0 = 1.0 + alpha
+            val invA0 = 1.0 / a0
+            b0 = (((1.0 + cosW0) * 0.5) * invA0).toFloat()
+            b1 = (-(1.0 + cosW0) * invA0).toFloat()
+            b2 = b0
+            a1 = ((-2.0 * cosW0) * invA0).toFloat()
+            a2 = ((1.0 - alpha) * invA0).toFloat()
+        }
+
+        fun processLeft(x: Float): Float {
+            val y = b0 * x + z1L
+            z1L = b1 * x - a1 * y + z2L
+            z2L = b2 * x - a2 * y
+            if (!y.isFinite() || !z1L.isFinite() || !z2L.isFinite()) {
+                z1L = 0f
+                z2L = 0f
+                return 0f
+            }
+            if (abs(z1L) < 1e-18f) z1L = 0f
+            if (abs(z2L) < 1e-18f) z2L = 0f
+            return y
+        }
+
+        fun processRight(x: Float): Float {
+            val y = b0 * x + z1R
+            z1R = b1 * x - a1 * y + z2R
+            z2R = b2 * x - a2 * y
+            if (!y.isFinite() || !z1R.isFinite() || !z2R.isFinite()) {
+                z1R = 0f
+                z2R = 0f
+                return 0f
+            }
+            if (abs(z1R) < 1e-18f) z1R = 0f
+            if (abs(z2R) < 1e-18f) z2R = 0f
+            return y
+        }
+    }
+
+    /**
+     * Mutable zero-allocation per-deck playback + DSP state.
+     */
+    internal class DeckChannel(val deckId: MixerDeckId) {
+        val ioLock = Any()
+
+        @Volatile var trackTitle: String = ""
+        @Volatile var isOnlineSource: Boolean = false
+        @Volatile var isLoaded: Boolean = false
+        @Volatile var isLoading: Boolean = false
+        @Volatile var isPlaying: Boolean = false
+        @Volatile var totalFrames: Int = 0
+        @Volatile var playheadFrame: Double = 0.0
+        @Volatile var detectedBpm: Float = 120.0f
+        @Volatile var tempoPercent: Float = 0.0f
+        @Volatile var isSynced: Boolean = false
+        @Volatile var controlMode: DeckControlMode = DeckControlMode.STEMS
+
+        // 3-Stem gains (0.0..1.5) & mute/solo
+        @Volatile var drumsGain: Float = 1.0f
+        @Volatile var harmonicsGain: Float = 1.0f
+        @Volatile var vocalsGain: Float = 1.0f
+        @Volatile var drumsMuted: Boolean = false
+        @Volatile var harmonicsMuted: Boolean = false
+        @Volatile var vocalsMuted: Boolean = false
+        @Volatile var drumsSolo: Boolean = false
+        @Volatile var harmonicsSolo: Boolean = false
+        @Volatile var vocalsSolo: Boolean = false
+        @Volatile var muteFxEchoEnabled: Boolean = true
+
+        // Classic 3-Band EQ gains (0.0..1.5)
+        @Volatile var eqLowGain: Float = 1.0f
+        @Volatile var eqMidGain: Float = 1.0f
+        @Volatile var eqHighGain: Float = 1.0f
+
+        // Dual-mode filter (-1.0 LPF .. 0.0 Off .. +1.0 HPF)
+        @Volatile var filterPosition: Float = 0.0f
+        private var lastComputedFilterPos: Float = Float.NaN
+
+        // 4 Hot Cues stored in primitive LongArray (-1L = unset)
+        val hotCuesMs = LongArray(4) { -1L }
+
+        // Auto-Loop state
+        @Volatile var activeLoopBeats: Int = 0
+        @Volatile var loopStartFrame: Double = 0.0
+        @Volatile var loopEndFrame: Double = 0.0
+
+        // Peak meter (0..1)
+        @Volatile var peakLevel: Float = 0.0f
+
+        // PCM backing: either mmap ShortBuffer (production) or ShortArray (JVM tests)
+        @Volatile var mappedShortBuffer: ShortBuffer? = null
+        @Volatile var testPcmArray: ShortArray? = null
+        private var mappedRaf: RandomAccessFile? = null
+        private var mappedChannel: FileChannel? = null
+        private var cacheFile: File? = null
+
+        // Pre-allocated zero-alloc DSP filter & scratch state
+        val lowSplitFilter = StereoBiquad().apply { setLowPass(CROSSOVER_LOW_HZ, 0.7071f) }
+        val highSplitFilter = StereoBiquad().apply { setHighPass(CROSSOVER_HIGH_HZ, 0.7071f) }
+        val sweepFilter = StereoBiquad()
+
+        // Envelope followers for drum transient isolation
+        var fastEnv: Float = 0f
+        var slowEnv: Float = 0f
+
+        // Smoothed stem gains for click-free Mute/Solo & Mute FX echo trigger
+        var smoothDrumsGain: Float = 1.0f
+        var smoothHarmonicsGain: Float = 1.0f
+        var smoothVocalsGain: Float = 1.0f
+
+        // Short circular echo delay buffer for smooth Mute FX echo tail (250 ms stereo)
+        val echoBufferL = FloatArray(ECHO_DELAY_FRAMES)
+        val echoBufferR = FloatArray(ECHO_DELAY_FRAMES)
+        var echoWriteIdx: Int = 0
+        var echoTailEnergy: Float = 0f
+
+        // Pre-allocated per-block output buffers (low band + mid/high band for Bass-Swap)
+        val blockLowL = FloatArray(BLOCK_FRAMES)
+        val blockLowR = FloatArray(BLOCK_FRAMES)
+        val blockRestL = FloatArray(BLOCK_FRAMES)
+        val blockRestR = FloatArray(BLOCK_FRAMES)
+
+        fun durationMs(): Long = (totalFrames.toLong() * 1000L) / OUTPUT_SAMPLE_RATE
+        fun positionMs(): Long = ((playheadFrame.toLong().coerceIn(0L, totalFrames.toLong())) * 1000L) / OUTPUT_SAMPLE_RATE
+        fun effectiveBpm(): Float = (detectedBpm * (1.0f + tempoPercent / 100.0f)).coerceIn(50f, 220f)
+
+        fun effectiveStemGain(slot: StemSlot): Float {
+            val anySolo = drumsSolo || harmonicsSolo || vocalsSolo
+            return when (slot) {
+                StemSlot.DRUMS -> when {
+                    drumsMuted -> 0f
+                    anySolo -> if (drumsSolo) drumsGain else 0f
+                    else -> drumsGain
+                }
+                StemSlot.HARMONICS -> when {
+                    harmonicsMuted -> 0f
+                    anySolo -> if (harmonicsSolo) harmonicsGain else 0f
+                    else -> harmonicsGain
+                }
+                StemSlot.VOCALS -> when {
+                    vocalsMuted -> 0f
+                    anySolo -> if (vocalsSolo) vocalsGain else 0f
+                    else -> vocalsGain
+                }
+            }.coerceIn(0f, MAX_STEM_GAIN)
+        }
+
+        fun updateSweepFilterIfNeeded(): Boolean {
+            val pos = sanitizeFinite(filterPosition, 0f).coerceIn(-1f, 1f)
+            if (abs(pos) < FILTER_DEADZONE) {
+                if (lastComputedFilterPos != 0f) {
+                    sweepFilter.resetState()
+                    lastComputedFilterPos = 0f
+                }
+                return false
+            }
+            if (pos != lastComputedFilterPos) {
+                if (pos < 0f) {
+                    val norm = ((-pos - FILTER_DEADZONE) / (1f - FILTER_DEADZONE)).coerceIn(0f, 1f)
+                    // Logarithmic sweep from 18,000 Hz down to 120 Hz
+                    val cutoff = (18000.0 * (120.0 / 18000.0).pow(norm.toDouble())).toFloat()
+                    val q = 0.85f + norm * 2.15f
+                    sweepFilter.setLowPass(cutoff, q)
+                } else {
+                    val norm = ((pos - FILTER_DEADZONE) / (1f - FILTER_DEADZONE)).coerceIn(0f, 1f)
+                    // Logarithmic sweep from 35 Hz up to 8,500 Hz
+                    val cutoff = (35.0 * (8500.0 / 35.0).pow(norm.toDouble())).toFloat()
+                    val q = 0.85f + norm * 2.15f
+                    sweepFilter.setHighPass(cutoff, q)
+                }
+                lastComputedFilterPos = pos
+            }
+            return true
+        }
+
+        fun resetDspState() {
+            lowSplitFilter.resetState()
+            highSplitFilter.resetState()
+            sweepFilter.resetState()
+            lastComputedFilterPos = Float.NaN
+            fastEnv = 0f
+            slowEnv = 0f
+            echoWriteIdx = 0
+            echoTailEnergy = 0f
+            for (i in 0 until ECHO_DELAY_FRAMES) {
+                echoBufferL[i] = 0f
+                echoBufferR[i] = 0f
+            }
+        }
+
+        fun attachMappedFile(
+            file: File,
+            frames: Int,
+            title: String,
+            bpm: Float,
+            isOnline: Boolean = false
+        ) {
+            synchronized(ioLock) {
+                releaseBackingLocked(deleteFile = true)
+                val raf = RandomAccessFile(file, "r")
+                val ch = raf.channel
+                val byteCount = frames.toLong() * 4L
+                val mapped = ch.map(FileChannel.MapMode.READ_ONLY, 0L, byteCount)
+                mapped.order(ByteOrder.LITTLE_ENDIAN)
+                mappedRaf = raf
+                mappedChannel = ch
+                mappedShortBuffer = mapped.asShortBuffer()
+                testPcmArray = null
+                cacheFile = file
+                totalFrames = frames
+                playheadFrame = 0.0
+                trackTitle = title
+                isOnlineSource = isOnline
+                detectedBpm = sanitizeFinite(bpm, 120f).coerceIn(65f, 185f)
+                tempoPercent = 0f
+                isSynced = false
+                activeLoopBeats = 0
+                loopStartFrame = 0.0
+                loopEndFrame = 0.0
+                for (i in 0 until 4) hotCuesMs[i] = -1L
+                isPlaying = false
+                isLoading = false
+                isLoaded = frames > 0
+                resetDspState()
+            }
+        }
+
+        fun attachTestPcmArray(
+            interleavedStereo: ShortArray,
+            title: String,
+            bpm: Float
+        ) {
+            synchronized(ioLock) {
+                releaseBackingLocked(deleteFile = true)
+                testPcmArray = interleavedStereo
+                mappedShortBuffer = null
+                totalFrames = interleavedStereo.size / 2
+                playheadFrame = 0.0
+                trackTitle = title
+                isOnlineSource = false
+                detectedBpm = sanitizeFinite(bpm, 120f).coerceIn(65f, 185f)
+                tempoPercent = 0f
+                isSynced = false
+                activeLoopBeats = 0
+                loopStartFrame = 0.0
+                loopEndFrame = 0.0
+                for (i in 0 until 4) hotCuesMs[i] = -1L
+                isPlaying = false
+                isLoading = false
+                isLoaded = totalFrames > 0
+                resetDspState()
+            }
+        }
+
+        fun releaseBacking(deleteFile: Boolean = true) {
+            synchronized(ioLock) {
+                releaseBackingLocked(deleteFile)
+                isPlaying = false
+                isLoaded = false
+                isLoading = false
+                isOnlineSource = false
+                totalFrames = 0
+                playheadFrame = 0.0
+                peakLevel = 0f
+                trackTitle = ""
+            }
+        }
+
+        private fun releaseBackingLocked(deleteFile: Boolean) {
+            mappedShortBuffer = null
+            testPcmArray = null
+            runCatching { mappedChannel?.close() }
+            runCatching { mappedRaf?.close() }
+            mappedChannel = null
+            mappedRaf = null
+            if (deleteFile) {
+                runCatching { cacheFile?.delete() }
+            }
+            cacheFile = null
+        }
+
+        /**
+         * Reads a stereo sample pair `(L, R)` normalized to `[-1, +1]` at [frameIndex] with 0 allocations.
+         */
+        fun readSampleL(frameIndex: Int): Float {
+            val idx = frameIndex.coerceIn(0, totalFrames - 1) shl 1
+            val arr = testPcmArray
+            if (arr != null) return arr[idx] * INV_SHORT_MAX
+            val buf = mappedShortBuffer ?: return 0f
+            return buf.get(idx) * INV_SHORT_MAX
+        }
+
+        fun readSampleR(frameIndex: Int): Float {
+            val idx = (frameIndex.coerceIn(0, totalFrames - 1) shl 1) + 1
+            val arr = testPcmArray
+            if (arr != null) return arr[idx] * INV_SHORT_MAX
+            val buf = mappedShortBuffer ?: return 0f
+            return buf.get(idx) * INV_SHORT_MAX
+        }
+
+        fun toUiState(): DeckUiState = DeckUiState(
+            deckId = deckId,
+            trackTitle = trackTitle,
+            isOnlineSource = isOnlineSource,
+            isLoaded = isLoaded,
+            isLoading = isLoading,
+            isPlaying = isPlaying,
+            durationMs = durationMs(),
+            positionMs = positionMs(),
+            detectedBpm = detectedBpm,
+            tempoPercent = tempoPercent,
+            isSynced = isSynced,
+            controlMode = controlMode,
+            drumsGain = drumsGain,
+            harmonicsGain = harmonicsGain,
+            vocalsGain = vocalsGain,
+            drumsMuted = drumsMuted,
+            harmonicsMuted = harmonicsMuted,
+            vocalsMuted = vocalsMuted,
+            drumsSolo = drumsSolo,
+            harmonicsSolo = harmonicsSolo,
+            vocalsSolo = vocalsSolo,
+            muteFxEchoEnabled = muteFxEchoEnabled,
+            eqLowGain = eqLowGain,
+            eqMidGain = eqMidGain,
+            eqHighGain = eqHighGain,
+            filterPosition = filterPosition,
+            hotCuesMs = listOf(
+                hotCuesMs[0].takeIf { it >= 0L },
+                hotCuesMs[1].takeIf { it >= 0L },
+                hotCuesMs[2].takeIf { it >= 0L },
+                hotCuesMs[3].takeIf { it >= 0L }
+            ),
+            activeLoopBeats = activeLoopBeats.takeIf { it > 0 },
+            peakLevel = peakLevel
+        )
+    }
+
+    internal val deckA = DeckChannel(MixerDeckId.DECK_A)
+    internal val deckB = DeckChannel(MixerDeckId.DECK_B)
+
+    @Volatile var crossfader: Float = 0.0f
+        private set
+    @Volatile var crossfaderCurve: CrossfaderCurve = CrossfaderCurve.CONSTANT_POWER
+        private set
+    @Volatile var automixEnabled: Boolean = false
+        private set
+    @Volatile var isAutomixing: Boolean = false
+        private set
+    @Volatile var automixTargetDeck: MixerDeckId? = null
+        private set
+    @Volatile var automixProgress: Float = 0.0f
+        private set
+    @Volatile private var automixStartCrossfader: Float = -1.0f
+    @Volatile private var automixElapsedMs: Float = 0.0f
+    @Volatile private var activeAutomixDurationMs: Float = AUTOMIX_DURATION_MS
+    @Volatile private var activeAutomixCurve: CrossfaderCurve = CrossfaderCurve.BASS_SWAP
+
+    @Volatile var masterPeakLevel: Float = 0.0f
+        private set
+    @Volatile var activeAudioSessionId: Int = 0
+        private set
+    @Volatile var statusMessage: String? = null
+        private set
+
+    // Pre-allocated PCM output block buffer (0-alloc audio thread)
+    private val outputPcmBlock = ShortArray(BLOCK_FRAMES * 2)
+
+    // Pre-allocated crossfader gain pair scratch array [gainA, gainB, lowGainA, lowGainB]
+    private val cfGainsScratch = FloatArray(4)
+
+    private val isThreadRunning = AtomicBoolean(false)
+    private var audioThread: Thread? = null
+    private var audioTrack: AudioTrack? = null
+    private val trackLock = Any()
+
+    internal fun channelFor(deck: MixerDeckId): DeckChannel =
+        if (deck == MixerDeckId.DECK_A) deckA else deckB
+
+    fun snapshotState(): SongMixerBetaState = SongMixerBetaState(
+        deckA = deckA.toUiState(),
+        deckB = deckB.toUiState(),
+        crossfader = crossfader,
+        crossfaderCurve = crossfaderCurve,
+        automixEnabled = automixEnabled,
+        isAutomixing = isAutomixing,
+        automixTargetDeck = automixTargetDeck,
+        automixProgress = automixProgress,
+        masterPeakLevel = masterPeakLevel,
+        audioSessionId = activeAudioSessionId,
+        statusMessage = statusMessage
+    )
+
+    // --- Track Loading (Offline MediaExtractor + MediaCodec -> mmap cache file) ---
+
+    fun markDeckLoading(deck: MixerDeckId, loading: Boolean) {
+        channelFor(deck).isLoading = loading
+    }
+
+    fun setStatusMessage(message: String?) {
+        statusMessage = message
+    }
+
+    /**
+     * Decodes a local audio [uri] (from `OpenDocument`) on a background I/O thread into a temporary
+     * 48 kHz stereo 16-bit PCM file in [cacheDir], estimates its BPM locally via onset autocorrelation,
+     * and memory-maps it read-only (0 Java heap).
+     */
+    fun loadTrackFromUri(context: Context, deck: MixerDeckId, uri: Uri, displayTitle: String): Boolean {
+        val ch = channelFor(deck)
+        ch.isLoading = true
+        val extractor = MediaExtractor()
+        return try {
+            val afd = context.contentResolver.openAssetFileDescriptor(uri, "r")
+                ?: return false.also {
+                    ch.isLoading = false
+                    statusMessage = "Could not open selected local audio file."
+                }
+            afd.use { fd ->
+                extractor.setDataSource(fd.fileDescriptor, fd.startOffset, fd.length)
+            }
+            decodeExtractorToDeck(
+                context = context,
+                deck = deck,
+                extractor = extractor,
+                displayTitle = displayTitle,
+                bpmOverride = null,
+                isOnlineSource = false
+            )
+        } catch (t: Throwable) {
+            ch.isLoading = false
+            statusMessage = "Could not decode local audio track: ${t.message ?: "unsupported file"}"
+            false
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    /**
+     * Decodes an already-downloaded temporary audio [sourceFile] (e.g., from an HTTPS audio preview
+     * or direct HTTPS stream URL) into the 48 kHz stereo mmap cache file.
+     */
+    fun loadTrackFromFile(
+        context: Context,
+        deck: MixerDeckId,
+        sourceFile: File,
+        displayTitle: String,
+        bpmOverride: Float? = null,
+        isOnlineSource: Boolean = true
+    ): Boolean {
+        val ch = channelFor(deck)
+        ch.isLoading = true
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(sourceFile.absolutePath)
+            decodeExtractorToDeck(
+                context = context,
+                deck = deck,
+                extractor = extractor,
+                displayTitle = displayTitle,
+                bpmOverride = bpmOverride,
+                isOnlineSource = isOnlineSource
+            )
+        } catch (t: Throwable) {
+            ch.isLoading = false
+            statusMessage = "Could not decode online audio stream: ${t.message ?: "unsupported format"}"
+            false
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    /**
+     * Securely downloads a validated public `https://` audio URL off the main thread into a bounded
+     * cache file, decodes it into the read-only mmap PCM backing, and deletes the compressed temp file.
+     */
+    fun loadTrackFromHttpsUrl(
+        context: Context,
+        deck: MixerDeckId,
+        rawUrl: String,
+        displayTitle: String,
+        bpmOverride: Float? = null
+    ): Boolean {
+        val ch = channelFor(deck)
+        val trimmedUrl = rawUrl.trim()
+        if (SongMixerOnlineClient.validateSafeHttpsUrl(trimmedUrl, resolveDns = false) == null) {
+            ch.isLoading = false
+            statusMessage = "Only public https:// audio URLs are permitted."
+            return false
+        }
+        if (!SongMixerOnlineClient.isNetworkConnected(context)) {
+            ch.isLoading = false
+            statusMessage = "Offline — load a local audio file or reconnect for online streams."
+            return false
+        }
+        ch.isLoading = true
+        val dir = cacheDir ?: File(context.cacheDir, "song_mixer_beta")
+        var downloaded: File? = null
+        return try {
+            downloaded = SongMixerOnlineClient.downloadAudioUrlToTempFile(context, trimmedUrl, dir)
+            if (downloaded == null) {
+                ch.isLoading = false
+                statusMessage = "Online audio download timed out, exceeded 20 MB, or was blocked."
+                false
+            } else {
+                loadTrackFromFile(
+                    context = context,
+                    deck = deck,
+                    sourceFile = downloaded,
+                    displayTitle = displayTitle,
+                    bpmOverride = bpmOverride,
+                    isOnlineSource = true
+                )
+            }
+        } finally {
+            runCatching { downloaded?.delete() }
+        }
+    }
+
+    private fun decodeExtractorToDeck(
+        context: Context,
+        deck: MixerDeckId,
+        extractor: MediaExtractor,
+        displayTitle: String,
+        bpmOverride: Float?,
+        isOnlineSource: Boolean
+    ): Boolean {
+        val ch = channelFor(deck)
+        val dir = cacheDir ?: File(context.cacheDir, "song_mixer_beta")
+        if (!dir.exists()) dir.mkdirs()
+        val tempFile = File(dir, "mixer_${deck.name.lowercase()}_${System.nanoTime()}.pcm")
+        var codec: MediaCodec? = null
+        try {
+            var audioTrackIdx = -1
+            var inputFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime.startsWith("audio/")) {
+                    audioTrackIdx = i
+                    inputFormat = fmt
+                    break
+                }
+            }
+            if (audioTrackIdx < 0 || inputFormat == null) {
+                ch.isLoading = false
+                statusMessage = "Unsupported audio track format."
+                return false
+            }
+            extractor.selectTrack(audioTrackIdx)
+            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: return false
+            val srcRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8000, 192000)
+            } else {
+                OUTPUT_SAMPLE_RATE
+            }
+            val srcChannels = if (inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+            } else {
+                2
+            }
+
+            codec = MediaCodec.createDecoderByType(mime).also {
+                it.configure(inputFormat, null, null, 0)
+                it.start()
+            }
+
+            val bufferInfo = MediaCodec.BufferInfo()
+            var inputEos = false
+            var outputEos = false
+            var actualRate = srcRate
+            var actualChannels = srcChannels
+            var outFramesWritten = 0
+            val maxFrames = OUTPUT_SAMPLE_RATE * MAX_TRACK_SECONDS
+
+            // Streaming onset envelope collector for BPM estimation (100 Hz = 10ms hop, capped at 90s = 9000 floats)
+            val maxOnsetFrames = 9000
+            val onsetEnergy = FloatArray(maxOnsetFrames)
+            var onsetCount = 0
+            var onsetAccum = 0.0f
+            var onsetSampleCounter = 0
+            val onsetHopFrames = OUTPUT_SAMPLE_RATE / ONSET_ENV_HZ // 480 frames = 10 ms
+
+            // Resampler state & small reusable byte write buffer (16 KB)
+            var resamplePhase = 0.0
+            var prevL = 0f
+            var prevR = 0f
+            val writeBuf = ByteArray(16384)
+            var writePos = 0
+
+            BufferedOutputStream(FileOutputStream(tempFile), 32768).use { fos ->
+                while (!outputEos && outFramesWritten < maxFrames) {
+                    if (!inputEos) {
+                        val inIdx = codec.dequeueInputBuffer(10_000L)
+                        if (inIdx >= 0) {
+                            val inBuf = codec.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                val sampleSize = extractor.readSampleData(inBuf, 0)
+                                if (sampleSize < 0) {
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    inputEos = true
+                                } else {
+                                    val pts = extractor.sampleTime
+                                    codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                                    extractor.advance()
+                                }
+                            }
+                        }
+                    }
+
+                    val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
+                    when {
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val outFmt = codec.outputFormat
+                            if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                actualRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8000, 192000)
+                            }
+                            if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                actualChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+                            }
+                        }
+                        outIdx >= 0 -> {
+                            val outBuf = codec.getOutputBuffer(outIdx)
+                            if (outBuf != null && bufferInfo.size > 0) {
+                                outBuf.position(bufferInfo.offset)
+                                outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                outBuf.order(ByteOrder.LITTLE_ENDIAN)
+                                val srcFrames = bufferInfo.size / (2 * actualChannels)
+                                val rateStep = actualRate.toDouble() / OUTPUT_SAMPLE_RATE.toDouble()
+
+                                var inFrame = 0
+                                while (inFrame < srcFrames && outFramesWritten < maxFrames) {
+                                    val byteOff = bufferInfo.offset + inFrame * actualChannels * 2
+                                    val curL = outBuf.getShort(byteOff) * INV_SHORT_MAX
+                                    val curR = if (actualChannels >= 2) {
+                                        outBuf.getShort(byteOff + 2) * INV_SHORT_MAX
+                                    } else {
+                                        curL
+                                    }
+
+                                    while (resamplePhase < 1.0 && outFramesWritten < maxFrames) {
+                                        val frac = resamplePhase.toFloat()
+                                        val outL = prevL + (curL - prevL) * frac
+                                        val outR = prevR + (curR - prevR) * frac
+                                        val sL = (outL.coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767)
+                                        val sR = (outR.coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767)
+                                        writeBuf[writePos++] = (sL and 0xFF).toByte()
+                                        writeBuf[writePos++] = ((sL shr 8) and 0xFF).toByte()
+                                        writeBuf[writePos++] = (sR and 0xFF).toByte()
+                                        writeBuf[writePos++] = ((sR shr 8) and 0xFF).toByte()
+                                        if (writePos >= writeBuf.size) {
+                                            fos.write(writeBuf, 0, writePos)
+                                            writePos = 0
+                                        }
+                                        outFramesWritten++
+
+                                        // Accumulate mono energy for local BPM onset detection
+                                        if (onsetCount < maxOnsetFrames) {
+                                            val mono = 0.5f * (outL + outR)
+                                            onsetAccum += mono * mono
+                                            onsetSampleCounter++
+                                            if (onsetSampleCounter >= onsetHopFrames) {
+                                                onsetEnergy[onsetCount++] = sqrt(onsetAccum / onsetHopFrames)
+                                                onsetAccum = 0f
+                                                onsetSampleCounter = 0
+                                            }
+                                        }
+                                        resamplePhase += rateStep
+                                    }
+                                    resamplePhase -= 1.0
+                                    prevL = curL
+                                    prevR = curR
+                                    inFrame++
+                                }
+                            }
+                            codec.releaseOutputBuffer(outIdx, false)
+                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                outputEos = true
+                            }
+                        }
+                    }
+                }
+                if (writePos > 0) {
+                    fos.write(writeBuf, 0, writePos)
+                }
+                fos.flush()
+            }
+
+            if (outFramesWritten <= 0) {
+                runCatching { tempFile.delete() }
+                ch.isLoading = false
+                statusMessage = "Audio file contained no decodable PCM frames."
+                return false
+            }
+
+            val validOverride = bpmOverride?.takeIf { it.isFinite() && it in 65f..185f }
+            val bpm = validOverride ?: estimateBpmFromOnsetEnvelope(onsetEnergy, onsetCount)
+            val fallbackLabel = if (isOnlineSource) "Online Track" else "Local Track"
+            val cleanTitle = displayTitle.substringBeforeLast('.').trim().take(48).ifBlank { fallbackLabel }
+            ch.attachMappedFile(tempFile, outFramesWritten, cleanTitle, bpm, isOnline = isOnlineSource)
+            val tag = if (isOnlineSource) "Online" else "Local"
+            statusMessage = "Loaded $tag \"$cleanTitle\" (${String.format(java.util.Locale.US, "%.1f", bpm)} BPM)"
+            return true
+        } catch (t: Throwable) {
+            runCatching { tempFile.delete() }
+            ch.isLoading = false
+            statusMessage = "Could not decode audio track: ${t.message ?: "unsupported file"}"
+            return false
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+        }
+    }
+
+    /**
+     * Loads a deterministic in-memory stereo PCM buffer for JVM unit tests (no Android MediaCodec needed).
+     */
+    fun loadTestPcm(deck: MixerDeckId, interleavedStereo: ShortArray, title: String = "Test Track", bpm: Float? = null) {
+        val resolvedBpm = bpm ?: estimateBpmFromStereoPcm(interleavedStereo)
+        channelFor(deck).attachTestPcmArray(interleavedStereo, title, resolvedBpm)
+    }
+
+    // --- Transport, Cue, Loop, Stem, EQ, Filter & Crossfader Controls ---
+
+    fun togglePlayPause(deck: MixerDeckId) {
+        val ch = channelFor(deck)
+        if (!ch.isLoaded) return
+        if (ch.isPlaying) {
+            ch.isPlaying = false
+            if (!deckA.isPlaying && !deckB.isPlaying) {
+                stopAudioPlaybackLoop()
+            }
+        } else {
+            if (ch.playheadFrame >= (ch.totalFrames - 1).coerceAtLeast(0)) {
+                ch.playheadFrame = 0.0
+            }
+            ch.isPlaying = true
+            ensureAudioPlaybackLoopStarted()
+        }
+    }
+
+    fun setPlayingForTest(deck: MixerDeckId, playing: Boolean) {
+        val ch = channelFor(deck)
+        if (!ch.isLoaded) return
+        ch.isPlaying = playing
+    }
+
+    fun seekToMs(deck: MixerDeckId, positionMs: Long) {
+        val ch = channelFor(deck)
+        if (!ch.isLoaded || ch.totalFrames <= 0) return
+        val targetFrame = ((positionMs.coerceAtLeast(0L) * OUTPUT_SAMPLE_RATE.toLong()) / 1000L)
+            .toDouble()
+            .coerceIn(0.0, (ch.totalFrames - 1).toDouble())
+        ch.playheadFrame = targetFrame
+    }
+
+    fun setDeckControlMode(deck: MixerDeckId, mode: DeckControlMode) {
+        channelFor(deck).controlMode = mode
+    }
+
+    fun setStemGain(deck: MixerDeckId, slot: StemSlot, gain: Float) {
+        val safe = sanitizeFinite(gain, 1.0f).coerceIn(0f, MAX_STEM_GAIN)
+        val ch = channelFor(deck)
+        when (slot) {
+            StemSlot.DRUMS -> ch.drumsGain = safe
+            StemSlot.HARMONICS -> ch.harmonicsGain = safe
+            StemSlot.VOCALS -> ch.vocalsGain = safe
+        }
+    }
+
+    fun toggleStemMute(deck: MixerDeckId, slot: StemSlot) {
+        val ch = channelFor(deck)
+        when (slot) {
+            StemSlot.DRUMS -> ch.drumsMuted = !ch.drumsMuted
+            StemSlot.HARMONICS -> ch.harmonicsMuted = !ch.harmonicsMuted
+            StemSlot.VOCALS -> ch.vocalsMuted = !ch.vocalsMuted
+        }
+    }
+
+    fun toggleStemSolo(deck: MixerDeckId, slot: StemSlot) {
+        val ch = channelFor(deck)
+        when (slot) {
+            StemSlot.DRUMS -> ch.drumsSolo = !ch.drumsSolo
+            StemSlot.HARMONICS -> ch.harmonicsSolo = !ch.harmonicsSolo
+            StemSlot.VOCALS -> ch.vocalsSolo = !ch.vocalsSolo
+        }
+    }
+
+    fun setMuteFxEchoEnabled(deck: MixerDeckId, enabled: Boolean) {
+        channelFor(deck).muteFxEchoEnabled = enabled
+    }
+
+    fun setClassicEqGain(deck: MixerDeckId, slot: EqSlot, gain: Float) {
+        val safe = sanitizeFinite(gain, 1.0f).coerceIn(0f, MAX_STEM_GAIN)
+        val ch = channelFor(deck)
+        when (slot) {
+            EqSlot.LOW -> ch.eqLowGain = safe
+            EqSlot.MID -> ch.eqMidGain = safe
+            EqSlot.HIGH -> ch.eqHighGain = safe
+        }
+    }
+
+    fun setFilterPosition(deck: MixerDeckId, position: Float) {
+        channelFor(deck).filterPosition = sanitizeFinite(position, 0f).coerceIn(-1f, 1f)
+    }
+
+    fun setTempoPercent(deck: MixerDeckId, percent: Float) {
+        val ch = channelFor(deck)
+        ch.tempoPercent = sanitizeFinite(percent, 0f).coerceIn(-MAX_TEMPO_PERCENT, MAX_TEMPO_PERCENT)
+        ch.isSynced = false
+    }
+
+    /**
+     * 1-tap BPM Sync: matches [targetDeck]'s effective BPM to the opposite deck's effective BPM
+     * (with smart half/double-time folding if closer to 1.0x) within `±16%`.
+     */
+    fun syncDeckBpm(targetDeck: MixerDeckId): Float {
+        val target = channelFor(targetDeck)
+        val master = channelFor(targetDeck.opposite())
+        val syncedPct = computeSyncTempoPercent(
+            targetBaseBpm = target.detectedBpm,
+            masterEffectiveBpm = master.effectiveBpm()
+        )
+        target.tempoPercent = syncedPct
+        target.isSynced = true
+        return syncedPct
+    }
+
+    /**
+     * Hot Cue pad tap: if slot is unset, stores current position; if set, jumps immediately to slot.
+     */
+    fun triggerHotCue(deck: MixerDeckId, slotIndex: Int) {
+        if (slotIndex !in 0..3) return
+        val ch = channelFor(deck)
+        if (!ch.isLoaded) return
+        val existing = ch.hotCuesMs[slotIndex]
+        if (existing < 0L) {
+            ch.hotCuesMs[slotIndex] = ch.positionMs()
+        } else {
+            seekToMs(deck, existing)
+        }
+    }
+
+    fun clearHotCue(deck: MixerDeckId, slotIndex: Int) {
+        if (slotIndex !in 0..3) return
+        channelFor(deck).hotCuesMs[slotIndex] = -1L
+    }
+
+    /**
+     * Auto-Loop toggle (`1`, `2`, `4`, `8` beats). Tapping the active beat length disables the loop.
+     */
+    fun toggleAutoLoop(deck: MixerDeckId, beats: Int) {
+        val ch = channelFor(deck)
+        if (!ch.isLoaded || beats !in intArrayOf(1, 2, 4, 8)) return
+        if (ch.activeLoopBeats == beats) {
+            ch.activeLoopBeats = 0
+            ch.loopStartFrame = 0.0
+            ch.loopEndFrame = 0.0
+            return
+        }
+        val framesPerBeat = (OUTPUT_SAMPLE_RATE.toDouble() * 60.0) / ch.detectedBpm.toDouble().coerceIn(65.0, 185.0)
+        val loopLenFrames = framesPerBeat * beats.toDouble()
+        val start = ch.playheadFrame.coerceIn(0.0, (ch.totalFrames - 1).coerceAtLeast(0).toDouble())
+        val end = (start + loopLenFrames).coerceAtMost(ch.totalFrames.toDouble())
+        if (end - start >= 512.0) {
+            ch.loopStartFrame = start
+            ch.loopEndFrame = end
+            ch.activeLoopBeats = beats
+        }
+    }
+
+    fun setCrossfader(value: Float) {
+        crossfader = sanitizeFinite(value, 0f).coerceIn(-1f, 1f)
+    }
+
+    fun setCrossfaderCurve(curve: CrossfaderCurve) {
+        crossfaderCurve = curve
+    }
+
+    fun setAutomixEnabled(enabled: Boolean) {
+        automixEnabled = enabled
+        if (!enabled) {
+            isAutomixing = false
+            automixTargetDeck = null
+            automixProgress = 0f
+            automixElapsedMs = 0f
+        }
+    }
+
+    fun configureAutomixFromSuggestion(curve: CrossfaderCurve, durationSec: Int) {
+        crossfaderCurve = curve
+        activeAutomixCurve = curve
+        activeAutomixDurationMs = (durationSec.coerceIn(4, 12) * 1000f)
+    }
+
+    /**
+     * Manually triggers an immediate smooth transition toward the opposite loaded deck.
+     */
+    fun triggerMixNow(startAudioLoop: Boolean = true): Boolean {
+        val target = when {
+            deckA.isPlaying && !deckB.isPlaying && deckB.isLoaded -> MixerDeckId.DECK_B
+            deckB.isPlaying && !deckA.isPlaying && deckA.isLoaded -> MixerDeckId.DECK_A
+            crossfader <= 0f && deckB.isLoaded -> MixerDeckId.DECK_B
+            crossfader > 0f && deckA.isLoaded -> MixerDeckId.DECK_A
+            else -> return false
+        }
+        startAutomixTransition(target, startAudioLoop)
+        return true
+    }
+
+    private fun startAutomixTransition(target: MixerDeckId, startAudioLoop: Boolean) {
+        val incoming = channelFor(target)
+        val outgoing = channelFor(target.opposite())
+        if (!incoming.isLoaded) return
+        if (outgoing.isLoaded && incoming.detectedBpm > 0f) {
+            syncDeckBpm(target)
+        }
+        if (incoming.playheadFrame >= (incoming.totalFrames - OUTPUT_SAMPLE_RATE).coerceAtLeast(0)) {
+            incoming.playheadFrame = 0.0
+        }
+        incoming.isPlaying = true
+        crossfaderCurve = activeAutomixCurve
+        automixStartCrossfader = crossfader
+        automixTargetDeck = target
+        automixElapsedMs = 0f
+        automixProgress = 0f
+        isAutomixing = true
+        statusMessage = if (target == MixerDeckId.DECK_B) {
+            "Automix AI transitioning to Deck B"
+        } else {
+            "Automix AI transitioning to Deck A"
+        }
+        if (startAudioLoop) {
+            ensureAudioPlaybackLoopStarted()
+        }
+    }
+
+    /**
+     * Advances the Automix AI state machine by [deltaMs] milliseconds.
+     * Strictly 0-allocation so it can run directly on the audio render thread or in unit tests.
+     */
+    fun stepAutomixZeroAlloc(deltaMs: Float, startAudioLoop: Boolean = false) {
+        val safeDelta = if (deltaMs.isFinite() && deltaMs > 0f) deltaMs else return
+        if (!isAutomixing) {
+            if (!automixEnabled) return
+            // Trigger automatically when the active playing deck enters its final 12 seconds
+            val aRemaining = deckA.durationMs() - deckA.positionMs()
+            val bRemaining = deckB.durationMs() - deckB.positionMs()
+            if (deckA.isPlaying && !deckB.isPlaying && deckB.isLoaded &&
+                deckA.durationMs() > AUTOMIX_OUTRO_TRIGGER_MS && aRemaining in 1L..AUTOMIX_OUTRO_TRIGGER_MS
+            ) {
+                startAutomixTransition(MixerDeckId.DECK_B, startAudioLoop)
+            } else if (deckB.isPlaying && !deckA.isPlaying && deckA.isLoaded &&
+                deckB.durationMs() > AUTOMIX_OUTRO_TRIGGER_MS && bRemaining in 1L..AUTOMIX_OUTRO_TRIGGER_MS
+            ) {
+                startAutomixTransition(MixerDeckId.DECK_A, startAudioLoop)
+            }
+            return
+        }
+
+        val target = automixTargetDeck ?: run {
+            isAutomixing = false
+            return
+        }
+        automixElapsedMs += safeDelta
+        val durationMs = activeAutomixDurationMs.coerceIn(4_000f, 12_000f)
+        val p = (automixElapsedMs / durationMs).coerceIn(0f, 1f)
+        automixProgress = p
+        val destCf = if (target == MixerDeckId.DECK_B) 1.0f else -1.0f
+        // Smooth S-curve crossfade progression
+        val eased = p * p * (3f - 2f * p)
+        crossfader = (automixStartCrossfader + (destCf - automixStartCrossfader) * eased).coerceIn(-1f, 1f)
+
+        if (p >= 1.0f) {
+            val outgoing = channelFor(target.opposite())
+            outgoing.isPlaying = false
+            isAutomixing = false
+            automixTargetDeck = null
+            automixElapsedMs = 0f
+        }
+    }
+
+    // --- Strictly 0-Byte Heap Allocation PCM Mixing Hot Path ---
+
+    /**
+     * Renders [frameCount] stereo frames (up to [BLOCK_FRAMES]) into [outInterleavedPcm]
+     * (length >= `frameCount * 2`) with **0 bytes of heap allocation**.
+     */
+    fun mixBlockZeroAlloc(outInterleavedPcm: ShortArray, frameCount: Int = BLOCK_FRAMES) {
+        val frames = frameCount.coerceIn(1, min(BLOCK_FRAMES, outInterleavedPcm.size / 2))
+        val blockDurationMs = (frames * 1000.0f) / OUTPUT_SAMPLE_RATE.toFloat()
+
+        stepAutomixZeroAlloc(blockDurationMs, startAudioLoop = false)
+
+        renderDeckBlockZeroAlloc(deckA, frames)
+        renderDeckBlockZeroAlloc(deckB, frames)
+
+        val effectiveCurve = if (isAutomixing) activeAutomixCurve else crossfaderCurve
+        computeCrossfaderGainsZeroAlloc(crossfader, effectiveCurve, cfGainsScratch)
+        val gainA = cfGainsScratch[0]
+        val gainB = cfGainsScratch[1]
+        val lowGainA = cfGainsScratch[2]
+        val lowGainB = cfGainsScratch[3]
+
+        val aLowL = deckA.blockLowL
+        val aLowR = deckA.blockLowR
+        val aRestL = deckA.blockRestL
+        val aRestR = deckA.blockRestR
+        val bLowL = deckB.blockLowL
+        val bLowR = deckB.blockLowR
+        val bRestL = deckB.blockRestL
+        val bRestR = deckB.blockRestR
+
+        var peak = 0f
+        var outIdx = 0
+        for (i in 0 until frames) {
+            val rawL = aLowL[i] * lowGainA + aRestL[i] * gainA + bLowL[i] * lowGainB + bRestL[i] * gainB
+            val rawR = aLowR[i] * lowGainA + aRestR[i] * gainA + bLowR[i] * lowGainB + bRestR[i] * gainB
+
+            val limL = softClipSample(rawL)
+            val limR = softClipSample(rawR)
+            val absL = abs(limL)
+            val absR = abs(limR)
+            if (absL > peak) peak = absL
+            if (absR > peak) peak = absR
+
+            outInterleavedPcm[outIdx++] = (limL * 32767.0f).toInt().coerceIn(-32768, 32767).toShort()
+            outInterleavedPcm[outIdx++] = (limR * 32767.0f).toInt().coerceIn(-32768, 32767).toShort()
+        }
+        masterPeakLevel = peak
+    }
+
+    private fun renderDeckBlockZeroAlloc(ch: DeckChannel, frames: Int) {
+        val dstLowL = ch.blockLowL
+        val dstLowR = ch.blockLowR
+        val dstRestL = ch.blockRestL
+        val dstRestR = ch.blockRestR
+
+        val canPlay = ch.isLoaded && ch.isPlaying && ch.totalFrames > 1 &&
+            (ch.testPcmArray != null || ch.mappedShortBuffer != null)
+
+        if (!canPlay) {
+            for (i in 0 until frames) {
+                dstLowL[i] = 0f
+                dstLowR[i] = 0f
+                dstRestL[i] = 0f
+                dstRestR[i] = 0f
+            }
+            ch.peakLevel = 0f
+            return
+        }
+
+        val total = ch.totalFrames
+        val rate = (1.0 + sanitizeFinite(ch.tempoPercent, 0f).coerceIn(-MAX_TEMPO_PERCENT, MAX_TEMPO_PERCENT) / 100.0)
+        val loopActive = ch.activeLoopBeats > 0 && ch.loopEndFrame > ch.loopStartFrame + 256.0
+        val loopStart = ch.loopStartFrame
+        val loopEnd = ch.loopEndFrame
+        val loopSpan = loopEnd - loopStart
+
+        val stemMode = ch.controlMode == DeckControlMode.STEMS
+        val targetDrums = ch.effectiveStemGain(StemSlot.DRUMS)
+        val targetHarm = ch.effectiveStemGain(StemSlot.HARMONICS)
+        val targetVocals = ch.effectiveStemGain(StemSlot.VOCALS)
+        val muteFxOn = ch.muteFxEchoEnabled
+
+        val eqLow = sanitizeFinite(ch.eqLowGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
+        val eqMid = sanitizeFinite(ch.eqMidGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
+        val eqHigh = sanitizeFinite(ch.eqHighGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
+
+        val sweepActive = ch.updateSweepFilterIfNeeded()
+        val lowSplit = ch.lowSplitFilter
+        val highSplit = ch.highSplitFilter
+        val sweep = ch.sweepFilter
+        val echoL = ch.echoBufferL
+        val echoR = ch.echoBufferR
+
+        var pos = ch.playheadFrame
+        var fEnv = ch.fastEnv
+        var sEnv = ch.slowEnv
+        var smD = ch.smoothDrumsGain
+        var smH = ch.smoothHarmonicsGain
+        var smV = ch.smoothVocalsGain
+        var echoIdx = ch.echoWriteIdx
+        var echoEnergy = ch.echoTailEnergy
+        var deckPeak = 0f
+
+        for (i in 0 until frames) {
+            if (loopActive && pos >= loopEnd) {
+                pos = loopStart + ((pos - loopStart) % loopSpan)
+            }
+            if (pos >= total - 1) {
+                ch.isPlaying = false
+                for (rem in i until frames) {
+                    dstLowL[rem] = 0f
+                    dstLowR[rem] = 0f
+                    dstRestL[rem] = 0f
+                    dstRestR[rem] = 0f
+                }
+                break
+            }
+
+            val i0 = pos.toInt()
+            val frac = (pos - i0).toFloat()
+            val s0L = ch.readSampleL(i0)
+            val s1L = ch.readSampleL(i0 + 1)
+            val s0R = ch.readSampleR(i0)
+            val s1R = ch.readSampleR(i0 + 1)
+
+            // Smooth 4-point cubic Hermite interpolation when interior frames are available
+            val inL: Float
+            val inR: Float
+            if (i0 > 0 && i0 + 2 < total) {
+                val sm1L = ch.readSampleL(i0 - 1)
+                val s2L = ch.readSampleL(i0 + 2)
+                val sm1R = ch.readSampleR(i0 - 1)
+                val s2R = ch.readSampleR(i0 + 2)
+                inL = cubicHermite(sm1L, s0L, s1L, s2L, frac)
+                inR = cubicHermite(sm1R, s0R, s1R, s2R, frac)
+            } else {
+                inL = s0L + (s1L - s0L) * frac
+                inR = s0R + (s1R - s0R) * frac
+            }
+            pos += rate
+
+            // 3-band crossover split
+            val lowL = lowSplit.processLeft(inL)
+            val lowR = lowSplit.processRight(inR)
+            val highL = highSplit.processLeft(inL)
+            val highR = highSplit.processRight(inR)
+            val midL = inL - lowL - highL
+            val midR = inR - lowR - highR
+
+            var outLowL: Float
+            var outLowR: Float
+            var outRestL: Float
+            var outRestR: Float
+
+            if (stemMode) {
+                // Smooth stem gain transitions (prevents clicks on mute/solo)
+                val prevD = smD
+                val prevH = smH
+                val prevV = smV
+                smD += (targetDrums - smD) * GAIN_SMOOTH_COEFF
+                smH += (targetHarm - smH) * GAIN_SMOOTH_COEFF
+                smV += (targetVocals - smV) * GAIN_SMOOTH_COEFF
+
+                // Fast/slow envelope tracker for drum transient focus
+                val energy = 0.5f * (abs(inL) + abs(inR))
+                fEnv += (energy - fEnv) * 0.045f
+                sEnv += (energy - sEnv) * 0.0025f
+                val transient = if (fEnv > sEnv && fEnv > 1e-4f) {
+                    ((fEnv - sEnv) / (fEnv + 1e-4f)).coerceIn(0f, 0.55f)
+                } else {
+                    0f
+                }
+                val remFactor = 1f - transient
+
+                val midM = 0.5f * (midL + midR)
+                val midS = 0.5f * (midL - midR)
+                val highM = 0.5f * (highL + highR)
+                val highS = 0.5f * (highL - highR)
+
+                val drumRestL = transient * (midL + highL)
+                val drumRestR = transient * (midR + highR)
+                val vocL = remFactor * (midM + 0.35f * highM)
+                val vocR = vocL
+                val harmL = remFactor * (midS + 0.65f * highM + highS)
+                val harmR = remFactor * (-midS + 0.65f * highM - highS)
+
+                outLowL = lowL * smD
+                outLowR = lowR * smD
+                outRestL = drumRestL * smD + vocL * smV + harmL * smH
+                outRestR = drumRestR * smD + vocR * smV + harmR * smH
+
+                // Smooth Mute FX echo tail when a stem is actively muting downward
+                if (muteFxOn) {
+                    var muteSendL = 0f
+                    var muteSendR = 0f
+                    val dropD = (prevD - targetDrums).coerceAtLeast(0f)
+                    val dropH = (prevH - targetHarm).coerceAtLeast(0f)
+                    val dropV = (prevV - targetVocals).coerceAtLeast(0f)
+                    if (dropD > 0.02f) {
+                        val s = dropD.coerceAtMost(0.6f)
+                        muteSendL += (lowL + drumRestL) * s
+                        muteSendR += (lowR + drumRestR) * s
+                    }
+                    if (dropH > 0.02f) {
+                        val s = dropH.coerceAtMost(0.6f)
+                        muteSendL += harmL * s
+                        muteSendR += harmR * s
+                    }
+                    if (dropV > 0.02f) {
+                        val s = dropV.coerceAtMost(0.6f)
+                        muteSendL += vocL * s
+                        muteSendR += vocR * s
+                    }
+                    val delayedL = echoL[echoIdx]
+                    val delayedR = echoR[echoIdx]
+                    val nextEchoL = muteSendL + delayedL * MUTE_FX_FEEDBACK
+                    val nextEchoR = muteSendR + delayedR * MUTE_FX_FEEDBACK
+                    echoL[echoIdx] = if (abs(nextEchoL) < 1e-6f) 0f else nextEchoL
+                    echoR[echoIdx] = if (abs(nextEchoR) < 1e-6f) 0f else nextEchoR
+                    echoIdx++
+                    if (echoIdx >= ECHO_DELAY_FRAMES) echoIdx = 0
+                    if (abs(delayedL) > 1e-5f || abs(delayedR) > 1e-5f) {
+                        outRestL += delayedL * 0.48f
+                        outRestR += delayedR * 0.48f
+                        echoEnergy = max(echoEnergy * 0.999f, abs(delayedL) + abs(delayedR))
+                    } else {
+                        echoEnergy *= 0.995f
+                    }
+                }
+            } else {
+                // Classic 3-Band DJ EQ mode (Low / Mid / High kill & boost)
+                outLowL = lowL * eqLow
+                outLowR = lowR * eqLow
+                outRestL = midL * eqMid + highL * eqHigh
+                outRestR = midR * eqMid + highR * eqHigh
+            }
+
+            if (sweepActive) {
+                val combinedL = outLowL + outRestL
+                val combinedR = outLowR + outRestR
+                val filtL = sweep.processLeft(combinedL)
+                val filtR = sweep.processRight(combinedR)
+                // Preserve low/rest ratio safely when filter is active
+                val lowShare = if (ch.filterPosition > 0.15f) 0.15f else 0.50f
+                outLowL = filtL * lowShare
+                outLowR = filtR * lowShare
+                outRestL = filtL * (1f - lowShare)
+                outRestR = filtR * (1f - lowShare)
+            }
+
+            dstLowL[i] = outLowL
+            dstLowR[i] = outLowR
+            dstRestL[i] = outRestL
+            dstRestR[i] = outRestR
+
+            val samplePeak = max(abs(outLowL + outRestL), abs(outLowR + outRestR))
+            if (samplePeak > deckPeak) deckPeak = samplePeak
+        }
+
+        ch.playheadFrame = pos
+        ch.fastEnv = fEnv
+        ch.slowEnv = sEnv
+        ch.smoothDrumsGain = smD
+        ch.smoothHarmonicsGain = smH
+        ch.smoothVocalsGain = smV
+        ch.echoWriteIdx = echoIdx
+        ch.echoTailEnergy = echoEnergy
+        ch.peakLevel = deckPeak.coerceIn(0f, 1f)
+    }
+
+    // --- AudioTrack Playback Thread Management ---
+
+    private fun ensureAudioPlaybackLoopStarted() {
+        synchronized(trackLock) {
+            if (isThreadRunning.get()) return
+            val minBuf = AudioTrack.getMinBufferSize(
+                OUTPUT_SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(BLOCK_FRAMES * 4)
+            val bufferBytes = max(minBuf, BLOCK_FRAMES * 4 * 4)
+
+            val track = runCatching {
+                AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(OUTPUT_SAMPLE_RATE)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .build()
+                    )
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(bufferBytes)
+                    .build()
+            }.getOrNull() ?: return
+
+            audioTrack = track
+            val sessionId = runCatching { track.audioSessionId }.getOrDefault(0)
+            activeAudioSessionId = sessionId
+            if (sessionId > 0) {
+                onAudioSessionChanged?.invoke(sessionId)
+            }
+
+            runCatching { track.play() }
+            isThreadRunning.set(true)
+            audioThread = Thread({
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                while (isThreadRunning.get()) {
+                    if (!deckA.isPlaying && !deckB.isPlaying) {
+                        break
+                    }
+                    mixBlockZeroAlloc(outputPcmBlock, BLOCK_FRAMES)
+                    val written = runCatching {
+                        track.write(outputPcmBlock, 0, BLOCK_FRAMES * 2, AudioTrack.WRITE_BLOCKING)
+                    }.getOrDefault(-1)
+                    if (written < 0) break
+                }
+                isThreadRunning.set(false)
+                synchronized(trackLock) {
+                    if (audioTrack === track) {
+                        releaseAudioTrackLocked()
+                    }
+                }
+            }, "StudioEq-SongMixerBeta").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun stopAudioPlaybackLoop() {
+        isThreadRunning.set(false)
+        val threadToJoin = synchronized(trackLock) {
+            val t = audioThread
+            audioThread = null
+            releaseAudioTrackLocked()
+            t
+        }
+        if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
+            runCatching { threadToJoin.join(350L) }
+        }
+    }
+
+    private fun releaseAudioTrackLocked() {
+        val track = audioTrack ?: return
+        audioTrack = null
+        runCatching { track.pause() }
+        runCatching { track.flush() }
+        runCatching { track.release() }
+        if (activeAudioSessionId != 0) {
+            activeAudioSessionId = 0
+            onAudioSessionChanged?.invoke(0)
+        }
+        masterPeakLevel = 0f
+    }
+
+    /**
+     * Releases idle resources under memory pressure without interrupting active playback.
+     */
+    fun onMemoryPressure(isPlayingAllowed: Boolean) {
+        if (!deckA.isPlaying && !deckB.isPlaying) {
+            stopAudioPlaybackLoop()
+            if (!isPlayingAllowed) {
+                deckA.releaseBacking(deleteFile = true)
+                deckB.releaseBacking(deleteFile = true)
+            }
+        }
+    }
+
+    /**
+     * Releases all `AudioTrack`, threads, mapped buffers, and temporary PCM cache files cleanly.
+     */
+    fun release() {
+        deckA.isPlaying = false
+        deckB.isPlaying = false
+        isAutomixing = false
+        automixTargetDeck = null
+        stopAudioPlaybackLoop()
+        deckA.releaseBacking(deleteFile = true)
+        deckB.releaseBacking(deleteFile = true)
+    }
+
+    companion object {
+        const val OUTPUT_SAMPLE_RATE = 48_000
+        const val BLOCK_FRAMES = 512
+        const val MAX_TRACK_SECONDS = 720 // 12-minute safety cap per deck
+        const val MAX_STEM_GAIN = 1.5f
+        const val MAX_TEMPO_PERCENT = 16.0f
+        const val FILTER_DEADZONE = 0.02f
+        const val CROSSOVER_LOW_HZ = 240.0f
+        const val CROSSOVER_HIGH_HZ = 3400.0f
+        const val ECHO_DELAY_FRAMES = 12_000 // 250 ms at 48 kHz
+        const val MUTE_FX_FEEDBACK = 0.42f
+        const val GAIN_SMOOTH_COEFF = 0.006f
+        const val ONSET_ENV_HZ = 100
+        const val AUTOMIX_OUTRO_TRIGGER_MS = 12_000L
+        const val AUTOMIX_DURATION_MS = 8_000.0f
+        private const val INV_SHORT_MAX = 1.0f / 32768.0f
+
+        fun sanitizeFinite(value: Float, fallback: Float): Float =
+            if (value.isFinite()) value else fallback
+
+        fun softClipSample(x: Float): Float {
+            if (!x.isFinite()) return 0f
+            val ax = abs(x)
+            if (ax <= 0.85f) return x
+            val excess = ax - 0.85f
+            val shaped = 0.85f + (excess / (1.0f + excess * 6.5f)) * 0.14f
+            val clamped = shaped.coerceAtMost(0.99f)
+            return if (x >= 0f) clamped else -clamped
+        }
+
+        private fun cubicHermite(ym1: Float, y0: Float, y1: Float, y2: Float, t: Float): Float {
+            val c0 = y0
+            val c1 = 0.5f * (y1 - ym1)
+            val c2 = ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2
+            val c3 = 0.5f * (y2 - ym1) + 1.5f * (y0 - y1)
+            return ((c3 * t + c2) * t + c1) * t + c0
+        }
+
+        /**
+         * Computes crossfader gains `[gainA, gainB, lowGainA, lowGainB]` into [out4] with 0 allocations.
+         */
+        fun computeCrossfaderGainsZeroAlloc(
+            crossfader: Float,
+            curve: CrossfaderCurve,
+            out4: FloatArray
+        ) {
+            val cf = sanitizeFinite(crossfader, 0f).coerceIn(-1f, 1f)
+            val t = (cf + 1.0f) * 0.5f // 0.0 = full A, 1.0 = full B
+            when (curve) {
+                CrossfaderCurve.CONSTANT_POWER -> {
+                    val angle = t.toDouble() * (PI * 0.5)
+                    val gA = cos(angle).toFloat().coerceIn(0f, 1f)
+                    val gB = sin(angle).toFloat().coerceIn(0f, 1f)
+                    out4[0] = gA
+                    out4[1] = gB
+                    out4[2] = gA
+                    out4[3] = gB
+                }
+                CrossfaderCurve.FAST_CUT -> {
+                    val gA = if (t <= 0.85f) 1.0f else ((1.0f - t) / 0.15f).coerceIn(0f, 1f)
+                    val gB = if (t >= 0.15f) 1.0f else (t / 0.15f).coerceIn(0f, 1f)
+                    out4[0] = gA
+                    out4[1] = gB
+                    out4[2] = gA
+                    out4[3] = gB
+                }
+                CrossfaderCurve.BASS_SWAP -> {
+                    // Mid/High: constant power across full travel
+                    val angle = t.toDouble() * (PI * 0.5)
+                    val midA = cos(angle).toFloat().coerceIn(0f, 1f)
+                    val midB = sin(angle).toFloat().coerceIn(0f, 1f)
+                    // Low-end: clean swap around center so both basslines never clash
+                    val lowA = when {
+                        t <= 0.42f -> 1.0f
+                        t >= 0.54f -> 0.0f
+                        else -> {
+                            val u = (t - 0.42f) / 0.12f
+                            (1.0f - (u * u * (3f - 2f * u))).coerceIn(0f, 1f)
+                        }
+                    }
+                    val lowB = when {
+                        t <= 0.46f -> 0.0f
+                        t >= 0.58f -> 1.0f
+                        else -> {
+                            val u = (t - 0.46f) / 0.12f
+                            (u * u * (3f - 2f * u)).coerceIn(0f, 1f)
+                        }
+                    }
+                    out4[0] = midA
+                    out4[1] = midB
+                    out4[2] = lowA
+                    out4[3] = lowB
+                }
+            }
+        }
+
+        /**
+         * Computes the tempo percent adjustment (`-16%..+16%`) to match [targetBaseBpm] to [masterEffectiveBpm],
+         * folding half-time or double-time tempos when closer to 1.0x.
+         */
+        fun computeSyncTempoPercent(targetBaseBpm: Float, masterEffectiveBpm: Float): Float {
+            val base = sanitizeFinite(targetBaseBpm, 120f).coerceIn(50f, 220f)
+            val master = sanitizeFinite(masterEffectiveBpm, 120f).coerceIn(50f, 220f)
+            val rDirect = master / base
+            val rHalf = (master * 0.5f) / base
+            val rDouble = (master * 2.0f) / base
+            var best = rDirect
+            if (abs(rHalf - 1.0f) < abs(best - 1.0f)) best = rHalf
+            if (abs(rDouble - 1.0f) < abs(best - 1.0f)) best = rDouble
+            return ((best - 1.0f) * 100.0f).coerceIn(-MAX_TEMPO_PERCENT, MAX_TEMPO_PERCENT)
+        }
+
+        /**
+         * Local onset-based BPM estimator using lag autocorrelation across 70..175 BPM.
+         */
+        fun estimateBpmFromOnsetEnvelope(energy: FloatArray, count: Int): Float {
+            if (count < 250) return 120.0f
+            val onset = FloatArray(count)
+            var mean = 0f
+            for (i in 1 until count) {
+                val diff = energy[i] - energy[i - 1]
+                if (diff > 0f) {
+                    onset[i] = diff
+                    mean += diff
+                }
+            }
+            if (mean <= 1e-5f) return 120.0f
+            mean /= count
+
+            val minLag = (ONSET_ENV_HZ * 60.0 / 175.0).roundToInt().coerceAtLeast(25)
+            val maxLag = (ONSET_ENV_HZ * 60.0 / 70.0).roundToInt().coerceAtMost(count / 2)
+            if (maxLag <= minLag) return 120.0f
+
+            var bestLag = (ONSET_ENV_HZ * 60.0 / 120.0).roundToInt()
+            var bestScore = -1.0
+            for (lag in minLag..maxLag) {
+                var corr = 0.0
+                val n = count - lag
+                for (i in 0 until n) {
+                    val a = onset[i] - mean
+                    val b = onset[i + lag] - mean
+                    corr += (a * b).toDouble()
+                }
+                corr /= n.toDouble()
+                // Gentle perceptual tempo prior centered around 120 BPM (avoids sub-harmonic bias)
+                val bpmCandidate = (ONSET_ENV_HZ * 60.0) / lag.toDouble()
+                val prior = exp(-0.5 * ((ln(bpmCandidate / 120.0) / 0.42).pow(2.0)))
+                val score = corr * (0.75 + 0.25 * prior)
+                if (score > bestScore) {
+                    bestScore = score
+                    bestLag = lag
+                }
+            }
+            val estimated = ((ONSET_ENV_HZ * 60.0) / bestLag.toDouble()).toFloat()
+            return if (estimated.isFinite()) estimated.coerceIn(70f, 175f) else 120.0f
+        }
+
+        fun estimateBpmFromStereoPcm(interleavedStereo: ShortArray, sampleRate: Int = OUTPUT_SAMPLE_RATE): Float {
+            val totalFrames = interleavedStereo.size / 2
+            val hop = (sampleRate / ONSET_ENV_HZ).coerceAtLeast(1)
+            val envCount = (totalFrames / hop).coerceAtMost(9000)
+            if (envCount < 250) return 120.0f
+            val env = FloatArray(envCount)
+            for (e in 0 until envCount) {
+                var sumSq = 0f
+                val startFrame = e * hop
+                for (k in 0 until hop) {
+                    val idx = (startFrame + k) shl 1
+                    val mono = 0.5f * (interleavedStereo[idx] + interleavedStereo[idx + 1]) * INV_SHORT_MAX
+                    sumSq += mono * mono
+                }
+                env[e] = sqrt(sumSq / hop)
+            }
+            return estimateBpmFromOnsetEnvelope(env, envCount)
+        }
+    }
+}

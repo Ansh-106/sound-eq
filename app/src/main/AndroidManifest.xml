@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Local offline audio, foreground service, and Bluetooth permissions (NO INTERNET, NO WAKE_LOCK) -->
+    <!-- Audio, foreground service, Bluetooth, and optional Song Mixer (Beta) online HTTPS permissions (NO WAKE_LOCK, NO BIND_NOTIFICATION_LISTENER_SERVICE) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
