@@ -9,16 +9,13 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.RestartAlt
@@ -26,7 +23,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -56,8 +52,9 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
- * Mode 1: Live DJ FX Console routed non-destructively through Studio EQ's hardware
- * `DynamicsProcessing` engine — works live over Spotify, YouTube, YouTube Music, or any playing app.
+ * Mode 1: Single-screen 50/50 Live DJ FX Console routed non-destructively through Studio EQ's
+ * hardware `DynamicsProcessing` engine — works live over Spotify, YouTube, YouTube Music, or any
+ * playing app with zero vertical scrolling in landscape.
  */
 @Composable
 internal fun LiveDjFxConsoleSection(
@@ -80,13 +77,13 @@ internal fun LiveDjFxConsoleSection(
             modifier = modifier
                 .fillMaxSize()
                 .testTag("live_dj_fx_console"),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 LiveFxBannerAndResetCard(
                     fx = fx,
@@ -95,14 +92,15 @@ internal fun LiveDjFxConsoleSection(
                 LiveMasterFilterSweepCard(
                     filterSweep = fx.filterSweep,
                     onSetFilterSweep = onSetFilterSweep,
-                    onResetFilterSweep = onResetFilterSweep
+                    onResetFilterSweep = onResetFilterSweep,
+                    modifier = Modifier.weight(1f)
                 )
             }
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 LiveThreeBandKillCard(
                     fx = fx,
@@ -111,7 +109,8 @@ internal fun LiveDjFxConsoleSection(
                     onToggleKillHigh = onToggleKillHigh,
                     onSetMomentaryKillLow = onSetMomentaryKillLow,
                     onSetMomentaryKillMid = onSetMomentaryKillMid,
-                    onSetMomentaryKillHigh = onSetMomentaryKillHigh
+                    onSetMomentaryKillHigh = onSetMomentaryKillHigh,
+                    modifier = Modifier.weight(1f)
                 )
                 LiveStemIsolatorCard(
                     selectedFocus = fx.stemFocus,
@@ -120,43 +119,31 @@ internal fun LiveDjFxConsoleSection(
             }
         }
     } else {
-        LazyColumn(
+        Column(
             modifier = modifier
                 .fillMaxSize()
                 .testTag("live_dj_fx_console"),
-            contentPadding = PaddingValues(bottom = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            item(key = "live_fx_banner") {
-                LiveFxBannerAndResetCard(
-                    fx = fx,
-                    onResetAllFx = onResetAllFx
-                )
-            }
-            item(key = "live_fx_filter") {
-                LiveMasterFilterSweepCard(
-                    filterSweep = fx.filterSweep,
-                    onSetFilterSweep = onSetFilterSweep,
-                    onResetFilterSweep = onResetFilterSweep
-                )
-            }
-            item(key = "live_fx_kills") {
-                LiveThreeBandKillCard(
-                    fx = fx,
-                    onToggleKillLow = onToggleKillLow,
-                    onToggleKillMid = onToggleKillMid,
-                    onToggleKillHigh = onToggleKillHigh,
-                    onSetMomentaryKillLow = onSetMomentaryKillLow,
-                    onSetMomentaryKillMid = onSetMomentaryKillMid,
-                    onSetMomentaryKillHigh = onSetMomentaryKillHigh
-                )
-            }
-            item(key = "live_fx_stems") {
-                LiveStemIsolatorCard(
-                    selectedFocus = fx.stemFocus,
-                    onSelectFocus = onSelectStemFocus
-                )
-            }
+            LiveFxBannerAndResetCard(fx = fx, onResetAllFx = onResetAllFx)
+            LiveMasterFilterSweepCard(
+                filterSweep = fx.filterSweep,
+                onSetFilterSweep = onSetFilterSweep,
+                onResetFilterSweep = onResetFilterSweep
+            )
+            LiveThreeBandKillCard(
+                fx = fx,
+                onToggleKillLow = onToggleKillLow,
+                onToggleKillMid = onToggleKillMid,
+                onToggleKillHigh = onToggleKillHigh,
+                onSetMomentaryKillLow = onSetMomentaryKillLow,
+                onSetMomentaryKillMid = onSetMomentaryKillMid,
+                onSetMomentaryKillHigh = onSetMomentaryKillHigh
+            )
+            LiveStemIsolatorCard(
+                selectedFocus = fx.stemFocus,
+                onSelectFocus = onSelectStemFocus
+            )
         }
     }
 }
@@ -169,7 +156,7 @@ private fun LiveFxBannerAndResetCard(
     val studioColors = LocalStudioColors.current
     Surface(
         color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(12.dp),
         border = BorderStroke(
             0.5.dp,
             if (fx.isActive) studioColors.liveEmerald else studioColors.cardBorder
@@ -179,33 +166,35 @@ private fun LiveFxBannerAndResetCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Icon(
                 imageVector = Icons.Filled.GraphicEq,
                 contentDescription = null,
                 tint = if (fx.isActive) studioColors.liveEmerald else MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(22.dp)
+                modifier = Modifier.size(20.dp)
             )
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                verticalArrangement = Arrangement.spacedBy(1.dp)
             ) {
                 Text(
-                    text = if (fx.isActive) "LIVE DJ FX ENGAGED" else "LIVE SYSTEM AUDIO READY",
+                    text = if (fx.isActive) "LIVE DJ FX ENGAGED" else "SPOTIFY / YT / SYSTEM AUDIO",
                     style = MaterialTheme.typography.labelMedium.copy(
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold
                     ),
-                    color = if (fx.isActive) studioColors.liveEmerald else MaterialTheme.colorScheme.onSurface
+                    color = if (fx.isActive) studioColors.liveEmerald else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = stringResource(R.string.mixer_live_fx_banner),
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -215,7 +204,7 @@ private fun LiveFxBannerAndResetCard(
                     containerColor = if (fx.isActive) studioColors.bypassAmber else MaterialTheme.colorScheme.surfaceVariant,
                     contentColor = if (fx.isActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
                 ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
                     .testTag("live_fx_reset_button")
@@ -228,7 +217,7 @@ private fun LiveFxBannerAndResetCard(
                 Spacer(modifier = Modifier.width(4.dp))
                 Text(
                     text = stringResource(R.string.mixer_live_reset_fx),
-                    style = MaterialTheme.typography.labelMedium
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
                 )
             }
         }
@@ -239,7 +228,8 @@ private fun LiveFxBannerAndResetCard(
 private fun LiveMasterFilterSweepCard(
     filterSweep: Float,
     onSetFilterSweep: (Float) -> Unit,
-    onResetFilterSweep: () -> Unit
+    onResetFilterSweep: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val studioColors = LocalStudioColors.current
     val safeSweep = if (filterSweep.isFinite()) filterSweep.coerceIn(-1f, 1f) else 0f
@@ -248,17 +238,17 @@ private fun LiveMasterFilterSweepCard(
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(12.dp),
         border = BorderStroke(0.5.dp, if (isActive) studioColors.bypassAmber else studioColors.cardBorder),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .testTag("live_fx_filter_card")
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxSize()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -326,7 +316,8 @@ private fun LiveMasterFilterSweepCard(
                     label = {
                         Text(
                             text = "LPF 55%",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            maxLines = 1
                         )
                     },
                     modifier = Modifier
@@ -339,7 +330,8 @@ private fun LiveMasterFilterSweepCard(
                     label = {
                         Text(
                             text = "CENTER 0.0",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            maxLines = 1
                         )
                     },
                     modifier = Modifier
@@ -352,7 +344,8 @@ private fun LiveMasterFilterSweepCard(
                     label = {
                         Text(
                             text = "HPF 55%",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            maxLines = 1
                         )
                     },
                     modifier = Modifier
@@ -372,22 +365,23 @@ private fun LiveThreeBandKillCard(
     onToggleKillHigh: () -> Unit,
     onSetMomentaryKillLow: (Boolean) -> Unit,
     onSetMomentaryKillMid: (Boolean) -> Unit,
-    onSetMomentaryKillHigh: (Boolean) -> Unit
+    onSetMomentaryKillHigh: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val studioColors = LocalStudioColors.current
     Surface(
         color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(12.dp),
         border = BorderStroke(0.5.dp, studioColors.cardBorder),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .testTag("live_fx_kills_card")
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxSize()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -403,19 +397,20 @@ private fun LiveThreeBandKillCard(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "TAP = LATCH • HOLD = MOMENTARY",
+                    text = "TAP LATCH • HOLD PAD",
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 KillBandColumn(
                     label = "LOW",
-                    rangeHint = "< 220 Hz",
                     latched = fx.killLowLatched,
                     momentary = fx.killLowMomentary,
                     tapTag = "live_fx_kill_low_tap",
@@ -426,7 +421,6 @@ private fun LiveThreeBandKillCard(
                 )
                 KillBandColumn(
                     label = "MID",
-                    rangeHint = "360–2.8k",
                     latched = fx.killMidLatched,
                     momentary = fx.killMidMomentary,
                     tapTag = "live_fx_kill_mid_tap",
@@ -437,7 +431,6 @@ private fun LiveThreeBandKillCard(
                 )
                 KillBandColumn(
                     label = "HIGH",
-                    rangeHint = "> 5.5 kHz",
                     latched = fx.killHighLatched,
                     momentary = fx.killHighMomentary,
                     tapTag = "live_fx_kill_high_tap",
@@ -454,7 +447,6 @@ private fun LiveThreeBandKillCard(
 @Composable
 private fun KillBandColumn(
     label: String,
-    rangeHint: String,
     latched: Boolean,
     momentary: Boolean,
     tapTag: String,
@@ -466,8 +458,8 @@ private fun KillBandColumn(
     val studioColors = LocalStudioColors.current
     val killed = latched || momentary
     Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        modifier = modifier.fillMaxHeight(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         OutlinedButton(
             onClick = onToggleLatch,
@@ -480,32 +472,24 @@ private fun KillBandColumn(
                 else MaterialTheme.colorScheme.surfaceVariant,
                 contentColor = if (killed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
             ),
-            shape = RoundedCornerShape(10.dp),
-            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+            shape = RoundedCornerShape(8.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .defaultMinSize(minHeight = 52.dp)
+                .weight(1f)
+                .defaultMinSize(minHeight = 48.dp)
                 .testTag(tapTag)
         ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = if (killed) "$label KILLED" else "KILL $label",
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    maxLines = 1
-                )
-                Text(
-                    text = rangeHint,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = if (killed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
-                )
-            }
+            Text(
+                text = if (killed) "$label CUT" else "KILL $label",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                ),
+                maxLines = 1
+            )
         }
 
-        // Momentary Hold-to-Kill Hardware Pad (restores instantaneously on release)
         Surface(
             color = if (momentary) MaterialTheme.colorScheme.error.copy(alpha = 0.28f)
             else MaterialTheme.colorScheme.surfaceVariant,
@@ -533,9 +517,7 @@ private fun KillBandColumn(
                 .testTag(holdTag)
         ) {
             Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 10.dp, horizontal = 4.dp),
+                modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -559,7 +541,7 @@ private fun LiveStemIsolatorCard(
     val studioColors = LocalStudioColors.current
     Surface(
         color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(12.dp),
         border = BorderStroke(
             0.5.dp,
             if (selectedFocus != LiveStemFocus.FULL) MaterialTheme.colorScheme.primary else studioColors.cardBorder
@@ -571,8 +553,8 @@ private fun LiveStemIsolatorCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -588,10 +570,11 @@ private fun LiveStemIsolatorCard(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = selectedFocus.label.uppercase(Locale.US),
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = if (selectedFocus != LiveStemFocus.FULL) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurfaceVariant
+                    text = selectedFocus.shortHint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
@@ -623,14 +606,6 @@ private fun LiveStemIsolatorCard(
                     )
                 }
             }
-
-            HorizontalDivider(thickness = 0.5.dp, color = studioColors.cardBorder)
-
-            Text(
-                text = selectedFocus.shortHint,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }

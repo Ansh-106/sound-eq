@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.data.AudiusSearchClient
 import com.example.dsp.HardwareDspController
 import com.example.dsp.SongMixerBetaEngine
 import com.example.model.AudioTarget
@@ -479,5 +480,172 @@ class SongMixerBetaEngineTest {
             assertEquals("Post-reset L[$i] must match baseline", baseL[i], afterResetL[i], 0.001f)
             assertEquals("Post-reset R[$i] must match baseline", baseR[i], afterResetR[i], 0.001f)
         }
+    }
+
+    @Test
+    fun audiusSearchClient_parsesDiscoveryAndTrackJson_handlesMalformedEmptyAndUnsafeUrls() {
+        // 1. Discovery node JSON parsing filters out unsafe schemes & private/loopback hosts
+        val discoveryJson = """
+            {
+              "data": [
+                "http://insecure-node.audius.co",
+                "https://127.0.0.1/evil",
+                "https://discoveryprovider2.audius.co/",
+                "https://dn1.monophonic.digital"
+              ]
+            }
+        """.trimIndent()
+        val hosts = AudiusSearchClient.parseDiscoveryHostsJson(discoveryJson)
+        assertEquals(2, hosts.size)
+        assertEquals("https://discoveryprovider2.audius.co", hosts[0])
+        assertEquals("https://dn1.monophonic.digital", hosts[1])
+
+        // 2. Track search JSON parsing extracts id, title, user.name, duration, valid BPM, and stream URL
+        val tracksJson = """
+            {
+              "data": [
+                {
+                  "id": "D7KyD",
+                  "title": "Midnight Horizon",
+                  "duration": 214,
+                  "bpm": 126.5,
+                  "user": { "name": "Nova Pulse" }
+                },
+                {
+                  "id": "x9_Track-2",
+                  "title": "Out Of Range Bpm",
+                  "duration": 180,
+                  "bpm": 999.0,
+                  "user": { "name": "" }
+                },
+                {
+                  "id": "../bad-path",
+                  "title": "Should Be Dropped",
+                  "duration": 120,
+                  "user": { "name": "Bad" }
+                }
+              ]
+            }
+        """.trimIndent()
+        val tracks = AudiusSearchClient.parseSearchTracksJson(tracksJson, hosts[0])
+        assertEquals(2, tracks.size)
+        assertEquals("D7KyD", tracks[0].id)
+        assertEquals("Midnight Horizon", tracks[0].title)
+        assertEquals("Nova Pulse", tracks[0].artist)
+        assertEquals(214, tracks[0].durationSec)
+        assertEquals(126.5f, tracks[0].bpm ?: -1f, 0.01f)
+        assertEquals(
+            "https://discoveryprovider2.audius.co/v1/tracks/D7KyD/stream?app_name=StudioEQ",
+            tracks[0].streamUrl
+        )
+        // Out-of-range BPM sanitizes to null and blank artist gets fallback label
+        assertNull(tracks[1].bpm)
+        assertEquals("Audius Artist", tracks[1].artist)
+
+        // 3. Empty, null, truncated, and malformed JSON fail gracefully with empty lists
+        assertTrue(AudiusSearchClient.parseSearchTracksJson(null).isEmpty())
+        assertTrue(AudiusSearchClient.parseSearchTracksJson("").isEmpty())
+        assertTrue(AudiusSearchClient.parseSearchTracksJson("   ").isEmpty())
+        assertTrue(AudiusSearchClient.parseSearchTracksJson("{}").isEmpty())
+        assertTrue(AudiusSearchClient.parseSearchTracksJson("{\"data\": [{\"id\":").isEmpty())
+        assertTrue(AudiusSearchClient.parseSearchTracksJson("not valid json").isEmpty())
+        assertTrue(AudiusSearchClient.parseDiscoveryHostsJson("not json").isEmpty())
+
+        // 4. Stream URL builder & SSRF/scheme guard
+        assertEquals(
+            "https://discoveryprovider.audius.co/v1/tracks/abc123/stream?app_name=StudioEQ",
+            AudiusSearchClient.buildStreamUrl("abc123", "http://bad-host.example")
+        )
+        assertEquals("", AudiusSearchClient.buildStreamUrl("../etc/passwd"))
+        val blockedUrls = listOf(
+            "http://discoveryprovider.audius.co/v1/tracks/1/stream",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://user:pass@discoveryprovider.audius.co/v1/tracks/1/stream",
+            "https://localhost/stream",
+            "https://127.0.0.1/stream",
+            "https://10.0.0.8/stream",
+            "https://192.168.1.5/stream",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/stream"
+        )
+        for (url in blockedUrls) {
+            assertNull("Unsafe URL must be blocked: $url", AudiusSearchClient.validateSafeHttpsUrl(url))
+        }
+    }
+
+    @Test
+    fun turntableDiscPhysicsAndPlatterHooks_velocityBrakeScrubAndClamping() {
+        // 33.3 RPM base velocity = 200 deg/sec
+        assertEquals(
+            200.0f,
+            SongMixerBetaEngine.computeDiscAngularVelocityDegPerSec(tempoPercent = 0f, pitchBendPercent = 0f, brakeFactor = 1f),
+            0.05f
+        )
+        // Tempo scaling (+16% = 232 deg/sec, -16% = 168 deg/sec)
+        assertEquals(
+            232.0f,
+            SongMixerBetaEngine.computeDiscAngularVelocityDegPerSec(tempoPercent = 16f, pitchBendPercent = 0f, brakeFactor = 1f),
+            0.05f
+        )
+        assertEquals(
+            168.0f,
+            SongMixerBetaEngine.computeDiscAngularVelocityDegPerSec(tempoPercent = -16f, pitchBendPercent = 0f, brakeFactor = 1f),
+            0.05f
+        )
+        // Extreme / NaN / Infinity inputs stay strictly finite and clamped
+        val clampedHigh = SongMixerBetaEngine.computeDiscAngularVelocityDegPerSec(
+            tempoPercent = 999f,
+            pitchBendPercent = 999f,
+            brakeFactor = 5f
+        )
+        assertTrue("Velocity must clamp <= 250 deg/s, got $clampedHigh", clampedHigh in 200f..250f)
+        val nanVel = SongMixerBetaEngine.computeDiscAngularVelocityDegPerSec(
+            tempoPercent = Float.NaN,
+            pitchBendPercent = Float.POSITIVE_INFINITY,
+            brakeFactor = Float.NaN
+        )
+        assertEquals(0f, nanVel, 0.001f)
+
+        // Vinyl-brake deceleration ramp from 1.0 -> 0.0 when braked, and recovery 0.0 -> 1.0 on release
+        var brake = 1.0f
+        repeat(20) {
+            brake = SongMixerBetaEngine.stepVinylBrakeFactor(brake, isBraking = true, isPlaying = true, dtSec = 0.016f)
+        }
+        assertEquals("Vinyl brake must decelerate smoothly to rest", 0.0f, brake, 0.001f)
+        repeat(20) {
+            brake = SongMixerBetaEngine.stepVinylBrakeFactor(brake, isBraking = false, isPlaying = true, dtSec = 0.016f)
+        }
+        assertEquals("Vinyl brake release must recover smoothly to 1.0", 1.0f, brake, 0.001f)
+
+        // Engine platter hooks: pitch-bend clamping, relative scrub bounds, and vinyl-brake freeze
+        val engine = SongMixerBetaEngine()
+        val track = synthToneStereoPcm(freqHz = 440f, durationSeconds = 10.0f)
+        engine.loadTestPcm(MixerDeckId.DECK_A, track, "Platter Test", bpm = 124f)
+        engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+
+        engine.nudgePitchBend(MixerDeckId.DECK_A, 99f)
+        assertEquals(SongMixerBetaEngine.MAX_PITCH_BEND_PERCENT, engine.snapshotState().deckA.pitchBendPercent, 0.001f)
+        engine.nudgePitchBend(MixerDeckId.DECK_A, Float.NaN)
+        assertEquals(0f, engine.snapshotState().deckA.pitchBendPercent, 0.001f)
+
+        engine.seekToMs(MixerDeckId.DECK_A, 3000L)
+        engine.scrubRelativeMs(MixerDeckId.DECK_A, 500L)
+        assertEquals(3500L, engine.snapshotState().deckA.positionMs)
+        engine.scrubRelativeMs(MixerDeckId.DECK_A, -50_000L)
+        assertEquals(0L, engine.snapshotState().deckA.positionMs)
+
+        // Engaging vinyl brake stops playhead advancement after deceleration
+        engine.setVinylBrake(MixerDeckId.DECK_A, true)
+        val out = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+        repeat(30) { engine.mixBlockZeroAlloc(out) }
+        val posStopped1 = engine.deckA.playheadFrame
+        repeat(5) { engine.mixBlockZeroAlloc(out) }
+        val posStopped2 = engine.deckA.playheadFrame
+        assertEquals("Playhead must stay frozen while vinyl brake is held", posStopped1, posStopped2, 0.001)
+        engine.setVinylBrake(MixerDeckId.DECK_A, false)
+        repeat(10) { engine.mixBlockZeroAlloc(out) }
+        assertTrue("Playhead must resume advancing after releasing vinyl brake", engine.deckA.playheadFrame > posStopped2 + 100.0)
+        engine.release()
     }
 }

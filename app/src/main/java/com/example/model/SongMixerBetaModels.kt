@@ -1,14 +1,15 @@
 package com.example.model
 
 import androidx.compose.runtime.Immutable
+import com.example.data.AudiusTrack
 
 enum class HybridMixerMode(val id: String, val label: String) {
-    LIVE_FX("live_fx", "LIVE FX (SPOTIFY / YT)"),
-    DUAL_DECK("dual_deck", "DUAL DECK (LOCAL)");
+    LIVE_FX("live_fx", "LIVE FX"),
+    DUAL_DECK("dual_deck", "DUAL DECK");
 
     companion object {
         fun fromId(id: String?): HybridMixerMode =
-            entries.firstOrNull { it.id == id } ?: LIVE_FX
+            entries.firstOrNull { it.id == id } ?: DUAL_DECK
     }
 }
 
@@ -48,8 +49,8 @@ data class LiveDjFxState(
 }
 
 enum class MixerDeckId(val label: String, val shortLabel: String) {
-    DECK_A("Deck A", "A"),
-    DECK_B("Deck B", "B");
+    DECK_A("Deck 1", "1"),
+    DECK_B("Deck 2", "2");
 
     fun opposite(): MixerDeckId = if (this == DECK_A) DECK_B else DECK_A
 }
@@ -66,7 +67,7 @@ enum class DeckControlMode(val id: String, val label: String) {
 
 enum class CrossfaderCurve(val id: String, val label: String) {
     CONSTANT_POWER("power", "Smooth"),
-    FAST_CUT("cut", "Fast Cut"),
+    FAST_CUT("cut", "Cut"),
     BASS_SWAP("bass_swap", "Bass-Swap");
 
     companion object {
@@ -82,6 +83,9 @@ data class DeckUiState(
     val isLoaded: Boolean = false,
     val isLoading: Boolean = false,
     val isPlaying: Boolean = false,
+    val isOnlineSource: Boolean = false,
+    val vinylBrakeActive: Boolean = false,
+    val pitchBendPercent: Float = 0.0f,
     val durationMs: Long = 0L,
     val positionMs: Long = 0L,
     val detectedBpm: Float = 120.0f,
@@ -112,7 +116,7 @@ data class DeckUiState(
 
 @Immutable
 data class SongMixerBetaState(
-    val mode: HybridMixerMode = HybridMixerMode.LIVE_FX,
+    val mode: HybridMixerMode = HybridMixerMode.DUAL_DECK,
     val liveDjFx: LiveDjFxState = LiveDjFxState(),
     val deckA: DeckUiState = DeckUiState(MixerDeckId.DECK_A),
     val deckB: DeckUiState = DeckUiState(MixerDeckId.DECK_B),
@@ -124,5 +128,10 @@ data class SongMixerBetaState(
     val automixProgress: Float = 0.0f,
     val masterPeakLevel: Float = 0.0f,
     val audioSessionId: Int = 0,
-    val statusMessage: String? = null
+    val statusMessage: String? = null,
+    val audiusQuery: String = "",
+    val audiusResults: List<AudiusTrack> = emptyList(),
+    val isSearchingAudius: Boolean = false,
+    val audiusError: String? = null,
+    val isOffline: Boolean = false
 )

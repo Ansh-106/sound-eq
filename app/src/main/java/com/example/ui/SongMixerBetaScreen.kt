@@ -3,6 +3,7 @@ package com.example.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,23 +20,20 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Loop
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -44,6 +42,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -59,9 +58,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.data.AudiusTrack
 import com.example.dsp.SongMixerBetaEngine
 import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
@@ -70,17 +72,22 @@ import com.example.model.HybridMixerMode
 import com.example.model.LiveStemFocus
 import com.example.model.MixerDeckId
 import com.example.model.SongMixerBetaState
+import com.example.ui.components.AudiusSearchModalOverlay
+import com.example.ui.components.DeckTurntableDisc
 import com.example.ui.theme.LocalStudioColors
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 /**
- * 100% local, offline "Song Mixer (Beta)" hardware console inspired by djay Pro.
+ * Fullscreen Auto-Landscape 50/50 Hybrid "Song Mixer (Beta)" DJ Console inspired by djay Pro.
  *
- * - Portrait: compact stacked Deck A -> Master Crossfader & Automix AI -> Deck B.
- * - Landscape / Tablets: 3-column hardware console (Deck A | Center Mixer | Deck B).
- * - Matte, high-contrast studio-hardware aesthetic (zero decorative gradients or neon glow).
+ * - **Slim Top Strip:** Compact Back/Exit button (top-left), `LIVE FX` | `DUAL DECK` switcher,
+ *   and compact Audius Online Search button launching a modal overlay (never pushes decks off screen).
+ * - **Fixed 50/50 Dual-Deck Split (Zero Vertical Scrolling):**
+ *   - Left Half (Deck 1): Large animated [DeckTurntableDisc] on left + mirrored channel strip on right.
+ *   - Right Half (Deck 2): Mirrored channel strip on left + equally large [DeckTurntableDisc] on right.
+ * - **Bottom Anchor:** Master Crossfader (`Deck 1 <-> Deck 2`), Curve selector (`Smooth` / `Cut` / `Bass-Swap`),
+ *   Automix AI switch, and Mix Now button.
  */
 @Composable
 fun SongMixerBetaScreen(
@@ -109,6 +116,9 @@ fun SongMixerBetaScreen(
     onBackToStudio: () -> Unit,
     isLandscape: Boolean,
     modifier: Modifier = Modifier,
+    onScrubRelativeMs: (MixerDeckId, Long) -> Unit = { _, _ -> },
+    onNudgePitchBend: (MixerDeckId, Float) -> Unit = { _, _ -> },
+    onSetVinylBrake: (MixerDeckId, Boolean) -> Unit = { _, _ -> },
     onSetHybridMode: (HybridMixerMode) -> Unit = {},
     onSetLiveFilterSweep: (Float) -> Unit = {},
     onResetLiveFilterSweep: () -> Unit = {},
@@ -119,7 +129,11 @@ fun SongMixerBetaScreen(
     onSetLiveMomentaryKillMid: (Boolean) -> Unit = {},
     onSetLiveMomentaryKillHigh: (Boolean) -> Unit = {},
     onSelectLiveStemFocus: (LiveStemFocus) -> Unit = {},
-    onResetLiveDjFx: () -> Unit = {}
+    onResetLiveDjFx: () -> Unit = {},
+    onUpdateAudiusQuery: (String) -> Unit = {},
+    onSearchAudius: (String) -> Unit = {},
+    onClearAudiusSearch: () -> Unit = {},
+    onLoadAudiusTrack: (MixerDeckId, AudiusTrack) -> Unit = { _, _ -> }
 ) {
     // Preserve hybrid mode, deck mode & curve toggles across configuration changes via rememberSaveable
     var savedHybridModeId by rememberSaveable { mutableStateOf(state.mode.id) }
@@ -127,6 +141,7 @@ fun SongMixerBetaScreen(
     var savedDeckBModeId by rememberSaveable { mutableStateOf(state.deckB.controlMode.id) }
     var savedCurveId by rememberSaveable { mutableStateOf(state.crossfaderCurve.id) }
     var savedAutomixOn by rememberSaveable { mutableStateOf(state.automixEnabled) }
+    var showAudiusOverlay by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         val restoredMode = HybridMixerMode.fromId(savedHybridModeId)
@@ -157,32 +172,32 @@ fun SongMixerBetaScreen(
         onSetAutomixEnabled(enabled)
     }
 
-    val deckAAccent = MaterialTheme.colorScheme.primary
-    val deckBAccent = MaterialTheme.colorScheme.tertiary
+    val studioColors = LocalStudioColors.current
+    val deck1Accent = MaterialTheme.colorScheme.primary
+    val deck2Accent = MaterialTheme.colorScheme.tertiary
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .testTag("song_mixer_beta_screen")
     ) {
-        val useSideBySide = isLandscape || maxWidth >= 720.dp
+        val useSideBySide = isLandscape || maxWidth >= 560.dp
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            MixerStatusHeader(
+            // 1. Slim Fullscreen Top Strip (Exit | LIVE FX / DUAL DECK Switcher | Audius Search)
+            SlimConsoleTopStrip(
                 state = state,
+                onSelectMode = handleModeChange,
+                onOpenAudiusSearch = { showAudiusOverlay = true },
                 onBackToStudio = onBackToStudio
             )
 
-            HybridModeSegmentedSwitcher(
-                selectedMode = state.mode,
-                onSelectMode = handleModeChange
-            )
-
+            // 2. Main Console Body
             if (state.mode == HybridMixerMode.LIVE_FX) {
                 LiveDjFxConsoleSection(
                     fx = state.liveDjFx,
@@ -201,295 +216,256 @@ fun SongMixerBetaScreen(
                         .fillMaxWidth()
                         .weight(1f)
                 )
-            } else if (useSideBySide) {
+            } else {
+                // Fixed 50/50 Dual-Deck Split (Zero Vertical Scrolling)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Column(
+                    // Left Half: Deck 1 (Disc on outer left, Channel Strip toward center)
+                    DeckHalfConsole(
+                        deck = state.deckA,
+                        accentColor = deck1Accent,
+                        discOnLeft = true,
+                        onRequestLocalLoad = { onRequestLoadTrack(MixerDeckId.DECK_A) },
+                        onRequestOnlineLoad = { showAudiusOverlay = true },
+                        onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_A) },
+                        onScrubRelativeMs = { onScrubRelativeMs(MixerDeckId.DECK_A, it) },
+                        onNudgePitchBend = { onNudgePitchBend(MixerDeckId.DECK_A, it) },
+                        onSetVinylBrake = { onSetVinylBrake(MixerDeckId.DECK_A, it) },
+                        onSetMode = { handleDeckModeChange(MixerDeckId.DECK_A, it) },
+                        onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_A, slot, g) },
+                        onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_A, it) },
+                        onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_A, it) },
+                        onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_A, it) },
+                        onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_A, slot, g) },
+                        onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_A, it) },
+                        onResetFilter = { onResetFilter(MixerDeckId.DECK_A) },
+                        onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_A, it) },
+                        onResetTempo = { onResetTempo(MixerDeckId.DECK_A) },
+                        onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_A) },
+                        onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_A, it) },
+                        onClearCue = { onClearHotCue(MixerDeckId.DECK_A, it) },
+                        onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_A, it) },
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        MixerDeckCard(
-                            deck = state.deckA,
-                            accentColor = deckAAccent,
-                            onRequestLoadTrack = { onRequestLoadTrack(MixerDeckId.DECK_A) },
-                            onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_A) },
-                            onSeekMs = { onSeekMs(MixerDeckId.DECK_A, it) },
-                            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_A, it) },
-                            onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_A, slot, g) },
-                            onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_A, it) },
-                            onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_A, it) },
-                            onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_A, it) },
-                            onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_A, slot, g) },
-                            onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_A, it) },
-                            onResetFilter = { onResetFilter(MixerDeckId.DECK_A) },
-                            onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_A, it) },
-                            onResetTempo = { onResetTempo(MixerDeckId.DECK_A) },
-                            onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_A) },
-                            onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_A, it) },
-                            onClearCue = { onClearHotCue(MixerDeckId.DECK_A, it) },
-                            onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_A, it) }
-                        )
-                    }
+                    )
 
-                    Column(
-                        modifier = Modifier
-                            .width(268.dp)
-                            .fillMaxHeight()
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        MasterCrossfaderAndAutomixCard(
-                            state = state,
-                            onSetCrossfader = onSetCrossfader,
-                            onSetCurve = handleCurveChange,
-                            onSetAutomixEnabled = handleAutomixChange,
-                            onTriggerMixNow = onTriggerMixNow
-                        )
-                    }
+                    VerticalDivider(
+                        thickness = 0.5.dp,
+                        color = studioColors.cardBorder,
+                        modifier = Modifier.fillMaxHeight()
+                    )
 
-                    Column(
+                    // Right Half: Deck 2 (Mirrored — Channel Strip toward center, Disc on outer right)
+                    DeckHalfConsole(
+                        deck = state.deckB,
+                        accentColor = deck2Accent,
+                        discOnLeft = false,
+                        onRequestLocalLoad = { onRequestLoadTrack(MixerDeckId.DECK_B) },
+                        onRequestOnlineLoad = { showAudiusOverlay = true },
+                        onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_B) },
+                        onScrubRelativeMs = { onScrubRelativeMs(MixerDeckId.DECK_B, it) },
+                        onNudgePitchBend = { onNudgePitchBend(MixerDeckId.DECK_B, it) },
+                        onSetVinylBrake = { onSetVinylBrake(MixerDeckId.DECK_B, it) },
+                        onSetMode = { handleDeckModeChange(MixerDeckId.DECK_B, it) },
+                        onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_B, slot, g) },
+                        onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_B, it) },
+                        onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_B, it) },
+                        onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_B, it) },
+                        onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_B, slot, g) },
+                        onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_B, it) },
+                        onResetFilter = { onResetFilter(MixerDeckId.DECK_B) },
+                        onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_B, it) },
+                        onResetTempo = { onResetTempo(MixerDeckId.DECK_B) },
+                        onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_B) },
+                        onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_B, it) },
+                        onClearCue = { onClearHotCue(MixerDeckId.DECK_B, it) },
+                        onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_B, it) },
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        MixerDeckCard(
-                            deck = state.deckB,
-                            accentColor = deckBAccent,
-                            onRequestLoadTrack = { onRequestLoadTrack(MixerDeckId.DECK_B) },
-                            onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_B) },
-                            onSeekMs = { onSeekMs(MixerDeckId.DECK_B, it) },
-                            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_B, it) },
-                            onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_B, slot, g) },
-                            onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_B, it) },
-                            onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_B, it) },
-                            onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_B, it) },
-                            onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_B, slot, g) },
-                            onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_B, it) },
-                            onResetFilter = { onResetFilter(MixerDeckId.DECK_B) },
-                            onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_B, it) },
-                            onResetTempo = { onResetTempo(MixerDeckId.DECK_B) },
-                            onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_B) },
-                            onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_B, it) },
-                            onClearCue = { onClearHotCue(MixerDeckId.DECK_B, it) },
-                            onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_B, it) }
-                        )
-                    }
+                    )
                 }
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentPadding = PaddingValues(bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    item(key = "deck_a") {
-                        MixerDeckCard(
-                            deck = state.deckA,
-                            accentColor = deckAAccent,
-                            onRequestLoadTrack = { onRequestLoadTrack(MixerDeckId.DECK_A) },
-                            onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_A) },
-                            onSeekMs = { onSeekMs(MixerDeckId.DECK_A, it) },
-                            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_A, it) },
-                            onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_A, slot, g) },
-                            onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_A, it) },
-                            onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_A, it) },
-                            onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_A, it) },
-                            onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_A, slot, g) },
-                            onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_A, it) },
-                            onResetFilter = { onResetFilter(MixerDeckId.DECK_A) },
-                            onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_A, it) },
-                            onResetTempo = { onResetTempo(MixerDeckId.DECK_A) },
-                            onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_A) },
-                            onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_A, it) },
-                            onClearCue = { onClearHotCue(MixerDeckId.DECK_A, it) },
-                            onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_A, it) }
-                        )
-                    }
-                    item(key = "master_crossfader") {
-                        MasterCrossfaderAndAutomixCard(
-                            state = state,
-                            onSetCrossfader = onSetCrossfader,
-                            onSetCurve = handleCurveChange,
-                            onSetAutomixEnabled = handleAutomixChange,
-                            onTriggerMixNow = onTriggerMixNow
-                        )
-                    }
-                    item(key = "deck_b") {
-                        MixerDeckCard(
-                            deck = state.deckB,
-                            accentColor = deckBAccent,
-                            onRequestLoadTrack = { onRequestLoadTrack(MixerDeckId.DECK_B) },
-                            onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_B) },
-                            onSeekMs = { onSeekMs(MixerDeckId.DECK_B, it) },
-                            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_B, it) },
-                            onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_B, slot, g) },
-                            onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_B, it) },
-                            onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_B, it) },
-                            onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_B, it) },
-                            onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_B, slot, g) },
-                            onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_B, it) },
-                            onResetFilter = { onResetFilter(MixerDeckId.DECK_B) },
-                            onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_B, it) },
-                            onResetTempo = { onResetTempo(MixerDeckId.DECK_B) },
-                            onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_B) },
-                            onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_B, it) },
-                            onClearCue = { onClearHotCue(MixerDeckId.DECK_B, it) },
-                            onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_B, it) }
-                        )
-                    }
-                }
+
+                // 3. Compact Bottom Master Crossfader & Automix AI Anchor
+                BottomMasterCrossfaderBar(
+                    state = state,
+                    onSetCrossfader = onSetCrossfader,
+                    onSetCurve = handleCurveChange,
+                    onSetAutomixEnabled = handleAutomixChange,
+                    onTriggerMixNow = onTriggerMixNow
+                )
             }
         }
+    }
+
+    if (showAudiusOverlay) {
+        AudiusSearchModalOverlay(
+            query = state.audiusQuery,
+            results = state.audiusResults,
+            isSearching = state.isSearchingAudius,
+            errorMessage = state.audiusError,
+            isOffline = state.isOffline,
+            onQueryChange = onUpdateAudiusQuery,
+            onSearch = { onSearchAudius(state.audiusQuery) },
+            onClear = onClearAudiusSearch,
+            onLoadToDeck = onLoadAudiusTrack,
+            onDismiss = { showAudiusOverlay = false }
+        )
     }
 }
 
 @Composable
-private fun HybridModeSegmentedSwitcher(
-    selectedMode: HybridMixerMode,
-    onSelectMode: (HybridMixerMode) -> Unit
-) {
-    val studioColors = LocalStudioColors.current
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(0.5.dp, studioColors.cardBorder),
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("mixer_mode_switcher")
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            HybridMixerMode.entries.forEach { mode ->
-                val selected = selectedMode == mode
-                Surface(
-                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-                    shape = RoundedCornerShape(9.dp),
-                    border = if (selected) BorderStroke(0.5.dp, MaterialTheme.colorScheme.primary) else null,
-                    onClick = { onSelectMode(mode) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("mixer_mode_${mode.id}")
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 10.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = mode.label,
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                            ),
-                            color = if (selected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MixerStatusHeader(
+private fun SlimConsoleTopStrip(
     state: SongMixerBetaState,
+    onSelectMode: (HybridMixerMode) -> Unit,
+    onOpenAudiusSearch: () -> Unit,
     onBackToStudio: () -> Unit
 ) {
     val studioColors = LocalStudioColors.current
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(0.5.dp, studioColors.cardBorder),
-        modifier = Modifier.fillMaxWidth()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(40.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Row(
+        // Top-left Exit / Back button
+        OutlinedButton(
+            onClick = onBackToStudio,
+            border = BorderStroke(0.5.dp, studioColors.cardBorder),
+            shape = RoundedCornerShape(8.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .minimumInteractiveComponentSize()
+                .height(34.dp)
+                .testTag("song_mixer_back_button")
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = stringResource(R.string.cd_mixer_exit),
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = stringResource(R.string.mixer_exit_console),
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+            )
+        }
+
+        // Center-left LIVE FX | DUAL DECK segmented switcher
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(0.5.dp, studioColors.cardBorder),
+            modifier = Modifier
+                .height(34.dp)
+                .testTag("hybrid_mode_switcher")
+        ) {
+            Row(
+                modifier = Modifier.padding(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = stringResource(R.string.mixer_beta_title),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                HybridMixerMode.entries.forEach { mode ->
+                    val selected = state.mode == mode
+                    val activeAccent = if (mode == HybridMixerMode.LIVE_FX) studioColors.liveEmerald else MaterialTheme.colorScheme.primary
                     Surface(
-                        color = if (state.liveDjFx.isActive) studioColors.liveEmeraldContainer else studioColors.betaVioletContainer,
+                        color = if (selected) activeAccent.copy(alpha = 0.22f) else Color.Transparent,
                         shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(
-                            0.5.dp,
-                            if (state.liveDjFx.isActive) studioColors.liveEmerald else studioColors.betaViolet
-                        )
+                        border = if (selected) BorderStroke(0.8.dp, activeAccent) else null,
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onSelectMode(mode) }
+                            .testTag("hybrid_mode_${mode.id}")
                     ) {
-                        Text(
-                            text = if (state.liveDjFx.isActive) "LIVE FX ON" else "OFFLINE 48kHz",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                            color = if (state.liveDjFx.isActive) studioColors.liveEmerald else studioColors.betaViolet,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = mode.label,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                ),
+                                color = if (selected) activeAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
-                val sessionInfo = state.statusMessage ?: if (state.audioSessionId > 0) {
-                    "DSP Route: AudioTrack Session #${state.audioSessionId}"
-                } else {
-                    stringResource(R.string.mixer_beta_subtitle)
-                }
-                Text(
-                    text = sessionInfo,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
-            OutlinedButton(
-                onClick = onBackToStudio,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .testTag("mixer_back_to_studio_button")
-            ) {
-                Text("EQ Console", style = MaterialTheme.typography.labelMedium)
-            }
+        }
+
+        // Compact status readout (middle spacer)
+        Text(
+            text = state.statusMessage ?: if (state.mode == HybridMixerMode.LIVE_FX) {
+                if (state.liveDjFx.isActive) "LIVE FX ACTIVE" else "READY • SPOTIFY / YT"
+            } else {
+                "48kHz STEREO • 0-ALLOC"
+            },
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+            color = if (state.liveDjFx.isActive && state.mode == HybridMixerMode.LIVE_FX) {
+                studioColors.liveEmerald
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+
+        // Top-right Compact Online Search (Audius) button
+        OutlinedButton(
+            onClick = onOpenAudiusSearch,
+            border = BorderStroke(0.8.dp, studioColors.betaViolet),
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = studioColors.betaVioletContainer.copy(alpha = 0.45f),
+                contentColor = studioColors.betaViolet
+            ),
+            shape = RoundedCornerShape(8.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .height(34.dp)
+                .testTag("open_audius_search_button")
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Search,
+                contentDescription = stringResource(R.string.cd_mixer_online_search),
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = stringResource(R.string.mixer_online_search_button),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                ),
+                maxLines = 1
+            )
         }
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MixerDeckCard(
+private fun DeckHalfConsole(
     deck: DeckUiState,
     accentColor: Color,
-    onRequestLoadTrack: () -> Unit,
+    discOnLeft: Boolean,
+    onRequestLocalLoad: () -> Unit,
+    onRequestOnlineLoad: () -> Unit,
     onTogglePlayPause: () -> Unit,
-    onSeekMs: (Long) -> Unit,
+    onScrubRelativeMs: (Long) -> Unit,
+    onNudgePitchBend: (Float) -> Unit,
+    onSetVinylBrake: (Boolean) -> Unit,
     onSetMode: (DeckControlMode) -> Unit,
     onSetStemGain: (SongMixerBetaEngine.StemSlot, Float) -> Unit,
     onToggleStemMute: (SongMixerBetaEngine.StemSlot) -> Unit,
@@ -503,486 +479,382 @@ private fun MixerDeckCard(
     onSyncBpm: () -> Unit,
     onTriggerCue: (Int) -> Unit,
     onClearCue: (Int) -> Unit,
-    onToggleLoop: (Int) -> Unit
+    onToggleLoop: (Int) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val studioColors = LocalStudioColors.current
-    val tagPrefix = if (deck.deckId == MixerDeckId.DECK_A) "deck_a" else "deck_b"
+    val tagPrefix = "deck_${deck.deckId.shortLabel.lowercase(Locale.US)}"
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(12.dp),
         border = BorderStroke(0.5.dp, if (deck.isPlaying) accentColor else studioColors.cardBorder),
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("${tagPrefix}_card")
+        modifier = modifier.testTag("${tagPrefix}_card")
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxSize()
+                .padding(horizontal = 6.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // Header: Deck badge, Track Title, Monospace BPM, Load Track button
+            // Top micro-header: Deck badge, Track title, Local/Online load, Play/Pause, BPM + SYNC
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Surface(
-                    color = accentColor.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(6.dp),
+                    color = accentColor.copy(alpha = 0.2f),
+                    shape = RoundedCornerShape(5.dp),
                     border = BorderStroke(0.5.dp, accentColor)
                 ) {
                     Text(
-                        text = deck.deckId.label.uppercase(Locale.US),
-                        style = MaterialTheme.typography.labelMedium.copy(
+                        text = "D${deck.deckId.shortLabel}",
+                        style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp
                         ),
                         color = accentColor,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                     )
                 }
 
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = when {
-                            deck.isLoading -> "Decoding audio..."
-                            deck.isLoaded -> deck.trackTitle
-                            else -> stringResource(R.string.mixer_empty_deck_hint)
-                        },
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = String.format(
-                            Locale.US,
-                            "%.1f BPM (%+.1f%%)",
-                            deck.effectiveBpm,
-                            deck.tempoPercent
-                        ),
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = if (deck.isSynced) studioColors.liveEmerald else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    text = when {
+                        deck.isLoading -> "Decoding…"
+                        deck.isLoaded -> deck.trackTitle
+                        else -> stringResource(R.string.mixer_empty_deck_hint)
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (deck.isLoaded) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
 
-                OutlinedButton(
-                    onClick = onRequestLoadTrack,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                // Local file load icon
+                IconButton(
+                    onClick = onRequestLocalLoad,
                     modifier = Modifier
-                        .defaultMinSize(minHeight = 48.dp)
+                        .size(28.dp)
                         .testTag("${tagPrefix}_load_button")
                 ) {
                     Icon(
                         imageVector = Icons.Filled.FolderOpen,
                         contentDescription = stringResource(R.string.cd_mixer_load_track, deck.deckId.label),
+                        tint = accentColor,
                         modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Load", style = MaterialTheme.typography.labelMedium)
+                }
+
+                // Online Audius load icon
+                IconButton(
+                    onClick = onRequestOnlineLoad,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .testTag("${tagPrefix}_online_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.CloudQueue,
+                        contentDescription = stringResource(R.string.cd_mixer_online_search),
+                        tint = studioColors.betaViolet,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+
+                // Play / Pause transport
+                Surface(
+                    color = if (deck.isPlaying) accentColor else MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(0.5.dp, accentColor),
+                    modifier = Modifier
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = deck.isLoaded) { onTogglePlayPause() }
+                        .testTag("${tagPrefix}_play_button")
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (deck.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = stringResource(R.string.cd_mixer_play_pause, deck.deckId.label),
+                            tint = if (deck.isPlaying) MaterialTheme.colorScheme.onPrimary else accentColor,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                // 1-Tap SYNC button
+                Surface(
+                    color = if (deck.isSynced) studioColors.liveEmerald.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(0.5.dp, if (deck.isSynced) studioColors.liveEmerald else studioColors.cardBorder),
+                    modifier = Modifier
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = deck.isLoaded) { onSyncBpm() }
+                        .testTag("${tagPrefix}_sync_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Sync,
+                            contentDescription = stringResource(R.string.cd_mixer_sync_bpm, deck.deckId.label),
+                            tint = if (deck.isSynced) studioColors.liveEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = "SYNC",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = if (deck.isSynced) studioColors.liveEmerald else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
             }
 
             if (deck.isLoading) {
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp),
-                    color = accentColor
-                )
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp))
             }
 
-            // Transport, Timeline & Peak Meter
+            // Main Deck Row: Mirrored [Disc | Controls] for Deck 1 and [Controls | Disc] for Deck 2
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Button(
-                    onClick = onTogglePlayPause,
-                    enabled = deck.isLoaded && !deck.isLoading,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (deck.isPlaying) studioColors.liveEmerald else accentColor,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .testTag("${tagPrefix}_play_pause_button")
-                ) {
-                    Icon(
-                        imageVector = if (deck.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = stringResource(R.string.cd_mixer_play_pause, deck.deckId.label),
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = formatClockMs(deck.positionMs),
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        val remainingMs = (deck.durationMs - deck.positionMs).coerceAtLeast(0L)
-                        Text(
-                            text = "-${formatClockMs(remainingMs)}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                            color = if (deck.isLoaded && remainingMs in 1L..12_000L) {
-                                studioColors.bypassAmber
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                    }
-                    val safeProgress = if (deck.durationMs > 0L) {
-                        (deck.positionMs.toFloat() / deck.durationMs.toFloat()).let {
-                            if (it.isFinite()) it.coerceIn(0f, 1f) else 0f
-                        }
-                    } else {
-                        0f
-                    }
-                    Slider(
-                        value = safeProgress,
-                        onValueChange = { frac ->
-                            if (deck.durationMs > 0L && frac.isFinite()) {
-                                onSeekMs((frac.coerceIn(0f, 1f) * deck.durationMs).toLong())
-                            }
-                        },
-                        enabled = deck.isLoaded,
-                        colors = SliderDefaults.colors(
-                            thumbColor = accentColor,
-                            activeTrackColor = accentColor,
-                            inactiveTrackColor = studioColors.meterTrack
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(28.dp)
-                            .testTag("${tagPrefix}_scrub_slider")
-                    )
-                    // Compact Hardware Level Meter
-                    val safePeak = if (deck.peakLevel.isFinite()) deck.peakLevel.coerceIn(0f, 1f) else 0f
+                if (discOnLeft) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(studioColors.meterTrack)
+                            .weight(0.47f)
+                            .fillMaxHeight(),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(safePeak)
-                                .background(
-                                    if (safePeak > 0.90f) MaterialTheme.colorScheme.error
-                                    else accentColor
-                                )
+                        DeckTurntableDisc(
+                            deck = deck,
+                            accentColor = accentColor,
+                            onTogglePlayPause = onTogglePlayPause,
+                            onPitchBendChange = onNudgePitchBend,
+                            onScrubRelativeMs = onScrubRelativeMs,
+                            onVinylBrakeChange = onSetVinylBrake
                         )
                     }
                 }
-            }
 
-            // Tempo (±16%) + BPM Sync Row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = "TEMPO",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                val safeTempo = if (deck.tempoPercent.isFinite()) {
-                    deck.tempoPercent.coerceIn(-16f, 16f)
-                } else {
-                    0f
-                }
-                Slider(
-                    value = safeTempo,
-                    onValueChange = { onSetTempo(it) },
-                    valueRange = -16f..16f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = accentColor,
-                        activeTrackColor = accentColor,
-                        inactiveTrackColor = studioColors.meterTrack
-                    ),
+                // Channel Strip: Mode/FX row, 3 Stems/EQ faders, Filter & Tempo sliders, 4 Hot Cues + Loops
+                Column(
                     modifier = Modifier
-                        .weight(1f)
-                        .height(30.dp)
-                        .testTag("${tagPrefix}_tempo_slider")
-                )
-                FilterChip(
-                    selected = abs(safeTempo) < 0.1f,
-                    onClick = onResetTempo,
-                    label = {
-                        Text(
-                            text = "0%",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
-                        )
-                    },
-                    modifier = Modifier.testTag("${tagPrefix}_tempo_reset_chip")
-                )
-                FilterChip(
-                    selected = deck.isSynced,
-                    onClick = onSyncBpm,
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Filled.Sync,
-                            contentDescription = stringResource(R.string.cd_mixer_sync_bpm, deck.deckId.label),
-                            modifier = Modifier.size(14.dp)
-                        )
-                    },
-                    label = {
-                        Text(
-                            text = "SYNC",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
-                        )
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = studioColors.liveEmeraldContainer,
-                        selectedLabelColor = studioColors.liveEmerald,
-                        selectedLeadingIconColor = studioColors.liveEmerald
-                    ),
-                    modifier = Modifier.testTag("${tagPrefix}_sync_button")
-                )
-            }
-
-            HorizontalDivider(thickness = 0.5.dp, color = studioColors.cardBorder)
-
-            // Mode Toggle: 3-Stem Isolator vs Classic 3-Band DJ EQ (+ Mute FX toggle)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DeckControlMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = deck.controlMode == mode,
-                            onClick = { onSetMode(mode) },
-                            label = {
-                                Text(
-                                    text = if (mode == DeckControlMode.STEMS) "3-Stem AI" else "3-Band EQ",
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            },
-                            modifier = Modifier.testTag("${tagPrefix}_mode_${mode.id}")
-                        )
-                    }
-                }
-                if (deck.controlMode == DeckControlMode.STEMS) {
-                    FilterChip(
-                        selected = deck.muteFxEchoEnabled,
-                        onClick = { onSetMuteFxEcho(!deck.muteFxEchoEnabled) },
-                        label = {
-                            Text(
-                                text = "Mute FX",
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                        },
-                        modifier = Modifier.testTag("${tagPrefix}_mute_fx_chip")
-                    )
-                }
-            }
-
-            // 3-Stem Neural-Mix Faders OR Classic 3-Band EQ Faders
-            if (deck.controlMode == DeckControlMode.STEMS) {
-                StemFaderRow(
-                    label = "DRUMS",
-                    gain = deck.drumsGain,
-                    muted = deck.drumsMuted,
-                    solo = deck.drumsSolo,
-                    accentColor = accentColor,
-                    tagBase = "${tagPrefix}_stem_drums",
-                    onGainChange = { onSetStemGain(SongMixerBetaEngine.StemSlot.DRUMS, it) },
-                    onToggleMute = { onToggleStemMute(SongMixerBetaEngine.StemSlot.DRUMS) },
-                    onToggleSolo = { onToggleStemSolo(SongMixerBetaEngine.StemSlot.DRUMS) }
-                )
-                StemFaderRow(
-                    label = "HARM",
-                    gain = deck.harmonicsGain,
-                    muted = deck.harmonicsMuted,
-                    solo = deck.harmonicsSolo,
-                    accentColor = accentColor,
-                    tagBase = "${tagPrefix}_stem_harmonics",
-                    onGainChange = { onSetStemGain(SongMixerBetaEngine.StemSlot.HARMONICS, it) },
-                    onToggleMute = { onToggleStemMute(SongMixerBetaEngine.StemSlot.HARMONICS) },
-                    onToggleSolo = { onToggleStemSolo(SongMixerBetaEngine.StemSlot.HARMONICS) }
-                )
-                StemFaderRow(
-                    label = "VOCAL",
-                    gain = deck.vocalsGain,
-                    muted = deck.vocalsMuted,
-                    solo = deck.vocalsSolo,
-                    accentColor = accentColor,
-                    tagBase = "${tagPrefix}_stem_vocals",
-                    onGainChange = { onSetStemGain(SongMixerBetaEngine.StemSlot.VOCALS, it) },
-                    onToggleMute = { onToggleStemMute(SongMixerBetaEngine.StemSlot.VOCALS) },
-                    onToggleSolo = { onToggleStemSolo(SongMixerBetaEngine.StemSlot.VOCALS) }
-                )
-            } else {
-                ClassicEqFaderRow(
-                    label = "LOW",
-                    gain = deck.eqLowGain,
-                    accentColor = accentColor,
-                    tagBase = "${tagPrefix}_eq_low",
-                    onGainChange = { onSetEqGain(SongMixerBetaEngine.EqSlot.LOW, it) }
-                )
-                ClassicEqFaderRow(
-                    label = "MID",
-                    gain = deck.eqMidGain,
-                    accentColor = accentColor,
-                    tagBase = "${tagPrefix}_eq_mid",
-                    onGainChange = { onSetEqGain(SongMixerBetaEngine.EqSlot.MID, it) }
-                )
-                ClassicEqFaderRow(
-                    label = "HIGH",
-                    gain = deck.eqHighGain,
-                    accentColor = accentColor,
-                    tagBase = "${tagPrefix}_eq_high",
-                    onGainChange = { onSetEqGain(SongMixerBetaEngine.EqSlot.HIGH, it) }
-                )
-            }
-
-            // Dual-Mode Resonant Filter Sweep (Left = LPF, Center = OFF, Right = HPF)
-            val safeFilter = if (deck.filterPosition.isFinite()) deck.filterPosition.coerceIn(-1f, 1f) else 0f
-            val filterReadout = when {
-                safeFilter < -SongMixerBetaEngine.FILTER_DEADZONE -> "LPF ${(-safeFilter * 100f).roundToInt()}%"
-                safeFilter > SongMixerBetaEngine.FILTER_DEADZONE -> "HPF ${(safeFilter * 100f).roundToInt()}%"
-                else -> "OFF"
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = "FILTER",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.width(46.dp)
-                )
-                Slider(
-                    value = safeFilter,
-                    onValueChange = { onSetFilter(it) },
-                    valueRange = -1f..1f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = if (abs(safeFilter) > SongMixerBetaEngine.FILTER_DEADZONE) studioColors.bypassAmber else accentColor,
-                        activeTrackColor = studioColors.bypassAmber,
-                        inactiveTrackColor = studioColors.meterTrack
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(30.dp)
-                        .testTag("${tagPrefix}_filter_slider")
-                )
-                FilterChip(
-                    selected = abs(safeFilter) > SongMixerBetaEngine.FILTER_DEADZONE,
-                    onClick = onResetFilter,
-                    label = {
-                        Text(
-                            text = filterReadout,
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
-                        )
-                    },
-                    modifier = Modifier.testTag("${tagPrefix}_filter_reset_chip")
-                )
-            }
-
-            HorizontalDivider(thickness = 0.5.dp, color = studioColors.cardBorder)
-
-            // 4 Hot Cue Pads (tap to set/jump, long-press to clear)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                for (slot in 0 until 4) {
-                    val cueMs = deck.hotCuesMs.getOrNull(slot)
-                    val isSet = cueMs != null
-                    Surface(
-                        color = if (isSet) accentColor.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(0.5.dp, if (isSet) accentColor else studioColors.cardBorder),
-                        modifier = Modifier
-                            .weight(1f)
-                            .defaultMinSize(minHeight = 48.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .combinedClickable(
-                                enabled = deck.isLoaded,
-                                onClick = { onTriggerCue(slot) },
-                                onLongClick = { onClearCue(slot) }
-                            )
-                            .testTag("${tagPrefix}_hot_cue_${slot + 1}")
+                        .weight(0.53f)
+                        .fillMaxHeight(),
+                    verticalArrangement = Arrangement.SpaceBetween
+                ) {
+                    // Row A: Stems / EQ Mode + Mute FX toggle
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(
+                        CompactModePill(
+                            label = "STEMS",
+                            selected = deck.controlMode == DeckControlMode.STEMS,
+                            accent = accentColor,
+                            onClick = { onSetMode(DeckControlMode.STEMS) },
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 6.dp, horizontal = 4.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Text(
-                                text = "CUE ${slot + 1}",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                color = if (isSet) accentColor else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = if (cueMs != null) formatClockMs(cueMs) else "SET",
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1
+                                .weight(1f)
+                                .testTag("${tagPrefix}_mode_stems")
+                        )
+                        CompactModePill(
+                            label = "EQ",
+                            selected = deck.controlMode == DeckControlMode.CLASSIC_EQ,
+                            accent = accentColor,
+                            onClick = { onSetMode(DeckControlMode.CLASSIC_EQ) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("${tagPrefix}_mode_eq")
+                        )
+                        if (deck.controlMode == DeckControlMode.STEMS) {
+                            CompactModePill(
+                                label = "FX",
+                                selected = deck.muteFxEchoEnabled,
+                                accent = studioColors.betaViolet,
+                                onClick = { onSetMuteFxEcho(!deck.muteFxEchoEnabled) },
+                                modifier = Modifier.testTag("${tagPrefix}_mute_fx_toggle")
                             )
                         }
                     }
-                }
-            }
 
-            // Auto-Loop Chips (1, 2, 4, 8 beats)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Loop,
-                    contentDescription = stringResource(R.string.cd_mixer_loop, deck.deckId.label),
-                    tint = if (deck.activeLoopBeats != null) studioColors.liveEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    text = "LOOP",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                listOf(1, 2, 4, 8).forEach { beats ->
-                    val selected = deck.activeLoopBeats == beats
-                    FilterChip(
-                        selected = selected,
-                        onClick = { onToggleLoop(beats) },
-                        enabled = deck.isLoaded,
-                        label = {
-                            Text(
-                                text = "${beats}B",
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
-                            )
+                    // Row B: 3 Compact Faders (Stems or Classic 3-Band EQ)
+                    if (deck.controlMode == DeckControlMode.STEMS) {
+                        CompactStemSliderRow(
+                            label = "DRM",
+                            value = deck.drumsGain,
+                            muted = deck.drumsMuted,
+                            solo = deck.drumsSolo,
+                            accent = studioColors.bypassAmber,
+                            tagPrefix = "${tagPrefix}_stem_drums",
+                            onValueChange = { onSetStemGain(SongMixerBetaEngine.StemSlot.DRUMS, it) },
+                            onToggleMute = { onToggleStemMute(SongMixerBetaEngine.StemSlot.DRUMS) },
+                            onToggleSolo = { onToggleStemSolo(SongMixerBetaEngine.StemSlot.DRUMS) }
+                        )
+                        CompactStemSliderRow(
+                            label = "HRM",
+                            value = deck.harmonicsGain,
+                            muted = deck.harmonicsMuted,
+                            solo = deck.harmonicsSolo,
+                            accent = accentColor,
+                            tagPrefix = "${tagPrefix}_stem_harm",
+                            onValueChange = { onSetStemGain(SongMixerBetaEngine.StemSlot.HARMONICS, it) },
+                            onToggleMute = { onToggleStemMute(SongMixerBetaEngine.StemSlot.HARMONICS) },
+                            onToggleSolo = { onToggleStemSolo(SongMixerBetaEngine.StemSlot.HARMONICS) }
+                        )
+                        CompactStemSliderRow(
+                            label = "VOC",
+                            value = deck.vocalsGain,
+                            muted = deck.vocalsMuted,
+                            solo = deck.vocalsSolo,
+                            accent = studioColors.betaViolet,
+                            tagPrefix = "${tagPrefix}_stem_vocals",
+                            onValueChange = { onSetStemGain(SongMixerBetaEngine.StemSlot.VOCALS, it) },
+                            onToggleMute = { onToggleStemMute(SongMixerBetaEngine.StemSlot.VOCALS) },
+                            onToggleSolo = { onToggleStemSolo(SongMixerBetaEngine.StemSlot.VOCALS) }
+                        )
+                    } else {
+                        CompactEqSliderRow("LOW", deck.eqLowGain, accentColor, "${tagPrefix}_eq_low") {
+                            onSetEqGain(SongMixerBetaEngine.EqSlot.LOW, it)
+                        }
+                        CompactEqSliderRow("MID", deck.eqMidGain, accentColor, "${tagPrefix}_eq_mid") {
+                            onSetEqGain(SongMixerBetaEngine.EqSlot.MID, it)
+                        }
+                        CompactEqSliderRow("HI", deck.eqHighGain, accentColor, "${tagPrefix}_eq_high") {
+                            onSetEqGain(SongMixerBetaEngine.EqSlot.HIGH, it)
+                        }
+                    }
+
+                    // Row C: Per-Deck Filter (LPF/HPF) + Tempo (±16%) compact sliders
+                    CompactBipolarSliderRow(
+                        label = when {
+                            deck.filterPosition < -0.02f -> "LPF"
+                            deck.filterPosition > 0.02f -> "HPF"
+                            else -> "FLT"
                         },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = studioColors.liveEmeraldContainer,
-                            selectedLabelColor = studioColors.liveEmerald
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("${tagPrefix}_loop_${beats}")
+                        value = deck.filterPosition,
+                        valueRange = -1f..1f,
+                        isActive = abs(deck.filterPosition) >= 0.02f,
+                        accent = studioColors.bypassAmber,
+                        tag = "${tagPrefix}_filter_slider",
+                        onValueChange = onSetFilter,
+                        onReset = onResetFilter
                     )
+                    CompactBipolarSliderRow(
+                        label = String.format(Locale.US, "%+.0f%%", deck.tempoPercent),
+                        value = deck.tempoPercent,
+                        valueRange = -SongMixerBetaEngine.MAX_TEMPO_PERCENT..SongMixerBetaEngine.MAX_TEMPO_PERCENT,
+                        isActive = abs(deck.tempoPercent) >= 0.1f,
+                        accent = accentColor,
+                        tag = "${tagPrefix}_tempo_slider",
+                        onValueChange = onSetTempo,
+                        onReset = onResetTempo
+                    )
+
+                    // Row D: 4 Hot Cue pads (tap set/jump, long-press clear)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        for (slot in 0 until 4) {
+                            val isSet = deck.hotCuesMs.getOrNull(slot) != null
+                            Surface(
+                                color = if (isSet) accentColor.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(5.dp),
+                                border = BorderStroke(0.6.dp, if (isSet) accentColor else studioColors.cardBorder),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(24.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .combinedClickable(
+                                        enabled = deck.isLoaded,
+                                        onClick = { onTriggerCue(slot) },
+                                        onLongClick = { onClearCue(slot) }
+                                    )
+                                    .testTag("${tagPrefix}_cue_${slot + 1}")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = "C${slot + 1}",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = if (isSet) accentColor else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Row E: Auto-Loop chips (1 / 2 / 4 / 8 beats)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        val loopSizes = intArrayOf(1, 2, 4, 8)
+                        for (beats in loopSizes) {
+                            val active = deck.activeLoopBeats == beats
+                            Surface(
+                                color = if (active) studioColors.liveEmerald.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(5.dp),
+                                border = BorderStroke(0.6.dp, if (active) studioColors.liveEmerald else studioColors.cardBorder),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(22.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .clickable(enabled = deck.isLoaded) { onToggleLoop(beats) }
+                                    .testTag("${tagPrefix}_loop_$beats")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = "${beats}B",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 9.sp,
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                                        ),
+                                        color = if (active) studioColors.liveEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!discOnLeft) {
+                    Box(
+                        modifier = Modifier
+                            .weight(0.47f)
+                            .fillMaxHeight(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        DeckTurntableDisc(
+                            deck = deck,
+                            accentColor = accentColor,
+                            onTogglePlayPause = onTogglePlayPause,
+                            onPitchBendChange = onNudgePitchBend,
+                            onScrubRelativeMs = onScrubRelativeMs,
+                            onVinylBrakeChange = onSetVinylBrake
+                        )
+                    }
                 }
             }
         }
@@ -990,93 +862,117 @@ private fun MixerDeckCard(
 }
 
 @Composable
-private fun StemFaderRow(
+private fun CompactModePill(
     label: String,
-    gain: Float,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val studioColors = LocalStudioColors.current
+    Surface(
+        color = if (selected) accent.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(5.dp),
+        border = BorderStroke(0.5.dp, if (selected) accent else studioColors.cardBorder),
+        modifier = modifier
+            .height(22.dp)
+            .clip(RoundedCornerShape(5.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 9.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                ),
+                color = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactStemSliderRow(
+    label: String,
+    value: Float,
     muted: Boolean,
     solo: Boolean,
-    accentColor: Color,
-    tagBase: String,
-    onGainChange: (Float) -> Unit,
+    accent: Color,
+    tagPrefix: String,
+    onValueChange: (Float) -> Unit,
     onToggleMute: () -> Unit,
     onToggleSolo: () -> Unit
 ) {
     val studioColors = LocalStudioColors.current
-    val safeGain = if (gain.isFinite()) gain.coerceIn(0f, SongMixerBetaEngine.MAX_STEM_GAIN) else 1f
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(24.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-            color = if (muted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.width(46.dp)
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold
+            ),
+            color = if (muted) MaterialTheme.colorScheme.onSurfaceVariant else accent,
+            modifier = Modifier.width(26.dp)
         )
         Slider(
-            value = safeGain,
-            onValueChange = onGainChange,
+            value = value.coerceIn(0f, SongMixerBetaEngine.MAX_STEM_GAIN),
+            onValueChange = onValueChange,
             valueRange = 0f..SongMixerBetaEngine.MAX_STEM_GAIN,
             colors = SliderDefaults.colors(
-                thumbColor = if (muted) MaterialTheme.colorScheme.onSurfaceVariant else accentColor,
-                activeTrackColor = if (muted) studioColors.meterTrack else accentColor,
+                thumbColor = if (muted) MaterialTheme.colorScheme.outline else accent,
+                activeTrackColor = if (muted) MaterialTheme.colorScheme.outline else accent,
                 inactiveTrackColor = studioColors.meterTrack
             ),
             modifier = Modifier
                 .weight(1f)
-                .height(28.dp)
-                .testTag("${tagBase}_slider")
-        )
-        Text(
-            text = String.format(Locale.US, "%.1fx", safeGain),
-            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.width(34.dp)
+                .testTag("${tagPrefix}_slider")
         )
         Surface(
-            color = if (muted) MaterialTheme.colorScheme.error.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(6.dp),
+            color = if (muted) MaterialTheme.colorScheme.error.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(4.dp),
             border = BorderStroke(0.5.dp, if (muted) MaterialTheme.colorScheme.error else studioColors.cardBorder),
-            onClick = onToggleMute,
             modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .testTag("${tagBase}_mute")
+                .size(22.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .clickable(onClick = onToggleMute)
+                .testTag("${tagPrefix}_mute")
         ) {
-            Box(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
+            Box(contentAlignment = Alignment.Center) {
                 Text(
                     text = "M",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = if (muted) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 9.sp),
+                    color = if (muted) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
         Surface(
-            color = if (solo) studioColors.bypassAmberContainer else MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(6.dp),
+            color = if (solo) studioColors.bypassAmber.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(4.dp),
             border = BorderStroke(0.5.dp, if (solo) studioColors.bypassAmber else studioColors.cardBorder),
-            onClick = onToggleSolo,
             modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .testTag("${tagBase}_solo")
+                .size(22.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .clickable(onClick = onToggleSolo)
+                .testTag("${tagPrefix}_solo")
         ) {
-            Box(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
+            Box(contentAlignment = Alignment.Center) {
                 Text(
                     text = "S",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = if (solo) studioColors.bypassAmber else MaterialTheme.colorScheme.onSurface
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 9.sp),
+                    color = if (solo) studioColors.bypassAmber else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
@@ -1084,66 +980,103 @@ private fun StemFaderRow(
 }
 
 @Composable
-private fun ClassicEqFaderRow(
+private fun CompactEqSliderRow(
     label: String,
-    gain: Float,
-    accentColor: Color,
-    tagBase: String,
-    onGainChange: (Float) -> Unit
+    value: Float,
+    accent: Color,
+    tag: String,
+    onValueChange: (Float) -> Unit
 ) {
     val studioColors = LocalStudioColors.current
-    val safeGain = if (gain.isFinite()) gain.coerceIn(0f, SongMixerBetaEngine.MAX_STEM_GAIN) else 1f
-    val killed = safeGain < 0.02f
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(24.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.width(46.dp)
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold
+            ),
+            color = accent,
+            modifier = Modifier.width(26.dp)
         )
         Slider(
-            value = safeGain,
-            onValueChange = onGainChange,
+            value = value.coerceIn(0f, SongMixerBetaEngine.MAX_STEM_GAIN),
+            onValueChange = onValueChange,
             valueRange = 0f..SongMixerBetaEngine.MAX_STEM_GAIN,
             colors = SliderDefaults.colors(
-                thumbColor = accentColor,
-                activeTrackColor = accentColor,
+                thumbColor = accent,
+                activeTrackColor = accent,
                 inactiveTrackColor = studioColors.meterTrack
             ),
             modifier = Modifier
                 .weight(1f)
-                .height(28.dp)
-                .testTag("${tagBase}_slider")
+                .testTag(tag)
         )
-        Surface(
-            color = if (killed) MaterialTheme.colorScheme.error.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(6.dp),
-            border = BorderStroke(0.5.dp, if (killed) MaterialTheme.colorScheme.error else studioColors.cardBorder),
-            onClick = { onGainChange(if (killed) 1.0f else 0.0f) },
-            modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .testTag("${tagBase}_kill")
-        ) {
-            Box(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = if (killed) "ON" else "KILL",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = if (killed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
-                )
-            }
-        }
+        Text(
+            text = String.format(Locale.US, "%d%%", (value * 100f).toInt()),
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 9.sp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(32.dp),
+            textAlign = TextAlign.End
+        )
     }
 }
 
 @Composable
-private fun MasterCrossfaderAndAutomixCard(
+private fun CompactBipolarSliderRow(
+    label: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    isActive: Boolean,
+    accent: Color,
+    tag: String,
+    onValueChange: (Float) -> Unit,
+    onReset: () -> Unit
+) {
+    val studioColors = LocalStudioColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(22.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 9.sp,
+                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
+            ),
+            color = if (isActive) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .width(34.dp)
+                .clickable(onClick = onReset)
+        )
+        Slider(
+            value = value.coerceIn(valueRange.start, valueRange.endInclusive),
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            colors = SliderDefaults.colors(
+                thumbColor = if (isActive) accent else MaterialTheme.colorScheme.outline,
+                activeTrackColor = accent,
+                inactiveTrackColor = studioColors.meterTrack
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .testTag(tag)
+        )
+    }
+}
+
+@Composable
+private fun BottomMasterCrossfaderBar(
     state: SongMixerBetaState,
     onSetCrossfader: (Float) -> Unit,
     onSetCurve: (CrossfaderCurve) -> Unit,
@@ -1151,219 +1084,124 @@ private fun MasterCrossfaderAndAutomixCard(
     onTriggerMixNow: () -> Unit
 ) {
     val studioColors = LocalStudioColors.current
-    val safeCf = if (state.crossfader.isFinite()) state.crossfader.coerceIn(-1f, 1f) else 0f
-    val safeMasterPeak = if (state.masterPeakLevel.isFinite()) state.masterPeakLevel.coerceIn(0f, 1f) else 0f
+    val deck1Accent = MaterialTheme.colorScheme.primary
+    val deck2Accent = MaterialTheme.colorScheme.tertiary
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(
-            0.5.dp,
-            if (state.isAutomixing) studioColors.liveEmerald else studioColors.cardBorder
-        ),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(0.5.dp, if (state.isAutomixing) studioColors.betaViolet else studioColors.cardBorder),
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("master_crossfader_card")
+            .height(50.dp)
+            .testTag("master_crossfader_bar")
     ) {
-        Column(
+        Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxSize()
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "MASTER CROSSFADER",
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = when {
-                        safeCf < -0.15f -> "A ${((-safeCf) * 100f).roundToInt()}%"
-                        safeCf > 0.15f -> "B ${(safeCf * 100f).roundToInt()}%"
-                        else -> "CENTER"
-                    },
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.primary
-                )
+            // Left: Crossfader Curve Selector (Smooth / Cut / Bass-Swap)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                CrossfaderCurve.entries.forEach { curve ->
+                    val selected = state.crossfaderCurve == curve
+                    CompactModePill(
+                        label = curve.label.uppercase(Locale.US),
+                        selected = selected,
+                        accent = MaterialTheme.colorScheme.primary,
+                        onClick = { onSetCurve(curve) },
+                        modifier = Modifier
+                            .height(28.dp)
+                            .testTag("crossfader_curve_${curve.id}")
+                    )
+                }
             }
 
-            // Master Peak Bar
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(5.dp)
-                    .clip(RoundedCornerShape(3.dp))
-                    .background(studioColors.meterTrack)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .fillMaxWidth(safeMasterPeak)
-                        .background(
-                            if (safeMasterPeak > 0.90f) MaterialTheme.colorScheme.error
-                            else studioColors.liveEmerald
-                        )
-                )
-            }
-
-            // Crossfader Slider
+            // Center: Master Crossfader (Deck 1 <-> Deck 2)
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = "A",
-                    style = MaterialTheme.typography.labelMedium.copy(
+                    text = "D1",
+                    style = MaterialTheme.typography.labelSmall.copy(
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold
                     ),
-                    color = MaterialTheme.colorScheme.primary
+                    color = deck1Accent
                 )
                 Slider(
-                    value = safeCf,
+                    value = state.crossfader.coerceIn(-1f, 1f),
                     onValueChange = onSetCrossfader,
                     valueRange = -1f..1f,
                     colors = SliderDefaults.colors(
                         thumbColor = MaterialTheme.colorScheme.onSurface,
-                        activeTrackColor = MaterialTheme.colorScheme.primary,
-                        inactiveTrackColor = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.4f)
+                        activeTrackColor = deck1Accent,
+                        inactiveTrackColor = deck2Accent
                     ),
                     modifier = Modifier
                         .weight(1f)
                         .testTag("master_crossfader_slider")
                 )
                 Text(
-                    text = "B",
-                    style = MaterialTheme.typography.labelMedium.copy(
+                    text = "D2",
+                    style = MaterialTheme.typography.labelSmall.copy(
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold
                     ),
-                    color = MaterialTheme.colorScheme.tertiary
+                    color = deck2Accent
                 )
             }
 
-            // Curve Selector (Smooth / Fast Cut / Bass-Swap)
+            // Right: Automix AI toggle + Mix Now button
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                CrossfaderCurve.entries.forEach { curve ->
-                    FilterChip(
-                        selected = state.crossfaderCurve == curve,
-                        onClick = { onSetCurve(curve) },
-                        label = {
-                            Text(
-                                text = curve.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("crossfader_curve_${curve.id}")
-                    )
-                }
-            }
-
-            HorizontalDivider(thickness = 0.5.dp, color = studioColors.cardBorder)
-
-            // Automix AI (Beta) Switch + Mix Now Button
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.AutoAwesome,
-                        contentDescription = stringResource(R.string.cd_mixer_automix_ai),
-                        tint = if (state.automixEnabled) studioColors.liveEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Column {
-                        Text(
-                            text = "Automix AI (Beta)",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "8s bass-swap at final 12s outro",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
+                Text(
+                    text = "AUTO",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = if (state.automixEnabled) studioColors.betaViolet else MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Switch(
                     checked = state.automixEnabled,
                     onCheckedChange = onSetAutomixEnabled,
                     modifier = Modifier.testTag("automix_ai_switch")
                 )
-            }
-
-            if (state.isAutomixing) {
-                val safeProgress = if (state.automixProgress.isFinite()) {
-                    state.automixProgress.coerceIn(0f, 1f)
-                } else {
-                    0f
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Button(
+                    onClick = onTriggerMixNow,
+                    enabled = state.deckA.isLoaded && state.deckB.isLoaded,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = studioColors.betaViolet,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .height(34.dp)
+                        .testTag("automix_mix_now_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = stringResource(R.string.cd_mixer_automix_ai),
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "Mixing to ${state.automixTargetDeck?.label ?: "Next Deck"} (${(safeProgress * 100f).roundToInt()}%)",
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = studioColors.liveEmerald
-                    )
-                    LinearProgressIndicator(
-                        progress = { safeProgress },
-                        color = studioColors.liveEmerald,
-                        trackColor = studioColors.meterTrack,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
+                        text = if (state.isAutomixing) "${(state.automixProgress * 100).toInt()}%" else "Mix Now",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        maxLines = 1
                     )
                 }
-            }
-
-            val canMixNow = (state.deckA.isLoaded && state.deckB.isLoaded)
-            Button(
-                onClick = onTriggerMixNow,
-                enabled = canMixNow,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = studioColors.liveEmerald,
-                    contentColor = MaterialTheme.colorScheme.onSecondary
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = 48.dp)
-                    .testTag("automix_mix_now_button")
-            ) {
-                Text(
-                    text = if (state.isAutomixing) "Mixing..." else "Mix Now (8s Bass-Swap)",
-                    style = MaterialTheme.typography.labelLarge
-                )
             }
         }
     }
-}
-
-private fun formatClockMs(ms: Long): String {
-    val totalSec = (ms.coerceAtLeast(0L) / 1000L)
-    val mins = totalSec / 60L
-    val secs = totalSec % 60L
-    return String.format(Locale.US, "%02d:%02d", mins, secs)
 }

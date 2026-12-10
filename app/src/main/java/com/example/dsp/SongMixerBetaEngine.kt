@@ -9,6 +9,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Process
+import com.example.data.AudiusSearchClient
 import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
 import com.example.model.DeckUiState
@@ -146,12 +147,16 @@ class SongMixerBetaEngine(
         @Volatile var isLoaded: Boolean = false
         @Volatile var isLoading: Boolean = false
         @Volatile var isPlaying: Boolean = false
+        @Volatile var isOnlineSource: Boolean = false
         @Volatile var totalFrames: Int = 0
         @Volatile var playheadFrame: Double = 0.0
         @Volatile var detectedBpm: Float = 120.0f
         @Volatile var tempoPercent: Float = 0.0f
+        @Volatile var pitchBendPercent: Float = 0.0f
+        @Volatile var vinylBrakeActive: Boolean = false
         @Volatile var isSynced: Boolean = false
         @Volatile var controlMode: DeckControlMode = DeckControlMode.STEMS
+        var brakeSpeedFactor: Float = 1.0f
 
         // 3-Stem gains (0.0..1.5) & mute/solo
         @Volatile var drumsGain: Float = 1.0f
@@ -290,7 +295,8 @@ class SongMixerBetaEngine(
             file: File,
             frames: Int,
             title: String,
-            bpm: Float
+            bpm: Float,
+            onlineSource: Boolean = false
         ) {
             synchronized(ioLock) {
                 releaseBackingLocked(deleteFile = true)
@@ -307,8 +313,12 @@ class SongMixerBetaEngine(
                 totalFrames = frames
                 playheadFrame = 0.0
                 trackTitle = title
+                isOnlineSource = onlineSource
                 detectedBpm = sanitizeFinite(bpm, 120f).coerceIn(65f, 185f)
                 tempoPercent = 0f
+                pitchBendPercent = 0f
+                vinylBrakeActive = false
+                brakeSpeedFactor = 1.0f
                 isSynced = false
                 activeLoopBeats = 0
                 loopStartFrame = 0.0
@@ -398,6 +408,9 @@ class SongMixerBetaEngine(
             isLoaded = isLoaded,
             isLoading = isLoading,
             isPlaying = isPlaying,
+            isOnlineSource = isOnlineSource,
+            vinylBrakeActive = vinylBrakeActive,
+            pitchBendPercent = pitchBendPercent,
             durationMs = durationMs(),
             positionMs = positionMs(),
             detectedBpm = detectedBpm,
@@ -516,7 +529,9 @@ class SongMixerBetaEngine(
                 context = context,
                 deck = deck,
                 extractor = extractor,
-                displayTitle = displayTitle
+                displayTitle = displayTitle,
+                knownBpm = null,
+                onlineSource = false
             )
         } catch (t: Throwable) {
             ch.isLoading = false
@@ -527,11 +542,55 @@ class SongMixerBetaEngine(
         }
     }
 
+    /**
+     * Decodes a validated Audius HTTPS stream URL on a background I/O thread via built-in
+     * Android [MediaExtractor] + [MediaCodec] into a bounded read-only mmap PCM cache file.
+     */
+    fun loadTrackFromStreamUrl(
+        context: Context,
+        deck: MixerDeckId,
+        streamUrl: String,
+        displayTitle: String,
+        knownBpm: Float? = null
+    ): Boolean {
+        val ch = channelFor(deck)
+        ch.isLoading = true
+        val safeUrl = AudiusSearchClient.resolveSafeFinalStreamUrl(streamUrl)
+        if (safeUrl == null) {
+            ch.isLoading = false
+            statusMessage = "Blocked unsafe stream URL."
+            return false
+        }
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(
+                safeUrl,
+                mapOf("User-Agent" to AudiusSearchClient.APP_NAME)
+            )
+            decodeExtractorToDeck(
+                context = context,
+                deck = deck,
+                extractor = extractor,
+                displayTitle = displayTitle,
+                knownBpm = knownBpm,
+                onlineSource = true
+            )
+        } catch (t: Throwable) {
+            ch.isLoading = false
+            statusMessage = "Could not load online stream: ${t.message ?: "network unavailable"}"
+            false
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
     private fun decodeExtractorToDeck(
         context: Context,
         deck: MixerDeckId,
         extractor: MediaExtractor,
-        displayTitle: String
+        displayTitle: String,
+        knownBpm: Float? = null,
+        onlineSource: Boolean = false
     ): Boolean {
         val ch = channelFor(deck)
         val dir = cacheDir ?: File(context.cacheDir, "song_mixer_beta")
@@ -701,9 +760,11 @@ class SongMixerBetaEngine(
                 return false
             }
 
-            val bpm = estimateBpmFromOnsetEnvelope(onsetEnergy, onsetCount)
-            val cleanTitle = displayTitle.substringBeforeLast('.').trim().take(48).ifBlank { "Local Track" }
-            ch.attachMappedFile(tempFile, outFramesWritten, cleanTitle, bpm)
+            val bpm = knownBpm?.takeIf { it.isFinite() && it in 60f..195f }
+                ?: estimateBpmFromOnsetEnvelope(onsetEnergy, onsetCount)
+            val cleanTitle = displayTitle.substringBeforeLast('.').trim().take(48)
+                .ifBlank { if (onlineSource) "Audius Track" else "Local Track" }
+            ch.attachMappedFile(tempFile, outFramesWritten, cleanTitle, bpm, onlineSource = onlineSource)
             statusMessage = "Loaded \"$cleanTitle\" (${String.format(java.util.Locale.US, "%.1f", bpm)} BPM)"
             return true
         } catch (t: Throwable) {
@@ -757,6 +818,32 @@ class SongMixerBetaEngine(
             .toDouble()
             .coerceIn(0.0, (ch.totalFrames - 1).toDouble())
         ch.playheadFrame = targetFrame
+    }
+
+    /**
+     * Fine touch-scrub on the turntable platter (`deltaMs` positive = forward, negative = reverse).
+     */
+    fun scrubRelativeMs(deck: MixerDeckId, deltaMs: Long) {
+        val ch = channelFor(deck)
+        if (!ch.isLoaded || ch.totalFrames <= 0) return
+        val deltaFrames = (deltaMs.coerceIn(-10_000L, 10_000L) * OUTPUT_SAMPLE_RATE.toLong()) / 1000.0
+        ch.playheadFrame = (ch.playheadFrame + deltaFrames).coerceIn(0.0, (ch.totalFrames - 1).toDouble())
+    }
+
+    /**
+     * Momentary platter pitch-bend nudge (`-8%..+8%`), sanitized against `NaN`/`Infinity`.
+     */
+    fun nudgePitchBend(deck: MixerDeckId, bendPercent: Float) {
+        val ch = channelFor(deck)
+        ch.pitchBendPercent = sanitizeFinite(bendPercent, 0f).coerceIn(-MAX_PITCH_BEND_PERCENT, MAX_PITCH_BEND_PERCENT)
+    }
+
+    /**
+     * Momentary vinyl-brake platter hold: decelerates playback smoothly to 0x while held,
+     * and smoothly spins back up to tempo on release.
+     */
+    fun setVinylBrake(deck: MixerDeckId, active: Boolean) {
+        channelFor(deck).vinylBrakeActive = active
     }
 
     fun setDeckControlMode(deck: MixerDeckId, mode: DeckControlMode) {
@@ -1056,7 +1143,17 @@ class SongMixerBetaEngine(
         }
 
         val total = ch.totalFrames
-        val rate = (1.0 + sanitizeFinite(ch.tempoPercent, 0f).coerceIn(-MAX_TEMPO_PERCENT, MAX_TEMPO_PERCENT) / 100.0)
+        val blockDtSec = frames.toFloat() / OUTPUT_SAMPLE_RATE.toFloat()
+        val brakeFactor = stepVinylBrakeFactor(
+            currentFactor = ch.brakeSpeedFactor,
+            isBraking = ch.vinylBrakeActive,
+            isPlaying = ch.isPlaying,
+            dtSec = blockDtSec
+        )
+        ch.brakeSpeedFactor = brakeFactor
+        val totalPitchPct = sanitizeFinite(ch.tempoPercent, 0f).coerceIn(-MAX_TEMPO_PERCENT, MAX_TEMPO_PERCENT) +
+            sanitizeFinite(ch.pitchBendPercent, 0f).coerceIn(-MAX_PITCH_BEND_PERCENT, MAX_PITCH_BEND_PERCENT)
+        val rate = ((1.0 + totalPitchPct / 100.0) * brakeFactor.toDouble()).coerceIn(0.0, 1.35)
         val loopActive = ch.activeLoopBeats > 0 && ch.loopEndFrame > ch.loopStartFrame + 256.0
         val loopStart = ch.loopStartFrame
         val loopEnd = ch.loopEndFrame
@@ -1380,6 +1477,9 @@ class SongMixerBetaEngine(
         const val MAX_TRACK_SECONDS = 720 // 12-minute safety cap per deck
         const val MAX_STEM_GAIN = 1.5f
         const val MAX_TEMPO_PERCENT = 16.0f
+        const val MAX_PITCH_BEND_PERCENT = 8.0f
+        const val DISC_BASE_DEG_PER_SEC = 200.0f // 33.333 RPM = 200 deg/sec
+        const val VINYL_BRAKE_RAMP_SEC = 0.22f
         const val FILTER_DEADZONE = 0.02f
         const val CROSSOVER_LOW_HZ = 240.0f
         const val CROSSOVER_HIGH_HZ = 3400.0f
@@ -1390,6 +1490,42 @@ class SongMixerBetaEngine(
         const val AUTOMIX_OUTRO_TRIGGER_MS = 12_000L
         const val AUTOMIX_DURATION_MS = 8_000.0f
         private const val INV_SHORT_MAX = 1.0f / 32768.0f
+
+        /**
+         * Advances normalized vinyl-brake speed factor `[0.0, 1.0]` smoothly over [dtSec] seconds.
+         */
+        fun stepVinylBrakeFactor(
+            currentFactor: Float,
+            isBraking: Boolean,
+            isPlaying: Boolean,
+            dtSec: Float
+        ): Float {
+            val cur = sanitizeFinite(currentFactor, 1f).coerceIn(0f, 1f)
+            val dt = sanitizeFinite(dtSec, 0f).coerceIn(0f, 0.25f)
+            val target = if (isPlaying && !isBraking) 1.0f else 0.0f
+            val step = (dt / VINYL_BRAKE_RAMP_SEC).coerceIn(0f, 1f)
+            return if (cur < target) {
+                (cur + step).coerceAtMost(target)
+            } else {
+                (cur - step).coerceAtLeast(target)
+            }
+        }
+
+        /**
+         * Computes turntable disc angular velocity in degrees/sec for 33.3 RPM scaled by
+         * tempo (`±16%`), pitch-bend (`±8%`), and vinyl-brake factor `[0..1]`.
+         */
+        fun computeDiscAngularVelocityDegPerSec(
+            tempoPercent: Float,
+            pitchBendPercent: Float = 0f,
+            brakeFactor: Float = 1f
+        ): Float {
+            val safeTempo = sanitizeFinite(tempoPercent, 0f).coerceIn(-MAX_TEMPO_PERCENT, MAX_TEMPO_PERCENT)
+            val safeBend = sanitizeFinite(pitchBendPercent, 0f).coerceIn(-MAX_PITCH_BEND_PERCENT, MAX_PITCH_BEND_PERCENT)
+            val safeBrake = sanitizeFinite(brakeFactor, 0f).coerceIn(0f, 1f)
+            val speedRatio = (1.0f + (safeTempo + safeBend) / 100.0f).coerceIn(0.76f, 1.24f)
+            return (DISC_BASE_DEG_PER_SEC * speedRatio * safeBrake).coerceIn(0f, DISC_BASE_DEG_PER_SEC * 1.25f)
+        }
 
         fun sanitizeFinite(value: Float, fallback: Float): Float =
             if (value.isFinite()) value else fallback

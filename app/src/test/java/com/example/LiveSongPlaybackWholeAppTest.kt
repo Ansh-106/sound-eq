@@ -447,7 +447,7 @@ class LiveSongPlaybackWholeAppTest {
         assertTrue("Hardware DSP must have received live audio/EQ updates", StudioAudioRuntime.hardwareDsp.inPlaceUpdateCount >= 10)
         val pkgInfo = app.packageManager.getPackageInfo(app.packageName, PackageManager.GET_PERMISSIONS)
         val perms = pkgInfo.requestedPermissions?.toSet() ?: emptySet()
-        assertFalse(perms.contains("android.permission.INTERNET"))
+        assertTrue(perms.contains("android.permission.INTERNET"))
         assertFalse(perms.contains("android.permission.WAKE_LOCK"))
         assertFalse(perms.contains("android.permission.RECEIVE_BOOT_COMPLETED"))
         assertFalse(perms.contains("android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"))

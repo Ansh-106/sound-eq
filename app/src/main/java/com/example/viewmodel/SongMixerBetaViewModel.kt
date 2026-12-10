@@ -7,6 +7,8 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.StudioAudioRuntime
+import com.example.data.AudiusSearchClient
+import com.example.data.AudiusTrack
 import com.example.dsp.SongMixerBetaEngine
 import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
@@ -27,11 +29,11 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * ViewModel for the 100% local, offline Hybrid "Song Mixer (Beta)" console:
- * - **Mode 1 (`LIVE_FX`):** Non-destructive Live DJ FX routed directly through [StudioAudioRuntime]
+ * ViewModel for the Hybrid "Song Mixer (Beta)" console:
+ * - **Mode 1 (`LIVE_FX`):** Non-destructive Live DJ FX routed through [StudioAudioRuntime]
  *   and `DynamicsProcessing` for Spotify, YouTube, YouTube Music, or any playing app.
- * - **Mode 2 (`DUAL_DECK`):** Dual-Deck local PCM mixer ([SongMixerBetaEngine]) whose `AudioTrack`
- *   session binds cleanly into [StudioAudioRuntime].
+ * - **Mode 2 (`DUAL_DECK`):** Parallel 2-deck PCM mixer ([SongMixerBetaEngine]) supporting both
+ *   local `OpenDocument` files and Audius online search/streaming, with platter touch hooks.
  */
 class SongMixerBetaViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -42,12 +44,18 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         }
     )
 
-    @Volatile private var hybridMode: HybridMixerMode = HybridMixerMode.LIVE_FX
+    @Volatile private var hybridMode: HybridMixerMode = HybridMixerMode.DUAL_DECK
+    @Volatile private var audiusQuery: String = ""
+    @Volatile private var audiusResults: List<AudiusTrack> = emptyList()
+    @Volatile private var isSearchingAudius: Boolean = false
+    @Volatile private var audiusError: String? = null
+    @Volatile private var isOffline: Boolean = false
 
     private val _state = MutableStateFlow(buildMergedState())
     val state: StateFlow<SongMixerBetaState> = _state.asStateFlow()
 
     private var uiTickerJob: Job? = null
+    private var audiusSearchJob: Job? = null
 
     init {
         StudioAudioRuntime.onMixerMemoryTrimCallback = { level ->
@@ -122,7 +130,95 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         syncSnapshot()
     }
 
-    // --- Mode 2: Dual-Deck Local PCM Mixer ---
+    // --- Audius Online Track Search & Stream Loading ---
+
+    fun updateAudiusQuery(query: String) {
+        audiusQuery = query.take(120)
+        syncSnapshot()
+    }
+
+    fun searchAudius(query: String = audiusQuery) {
+        val trimmed = query.trim().take(120)
+        audiusQuery = trimmed
+        audiusSearchJob?.cancel()
+        if (trimmed.isEmpty()) {
+            audiusResults = emptyList()
+            audiusError = null
+            isSearchingAudius = false
+            syncSnapshot()
+            return
+        }
+
+        val app = getApplication<Application>()
+        if (!AudiusSearchClient.isNetworkAvailable(app)) {
+            isOffline = true
+            isSearchingAudius = false
+            audiusError = "Offline — Local Dual-Deck & Live DJ FX remain ready"
+            syncSnapshot()
+            return
+        }
+
+        isOffline = false
+        isSearchingAudius = true
+        audiusError = null
+        syncSnapshot()
+
+        audiusSearchJob = viewModelScope.launch {
+            val result = AudiusSearchClient.searchTracks(trimmed)
+            isSearchingAudius = false
+            result.onSuccess { tracks ->
+                audiusResults = tracks
+                audiusError = if (tracks.isEmpty()) "No Audius tracks found for \"$trimmed\"" else null
+                isOffline = false
+            }.onFailure {
+                isOffline = !AudiusSearchClient.isNetworkAvailable(app)
+                audiusError = if (isOffline) {
+                    "Offline — Local Dual-Deck & Live DJ FX remain ready"
+                } else {
+                    "Audius unreachable right now — Local Dual-Deck & Live FX work offline"
+                }
+            }
+            syncSnapshot()
+        }
+    }
+
+    fun clearAudiusSearch() {
+        audiusSearchJob?.cancel()
+        audiusQuery = ""
+        audiusResults = emptyList()
+        isSearchingAudius = false
+        audiusError = null
+        syncSnapshot()
+    }
+
+    fun loadAudiusTrack(deck: MixerDeckId, track: AudiusTrack) {
+        val app = getApplication<Application>()
+        if (!AudiusSearchClient.isNetworkAvailable(app)) {
+            isOffline = true
+            audiusError = "Offline — connect to stream Audius tracks or load a local file"
+            engine.setStatusMessage("Offline: cannot stream \"${track.title}\"")
+            syncSnapshot()
+            return
+        }
+        engine.markDeckLoading(deck, true)
+        engine.setStatusMessage("Loading \"${track.title}\" onto ${deck.label}...")
+        syncSnapshot()
+        viewModelScope.launch {
+            val label = if (track.artist.isNotBlank()) "${track.title} — ${track.artist}" else track.title
+            withContext(Dispatchers.IO) {
+                engine.loadTrackFromStreamUrl(
+                    context = app,
+                    deck = deck,
+                    streamUrl = track.streamUrl,
+                    displayTitle = label,
+                    knownBpm = track.bpm
+                )
+            }
+            syncSnapshot()
+        }
+    }
+
+    // --- Mode 2: Dual-Deck Parallel PCM Mixer & Platter Hooks ---
 
     fun loadTrackFromUri(deck: MixerDeckId, uri: Uri) {
         val app = getApplication<Application>()
@@ -147,6 +243,21 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     fun seekToMs(deck: MixerDeckId, positionMs: Long) {
         engine.seekToMs(deck, positionMs)
+        syncSnapshot()
+    }
+
+    fun scrubRelativeMs(deck: MixerDeckId, deltaMs: Long) {
+        engine.scrubRelativeMs(deck, deltaMs)
+        syncSnapshot()
+    }
+
+    fun nudgePitchBend(deck: MixerDeckId, bendPercent: Float) {
+        engine.nudgePitchBend(deck, bendPercent)
+        syncSnapshot()
+    }
+
+    fun setVinylBrake(deck: MixerDeckId, active: Boolean) {
+        engine.setVinylBrake(deck, active)
         syncSnapshot()
     }
 
@@ -249,7 +360,12 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     private fun buildMergedState(): SongMixerBetaState = engine.snapshotState().copy(
         mode = hybridMode,
-        liveDjFx = StudioAudioRuntime.liveDjFxState.value
+        liveDjFx = StudioAudioRuntime.liveDjFxState.value,
+        audiusQuery = audiusQuery,
+        audiusResults = audiusResults,
+        isSearchingAudius = isSearchingAudius,
+        audiusError = audiusError,
+        isOffline = isOffline
     )
 
     private fun syncSnapshot() {
@@ -292,6 +408,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     override fun onCleared() {
+        audiusSearchJob?.cancel()
+        audiusSearchJob = null
         uiTickerJob?.cancel()
         uiTickerJob = null
         StudioAudioRuntime.onMixerMemoryTrimCallback = null

@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- 100% Local Offline Audio, foreground service, and Bluetooth permissions (NO INTERNET, NO WAKE_LOCK, NO BIND_NOTIFICATION_LISTENER_SERVICE) -->
+    <!-- Audio, foreground service, Bluetooth, and Audius online track search/streaming permissions (NO WAKE_LOCK, NO BIND_NOTIFICATION_LISTENER_SERVICE) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
