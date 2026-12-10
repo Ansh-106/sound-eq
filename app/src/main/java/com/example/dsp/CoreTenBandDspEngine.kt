@@ -57,6 +57,33 @@ class CoreTenBandDspEngine(
     private val a1 = FloatArray(BAND_COUNT)
     private val a2 = FloatArray(BAND_COUNT)
 
+    // Pre-allocated smooth-ramp start & target coefficients + gain mirrors (300-400 ms click-free preset transitions)
+    private val startB0 = FloatArray(BAND_COUNT) { 1f }
+    private val startB1 = FloatArray(BAND_COUNT)
+    private val startB2 = FloatArray(BAND_COUNT)
+    private val startA1 = FloatArray(BAND_COUNT)
+    private val startA2 = FloatArray(BAND_COUNT)
+
+    private val targetB0 = FloatArray(BAND_COUNT) { 1f }
+    private val targetB1 = FloatArray(BAND_COUNT)
+    private val targetB2 = FloatArray(BAND_COUNT)
+    private val targetA1 = FloatArray(BAND_COUNT)
+    private val targetA2 = FloatArray(BAND_COUNT)
+
+    private val startGainsDb = FloatArray(BAND_COUNT)
+    private val targetGainsDb = FloatArray(BAND_COUNT)
+    private val activeGainsDb = FloatArray(BAND_COUNT)
+
+    @Volatile
+    private var rampTotalFrames: Int = 0
+
+    @Volatile
+    private var rampFramesElapsed: Int = 0
+
+    @Volatile
+    var isGainRamping: Boolean = false
+        private set
+
     // Direct Form II Transposed stereo delay state (L/R × 10 bands)
     private val z1L = FloatArray(BAND_COUNT)
     private val z2L = FloatArray(BAND_COUNT)
@@ -133,7 +160,8 @@ class CoreTenBandDspEngine(
         profile: DeviceProfile,
         bypass: Boolean = false,
         masterOverride: SpeakerCoordinate? = null,
-        lockedNodes: Set<String> = emptySet()
+        lockedNodes: Set<String> = emptySet(),
+        rampMs: Int = 0
     ) {
         ensureInitialized()
         val reader = coeffReader ?: return
@@ -178,20 +206,105 @@ class CoreTenBandDspEngine(
             1.0f
         }
 
+        val clampedRampMs = rampMs.coerceIn(0, 1200)
         // O(1) MappedByteBuffer lookup for all 10 ISO EQ bands
         for (band in 0 until BAND_COUNT) {
             val gainDb = sanitize(profile.bands.getOrElse(band) { 0f }, 0f).coerceIn(-12.0f, 12.0f)
             val stepIndex = ((gainDb + 12.0f) * 2.0f).roundToInt().coerceIn(0, GAIN_STEPS - 1)
             val byteOffset = HEADER_BYTES + ((band * GAIN_STEPS + stepIndex) * FLOATS_PER_ENTRY * 4)
 
-            b0[band] = reader.getFloatAt(byteOffset)
-            b1[band] = reader.getFloatAt(byteOffset + 4)
-            b2[band] = reader.getFloatAt(byteOffset + 8)
-            a1[band] = reader.getFloatAt(byteOffset + 12)
-            a2[band] = reader.getFloatAt(byteOffset + 16)
+            val nb0 = reader.getFloatAt(byteOffset)
+            val nb1 = reader.getFloatAt(byteOffset + 4)
+            val nb2 = reader.getFloatAt(byteOffset + 8)
+            val na1 = reader.getFloatAt(byteOffset + 12)
+            val na2 = reader.getFloatAt(byteOffset + 16)
+
+            if (clampedRampMs > 0) {
+                startB0[band] = b0[band]
+                startB1[band] = b1[band]
+                startB2[band] = b2[band]
+                startA1[band] = a1[band]
+                startA2[band] = a2[band]
+                startGainsDb[band] = activeGainsDb[band]
+
+                targetB0[band] = nb0
+                targetB1[band] = nb1
+                targetB2[band] = nb2
+                targetA1[band] = na1
+                targetA2[band] = na2
+                targetGainsDb[band] = gainDb
+            } else {
+                b0[band] = nb0
+                b1[band] = nb1
+                b2[band] = nb2
+                a1[band] = na1
+                a2[band] = na2
+                startB0[band] = nb0
+                startB1[band] = nb1
+                startB2[band] = nb2
+                startA1[band] = na1
+                startA2[band] = na2
+                targetB0[band] = nb0
+                targetB1[band] = nb1
+                targetB2[band] = nb2
+                targetA1[band] = na1
+                targetA2[band] = na2
+                startGainsDb[band] = gainDb
+                targetGainsDb[band] = gainDb
+                activeGainsDb[band] = gainDb
+            }
+        }
+
+        if (clampedRampMs > 0) {
+            rampTotalFrames = ((sampleRateHz.toLong() * clampedRampMs.toLong()) / 1000L).toInt().coerceAtLeast(1)
+            rampFramesElapsed = 0
+            isGainRamping = true
+        } else {
+            rampTotalFrames = 0
+            rampFramesElapsed = 0
+            isGainRamping = false
         }
 
         lastLookupLatencyUs = (System.nanoTime() - t0) / 1000.0f
+    }
+
+    /**
+     * Smoothly transitions the 10-band EQ to [profile] over [rampMs] milliseconds (default `350 ms`)
+     * so switching presets produces zero clicks or step discontinuities.
+     */
+    @Synchronized
+    fun transitionToProfile(
+        profile: DeviceProfile,
+        rampMs: Int = DEFAULT_GAIN_RAMP_MS,
+        bypass: Boolean = false,
+        masterOverride: SpeakerCoordinate? = null,
+        lockedNodes: Set<String> = emptySet()
+    ) {
+        configureFromProfile(
+            profile = profile,
+            bypass = bypass,
+            masterOverride = masterOverride,
+            lockedNodes = lockedNodes,
+            rampMs = rampMs.coerceIn(MIN_GAIN_RAMP_MS, MAX_GAIN_RAMP_MS)
+        )
+    }
+
+    /** Returns a snapshot of the currently interpolated 10-band EQ gains in dB. */
+    @Synchronized
+    fun getActiveBandGainsDb(): FloatArray = activeGainsDb.copyOf()
+
+    private fun updateRampCoefficientsZeroAlloc(progress01: Float) {
+        val t = progress01.coerceIn(0f, 1f)
+        // Smoothstep easing: zero derivative at start and end for click-free biquad transitions
+        val eased = t * t * (3f - 2f * t)
+        for (b in 0 until BAND_COUNT) {
+            b0[b] = startB0[b] + (targetB0[b] - startB0[b]) * eased
+            b1[b] = startB1[b] + (targetB1[b] - startB1[b]) * eased
+            b2[b] = startB2[b] + (targetB2[b] - startB2[b]) * eased
+            a1[b] = startA1[b] + (targetA1[b] - startA1[b]) * eased
+            a2[b] = startA2[b] + (targetA2[b] - startA2[b]) * eased
+            activeGainsDb[b] = startGainsDb[b] + (targetGainsDb[b] - startGainsDb[b]) * eased
+        }
     }
 
     /**
@@ -230,6 +343,22 @@ class CoreTenBandDspEngine(
         val applyLimiter = limiterEnabled
 
         for (f in 0 until safeFrames) {
+            if (isGainRamping) {
+                val total = rampTotalFrames
+                if (total > 0) {
+                    val elapsed = rampFramesElapsed + 1
+                    rampFramesElapsed = elapsed
+                    // Smooth coefficient update every 16 frames (~0.33 ms @ 48 kHz) or on ramp completion
+                    if (elapsed >= total) {
+                        updateRampCoefficientsZeroAlloc(1.0f)
+                        isGainRamping = false
+                    } else if ((elapsed and 15) == 0 || elapsed == 1) {
+                        updateRampCoefficientsZeroAlloc(elapsed.toFloat() / total.toFloat())
+                    }
+                } else {
+                    isGainRamping = false
+                }
+            }
             val idx = f shl 1
             var xL = pcm[idx]
             var xR = pcm[idx + 1]
@@ -324,6 +453,9 @@ class CoreTenBandDspEngine(
     companion object {
         const val DEFAULT_SAMPLE_RATE = 48_000
         const val BAND_COUNT = 10
+        const val DEFAULT_GAIN_RAMP_MS = 350
+        const val MIN_GAIN_RAMP_MS = 300
+        const val MAX_GAIN_RAMP_MS = 400
         const val GAIN_STEPS = 49 // -12.0 dB .. +12.0 dB in 0.5 dB steps
         const val FLOATS_PER_ENTRY = 5 // b0, b1, b2, a1, a2
         const val HEADER_BYTES = 16

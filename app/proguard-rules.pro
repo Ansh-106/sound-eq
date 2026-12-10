@@ -19,3 +19,8 @@
 -dontwarn org.mozilla.javascript.**
 -keep class org.mozilla.javascript.** { *; }
 
+# Keep NewPipeExtractor reflectively-loaded timeago pattern classes (prevents R8 stripping causing "Localization is not supported")
+-keep class org.schabi.newpipe.extractor.timeago.PatternsHolder { *; }
+-keep class org.schabi.newpipe.extractor.timeago.patterns.** { *; }
+-keep class org.schabi.newpipe.extractor.localization.** { *; }
+

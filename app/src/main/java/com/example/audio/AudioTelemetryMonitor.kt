@@ -58,6 +58,15 @@ class AudioTelemetryMonitor(private val context: Context) {
     private val fft15 = FloatArray(15)
     private val smoothedLevels = FloatArray(SpeakerNode.entries.size)
     private val speakerDbs = FloatArray(SpeakerNode.entries.size) { -70f }
+    // Zero-alloc live acoustic telemetry features for the 236-preset AI scorer
+    @Volatile
+    var lastSpectralCentroidHz: Float = 1850f
+        private set
+    @Volatile
+    var lastDynamicRangeDb: Float = 9.5f
+        private set
+    private var rollingPeakEnergyEma: Float = 0.9f
+    private var rollingFloorEnergyEma: Float = 0.35f
     // Double-buffered publish arrays eliminate 4 per-frame .copyOf() heap allocations (~120 allocs/sec)
     private val publishFft7 = FloatArray(7)
     private val publishRta15 = FloatArray(15)
@@ -252,8 +261,14 @@ class AudioTelemetryMonitor(private val context: Context) {
             val half = fft.size / 2
             if (half < 16) return
 
-            // Bin ranges mapped cleanly across 7 perceptual bands (0 per-frame allocations)
+            // Bin ranges mapped cleanly across 7 perceptual bands + zero-alloc spectral centroid & dynamic range
             var overallEnergy = 0f
+            var weightedFreqSum = 0f
+            var totalMagSum = 0f
+            var maxBandEnergy = 0.05f
+            var minBandEnergy = 2.2f
+            val sampleRateHz = if (samplingRate > 1000) samplingRate / 1000f else 48_000f
+            val hzPerBin = (sampleRateHz / fft.size.coerceAtLeast(2).toFloat()).coerceIn(10f, 500f)
             val maxUpper = min(half - 1, 220)
             for (band in 0 until 7) {
                 val start = FFT_BIN_RANGES[band].coerceIn(1, half - 1)
@@ -264,12 +279,37 @@ class AudioTelemetryMonitor(private val context: Context) {
                 for (k in start until end) {
                     val re = fft[2 * k].toFloat()
                     val im = fft[2 * k + 1].toFloat()
-                    sum += hypot(re, im)
+                    val binMag = hypot(re, im)
+                    sum += binMag
+                    weightedFreqSum += binMag * (k * hzPerBin)
+                    totalMagSum += binMag
                     count++
                 }
                 val mag = if (count > 0) (sum / count) / 48f else 0f
-                fft7[band] = mag.coerceIn(0f, 2.2f)
-                overallEnergy += fft7[band]
+                val clampedBand = mag.coerceIn(0f, 2.2f)
+                fft7[band] = clampedBand
+                overallEnergy += clampedBand
+                if (clampedBand > maxBandEnergy) maxBandEnergy = clampedBand
+                if (clampedBand < minBandEnergy) minBandEnergy = clampedBand
+            }
+            if (totalMagSum > 0.01f) {
+                val rawCentroid = (weightedFreqSum / totalMagSum).coerceIn(80f, 16000f)
+                lastSpectralCentroidHz = (lastSpectralCentroidHz * 0.70f + rawCentroid * 0.30f).coerceIn(80f, 16000f)
+                val meanBand = (overallEnergy / 7f).coerceAtLeast(0.02f)
+                rollingPeakEnergyEma = if (maxBandEnergy > rollingPeakEnergyEma) {
+                    rollingPeakEnergyEma * 0.65f + maxBandEnergy * 0.35f
+                } else {
+                    rollingPeakEnergyEma * 0.94f + maxBandEnergy * 0.06f
+                }
+                rollingFloorEnergyEma = if (minBandEnergy < rollingFloorEnergyEma) {
+                    rollingFloorEnergyEma * 0.70f + minBandEnergy * 0.30f
+                } else {
+                    rollingFloorEnergyEma * 0.92f + minBandEnergy * 0.08f
+                }
+                val ratio = ((rollingPeakEnergyEma + maxBandEnergy * 0.5f) /
+                    ((rollingFloorEnergyEma + meanBand * 0.35f).coerceAtLeast(0.06f))).coerceIn(1.1f, 25f)
+                val drDb = (20.0 * ln(ratio.toDouble()) / ln(10.0)).toFloat().coerceIn(3.0f, 20.0f)
+                lastDynamicRangeDb = (lastDynamicRangeDb * 0.75f + drDb * 0.25f).coerceIn(3.0f, 20.0f)
             }
 
             // If attached to a non-zero session that yields consecutive silent frames while music plays,
@@ -402,7 +442,9 @@ class AudioTelemetryMonitor(private val context: Context) {
             fft7 = publishFft7,
             focusX = focusXSnapshot,
             focusY = focusYSnapshot,
-            rta15 = publishRta15
+            rta15 = publishRta15,
+            spectralCentroidHz = lastSpectralCentroidHz,
+            dynamicRangeDb = lastDynamicRangeDb
         )
     }
 

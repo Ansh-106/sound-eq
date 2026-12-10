@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material3.Icon
@@ -56,7 +57,11 @@ fun SectionAiHeaderControls(
     manualLocked: Boolean,
     onToggleSectionAi: (Boolean) -> Unit,
     onUnlockForAi: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    aiSelectedPresetName: String? = null,
+    aiMatchReason: String? = null,
+    aiMatchConfidence: Float? = null,
+    evaluatedPresetCount: Int = 236
 ) {
     val studioColors = LocalStudioColors.current
     val effectiveAiOn = masterAiEnabled && sectionAiEnabled && !manualLocked
@@ -172,6 +177,71 @@ fun SectionAiHeaderControls(
             }
         }
 
+        if (effectiveAiOn && !aiSelectedPresetName.isNullOrBlank()) {
+            val confidencePct = aiMatchConfidence
+                ?.takeIf { it.isFinite() && it > 0f }
+                ?.let { (it.coerceIn(0f, 1f) * 100f).toInt() }
+            Surface(
+                color = studioColors.liveEmeraldContainer.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(0.5.dp, studioColors.liveEmerald.copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ai_match_badge_$sectionKey")
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = "AI selected preset",
+                                tint = studioColors.liveEmerald,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "AI ($evaluatedPresetCount) • $aiSelectedPresetName",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (confidencePct != null) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "$confidencePct%",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = studioColors.liveEmerald
+                            )
+                        }
+                    }
+                    if (!aiMatchReason.isNullOrBlank()) {
+                        Text(
+                            text = aiMatchReason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("ai_match_reason_$sectionKey")
+                        )
+                    }
+                }
+            }
+        }
+
         if (manualLocked) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -198,7 +268,7 @@ fun SectionAiHeaderControls(
                             modifier = Modifier.size(12.dp)
                         )
                         Text(
-                            text = "Manual Lock",
+                            text = if (sectionKey == "presets") "Manual • Paused for song" else "Manual Lock",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Medium,
                             color = studioColors.bypassAmber,

@@ -3,8 +3,11 @@ package com.example
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.example.audio.StudioAudioRuntime
+import com.example.audio.StudioEqPipeline
 import com.example.dsp.CentroidBankEngine
+import com.example.dsp.CoreTenBandDspEngine
 import com.example.dsp.PresetLibraryAiIntelligence
+import com.example.dsp.SelfImprovingAcousticCritic
 import com.example.dsp.SongIqEngine
 import com.example.model.AudioTarget
 import com.example.model.ConnectedOutputKind
@@ -313,6 +316,382 @@ class PresetLibrary236AiIntelligenceTest {
                 assertTrue(
                     "Mid-song preset transition must keep perceptual loudness smooth (delta=${abs(bridgeLoudness - dropLoudness)} dB)",
                     abs(bridgeLoudness - dropLoudness) <= 0.45f
+                )
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun full236PresetScorer_indexesAndEvaluatesAll236Presets_withZeroUnreachable() {
+        val indexed = CentroidBankEngine.getIndexed236Presets()
+        assertEquals("CentroidBankEngine must index all 236 selectable built-in presets", 236, indexed.size)
+        assertEquals(236, CentroidBankEngine.indexed236PresetCount())
+
+        var unreachable = 0
+        val unreachableExamples = mutableListOf<String>()
+        for (entry in indexed) {
+            assertEquals("Preset ${entry.id} must have 10-band profile", 10, entry.bands10.size)
+            assertEquals("Preset ${entry.id} must have 7-band acoustic signature", 7, entry.acousticSignature7.size)
+            assertTrue("Preset ${entry.id} must have non-empty genre/mood tags", entry.genreMoodTags.isNotEmpty())
+            assertTrue("Preset ${entry.id} spectral centroid must be finite", entry.spectralCentroidNorm.isFinite())
+            assertTrue("Preset ${entry.id} loudness load must be finite", entry.loudnessLoad.isFinite())
+
+            val telemetry = SelfImprovingAcousticCritic.LiveAcousticTelemetry.fromFft7(
+                fft7 = entry.acousticSignature7,
+                dynamicRangeDb = entry.preferredDynamicRangeDb
+            )
+            val eval = SelfImprovingAcousticCritic.evaluateAll236Presets(
+                telemetry = telemetry,
+                trackTitle = entry.title,
+                trackArtist = entry.category,
+                effectiveTarget = AudioTarget.WIRED_USB
+            )
+            assertEquals("Every evaluation must score all 236 presets", 236, eval.evaluatedCount)
+            assertEquals("Every preset must have an entry in scoresByPresetId", 236, eval.scoresByPresetId.size)
+            assertTrue("Confidence must be in [0.30, 0.99]", eval.confidence in 0.30f..0.99f)
+            assertTrue("Match reason must be non-blank", eval.reason.isNotBlank())
+
+            if (eval.topPreset.id != entry.id) {
+                unreachable++
+                if (unreachableExamples.size < 10) {
+                    unreachableExamples.add("${entry.id} (${entry.title}) -> won by ${eval.topPreset.id} (${eval.topPreset.title})")
+                }
+            }
+        }
+        assertEquals(
+            "Zero presets out of 236 should be unreachable; unreachable examples: $unreachableExamples",
+            0,
+            unreachable
+        )
+    }
+
+    @Test
+    fun full236PresetScorer_selectsDistinctGenreAppropriatePresets_acrossFiveDistinctSongProfiles() {
+        // 1. Pahari Folk
+        val pahariEval = SelfImprovingAcousticCritic.evaluateAll236Presets(
+            telemetry = SelfImprovingAcousticCritic.LiveAcousticTelemetry.fromFft7(
+                fft7 = floatArrayOf(0.95f, 1.05f, 0.95f, 1.25f, 1.28f, 1.18f, 1.10f),
+                spectralCentroidHz = 2450f,
+                dynamicRangeDb = 10.8f
+            ),
+            trackTitle = "Kulluvi Nati Pahari Folk",
+            trackArtist = "Kuldeep Sharma",
+            effectiveTarget = AudioTarget.WIRED_USB
+        )
+
+        // 2. Bass-Heavy EDM
+        val edmEval = SelfImprovingAcousticCritic.evaluateAll236Presets(
+            telemetry = SelfImprovingAcousticCritic.LiveAcousticTelemetry.fromFft7(
+                fft7 = floatArrayOf(1.65f, 1.55f, 0.72f, 0.74f, 0.90f, 1.28f, 1.40f),
+                spectralCentroidHz = 1350f,
+                dynamicRangeDb = 6.2f
+            ),
+            trackTitle = "Festival Big Room EDM Club Drop",
+            trackArtist = "Martin Garrix",
+            effectiveTarget = AudioTarget.WIRED_USB
+        )
+
+        // 3. Vocal Pop
+        val vocalPopEval = SelfImprovingAcousticCritic.evaluateAll236Presets(
+            telemetry = SelfImprovingAcousticCritic.LiveAcousticTelemetry.fromFft7(
+                fft7 = floatArrayOf(0.75f, 0.88f, 0.82f, 1.18f, 1.32f, 1.14f, 1.05f),
+                spectralCentroidHz = 2600f,
+                dynamicRangeDb = 8.8f
+            ),
+            trackTitle = "Acoustic Pop Vocal Ballad",
+            trackArtist = "Adele",
+            effectiveTarget = AudioTarget.WIRED_USB
+        )
+
+        // 4. Rock
+        val rockEval = SelfImprovingAcousticCritic.evaluateAll236Presets(
+            telemetry = SelfImprovingAcousticCritic.LiveAcousticTelemetry.fromFft7(
+                fft7 = floatArrayOf(0.92f, 1.22f, 1.12f, 1.16f, 1.24f, 1.22f, 0.96f),
+                spectralCentroidHz = 2150f,
+                dynamicRangeDb = 7.6f
+            ),
+            trackTitle = "Arena Classic Rock Guitar Anthem",
+            trackArtist = "Metallica",
+            effectiveTarget = AudioTarget.WIRED_USB
+        )
+
+        // 5. Classical
+        val classicalEval = SelfImprovingAcousticCritic.evaluateAll236Presets(
+            telemetry = SelfImprovingAcousticCritic.LiveAcousticTelemetry.fromFft7(
+                fft7 = floatArrayOf(0.68f, 0.78f, 0.88f, 1.04f, 1.06f, 1.12f, 1.18f),
+                spectralCentroidHz = 2850f,
+                dynamicRangeDb = 14.5f
+            ),
+            trackTitle = "Symphony No. 9 Classical Orchestra",
+            trackArtist = "Beethoven Philharmonic",
+            effectiveTarget = AudioTarget.WIRED_USB
+        )
+
+        val allEvals = listOf(pahariEval, edmEval, vocalPopEval, rockEval, classicalEval)
+        allEvals.forEach { ev ->
+            assertEquals(236, ev.evaluatedCount)
+            assertTrue("Confidence must be valid (${ev.confidence})", ev.confidence in 0.35f..0.99f)
+            assertTrue("Reason must be non-blank", ev.reason.isNotBlank())
+        }
+
+        val distinctPresetIds = allEvals.map { it.topPreset.id }.toSet()
+        assertEquals(
+            "All 5 distinct song profiles must select 5 distinct presets (got ${allEvals.map { it.topPreset.title }})",
+            5,
+            distinctPresetIds.size
+        )
+        assertTrue(
+            "Pahari track should select a Pahari/Himalayan preset (got ${pahariEval.topPreset.title})",
+            pahariEval.topPreset.title.contains("Pahari", ignoreCase = true) ||
+                pahariEval.topPreset.title.contains("Nati", ignoreCase = true) ||
+                pahariEval.topPreset.title.contains("Kullu", ignoreCase = true) ||
+                pahariEval.topPreset.title.contains("Himachal", ignoreCase = true)
+        )
+        assertTrue(
+            "Classical track should select an orchestral/classical/symphony/reference preset (got ${classicalEval.topPreset.title})",
+            classicalEval.topPreset.title.contains("Classic", ignoreCase = true) ||
+                classicalEval.topPreset.title.contains("Symphon", ignoreCase = true) ||
+                classicalEval.topPreset.title.contains("Orchestr", ignoreCase = true) ||
+                classicalEval.topPreset.title.contains("Chamber", ignoreCase = true) ||
+                classicalEval.topPreset.title.contains("Acoustic", ignoreCase = true)
+        )
+    }
+
+    @Test
+    fun full236PresetScorer_penalizesClippingAndMuddiness_onBassHeavyLoudAndMuddyTracks() {
+        val indexed = CentroidBankEngine.getIndexed236Presets()
+        val heavyBassPreset = indexed.maxBy { it.bassBoostEnergyDb }
+        val cleanHeadroomPreset = indexed.first { it.bassBoostEnergyDb <= 1.2f && it.lowMidBoostDb <= -0.5f }
+
+        // Loud, heavily compressed, bass-heavy & muddy track
+        val overloadedTelemetry = SelfImprovingAcousticCritic.LiveAcousticTelemetry.fromFft7(
+            fft7 = floatArrayOf(1.90f, 1.80f, 1.48f, 0.85f, 0.80f, 1.05f, 0.95f),
+            spectralCentroidHz = 950f,
+            dynamicRangeDb = 4.8f
+        )
+
+        val overloadedEval = SelfImprovingAcousticCritic.evaluateAll236Presets(
+            telemetry = overloadedTelemetry,
+            trackTitle = "",
+            effectiveTarget = AudioTarget.PHONE_SPEAKER,
+            outputKind = ConnectedOutputKind.PHONE_SPEAKER
+        )
+        val moderateTelemetry = SelfImprovingAcousticCritic.LiveAcousticTelemetry.fromFft7(
+            fft7 = floatArrayOf(0.85f, 0.88f, 0.72f, 0.96f, 1.02f, 0.96f, 0.92f),
+            spectralCentroidHz = 2100f,
+            dynamicRangeDb = 11.2f
+        )
+        val moderateEval = SelfImprovingAcousticCritic.evaluateAll236Presets(
+            telemetry = moderateTelemetry,
+            trackTitle = "",
+            effectiveTarget = AudioTarget.WIRED_USB,
+            outputKind = ConnectedOutputKind.WIRED_HEADPHONES
+        )
+
+        val heavyScoreOverloaded = overloadedEval.scoreForPreset(heavyBassPreset.id)!!
+        val heavyScoreModerate = moderateEval.scoreForPreset(heavyBassPreset.id)!!
+        assertTrue(
+            "Heavy-bass preset (${heavyBassPreset.title}) must be penalized on overloaded phone speaker track " +
+                "(overloaded=$heavyScoreOverloaded vs moderate=$heavyScoreModerate)",
+            heavyScoreOverloaded < heavyScoreModerate - 4.0f
+        )
+        assertNotEquals(
+            "Overloaded bass-heavy track on phone speaker must NOT pick the most aggressive bass-boosting preset",
+            heavyBassPreset.id,
+            overloadedEval.topPreset.id
+        )
+
+        val cleanScoreOverloaded = overloadedEval.scoreForPreset(cleanHeadroomPreset.id)!!
+        assertTrue(
+            "Clean scooped-mud headroom preset (${cleanHeadroomPreset.title}) must beat extreme bass boost " +
+                "(${heavyBassPreset.title}) on overloaded muddy track ($cleanScoreOverloaded vs $heavyScoreOverloaded)",
+            cleanScoreOverloaded > heavyScoreOverloaded
+        )
+    }
+
+    @Test
+    fun pipelineAutoSwitch_enforces3SecondHysteresisAndCooldown_andRespectsManualOverrideUntilNextSong() {
+        StudioEqPipeline.resetAutoPresetSwitchStateForTest()
+        try {
+            val songA = MediaTrackInfo(
+                title = "Acoustic Vocal Ballad",
+                artist = "Adele",
+                packageName = "com.spotify.music",
+                isPlaying = true
+            )
+            val vocalTelemetry = SelfImprovingAcousticCritic.LiveAcousticTelemetry.fromFft7(
+                fft7 = floatArrayOf(0.65f, 0.75f, 0.80f, 1.25f, 1.35f, 1.15f, 1.05f),
+                spectralCentroidHz = 2700f,
+                dynamicRangeDb = 10.5f
+            )
+            val heavyDropTelemetry = SelfImprovingAcousticCritic.LiveAcousticTelemetry.fromFft7(
+                fft7 = floatArrayOf(1.75f, 1.65f, 0.72f, 0.70f, 0.88f, 1.32f, 1.45f),
+                spectralCentroidHz = 1200f,
+                dynamicRangeDb = 6.0f
+            )
+
+            // 1. Track starts -> immediately evaluates all 236 presets
+            var clock = 10_000L
+            val initial = StudioEqPipeline.onTrackChangedEvaluate236Presets(
+                track = songA,
+                telemetry = vocalTelemetry,
+                nowMs = clock
+            )
+            assertTrue("New song must trigger immediate 236-preset switch", initial.shouldSwitch)
+            assertEquals(236, initial.evaluatedCount)
+            assertEquals(350, initial.recommendedRampMs)
+            val initialPresetId = initial.selectedPreset.id
+
+            // 2. Brief mid-song spike (< 3000 ms) must NOT flip preset (hysteresis + cooldown)
+            val untaggedSong = MediaTrackInfo(title = "", artist = "", packageName = "com.spotify.music", isPlaying = true)
+            StudioEqPipeline.resetAutoPresetSwitchStateForTest()
+            val startUntagged = StudioEqPipeline.evaluateMidSongTelemetry236Presets(
+                telemetry = vocalTelemetry,
+                track = untaggedSong,
+                nowMs = 10_000L
+            )
+            assertTrue(startUntagged.shouldSwitch)
+            val startId = startUntagged.selectedPreset.id
+
+            // At +500ms, +1500ms, +2500ms -> still under 3000ms hold -> must NOT switch
+            val t1 = StudioEqPipeline.evaluateMidSongTelemetry236Presets(
+                telemetry = heavyDropTelemetry,
+                track = untaggedSong,
+                nowMs = 10_500L
+            )
+            assertFalse("Must not switch at +500ms", t1.shouldSwitch)
+            assertEquals(startId, t1.selectedPreset.id)
+
+            val t2 = StudioEqPipeline.evaluateMidSongTelemetry236Presets(
+                telemetry = heavyDropTelemetry,
+                track = untaggedSong,
+                nowMs = 12_500L
+            )
+            assertFalse("Must not switch before 3000ms continuous hold", t2.shouldSwitch)
+            assertEquals(startId, t2.selectedPreset.id)
+
+            // At +3600ms (continuous hold >= 3000ms AND cooldown >= 3000ms) -> SHOULD switch cleanly!
+            val t3 = StudioEqPipeline.evaluateMidSongTelemetry236Presets(
+                telemetry = heavyDropTelemetry,
+                track = untaggedSong,
+                nowMs = 13_600L
+            )
+            assertTrue("Sustained clear challenger >= 3000ms must switch", t3.shouldSwitch)
+            assertNotEquals(startId, t3.selectedPreset.id)
+
+            // 3. Manual override pauses auto-switching for the current song, then resumes on next song
+            StudioEqPipeline.onTrackChangedEvaluate236Presets(
+                track = songA,
+                telemetry = vocalTelemetry,
+                nowMs = 20_000L
+            )
+            StudioEqPipeline.recordManualPresetOverrideForCurrentSong(
+                presetId = "harman_2020",
+                presetTitle = "Harman Target 2020",
+                track = songA
+            )
+            assertTrue(StudioEqPipeline.isManualOverridePausedForSong(songA))
+
+            val whileOverridden = StudioEqPipeline.evaluateMidSongTelemetry236Presets(
+                telemetry = heavyDropTelemetry,
+                track = songA,
+                nowMs = 25_000L
+            )
+            assertFalse("Manual override must pause mid-song auto-switching", whileOverridden.shouldSwitch)
+            assertTrue("Decision must report pausedByManualOverride", whileOverridden.pausedByManualOverride)
+
+            // Next song starts -> override automatically clears and full 236-preset re-evaluation runs!
+            val songB = MediaTrackInfo(
+                title = "Symphony No. 5 Classical Orchestra",
+                artist = "Beethoven",
+                packageName = "com.spotify.music",
+                isPlaying = true
+            )
+            val nextSongDecision = StudioEqPipeline.onTrackChangedEvaluate236Presets(
+                track = songB,
+                telemetry = vocalTelemetry,
+                nowMs = 30_000L
+            )
+            assertFalse("Manual override must auto-clear when next song starts", StudioEqPipeline.isManualOverridePausedForSong(songB))
+            assertTrue("New song must trigger fresh 236-preset selection", nextSongDecision.shouldSwitch)
+            assertNotEquals(initialPresetId, nextSongDecision.selectedPreset.id)
+        } finally {
+            StudioEqPipeline.resetAutoPresetSwitchStateForTest()
+        }
+    }
+
+    @Test
+    fun coreTenBandDspEngine_350msGainRamp_smoothlyInterpolatesWithoutClicksOrDiscontinuities() {
+        val dir = File(app.cacheDir, "dsp_ramp_test_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            CoreTenBandDspEngine(dir, sampleRateHz = 48_000).use { dsp ->
+                val flatProfile = DeviceProfile.defaultFor(AudioTarget.WIRED_USB).copy(
+                    bands = List(10) { 0f },
+                    preampDb = -1.0f
+                )
+                val targetProfile = flatProfile.copy(
+                    bands = listOf(5.0f, 4.0f, 2.0f, -2.0f, 0.0f, 2.5f, 3.0f, 2.0f, 3.5f, 2.5f)
+                )
+
+                // Start cleanly from flat
+                dsp.configureFromProfile(flatProfile, rampMs = 0)
+                assertFalse(dsp.isGainRamping)
+                assertEquals(0f, dsp.getActiveBandGainsDb()[0], 0.01f)
+
+                // Initiate 350 ms smooth gain ramp (16,800 frames @ 48 kHz)
+                dsp.transitionToProfile(targetProfile, rampMs = 350)
+                assertTrue("Engine must enter smooth ramp state", dsp.isGainRamping)
+
+                val blockFrames = 480 // 10 ms per block
+                val pcm = FloatArray(blockFrames * 2)
+                var prevSampleL = 0f
+                var maxAdjacentDelta = 0f
+                var phase = 0.0
+                val phaseInc = 2.0 * Math.PI * 440.0 / 48_000.0
+                var midRampBand0 = 0f
+
+                // Process 40 blocks = 400 ms (completes the 350 ms ramp)
+                for (block in 0 until 40) {
+                    for (f in 0 until blockFrames) {
+                        val s = (kotlin.math.sin(phase) * 0.25).toFloat()
+                        phase += phaseInc
+                        pcm[f * 2] = s
+                        pcm[f * 2 + 1] = s
+                    }
+                    dsp.processStereoInterleaved(pcm, blockFrames)
+
+                    for (f in 0 until blockFrames) {
+                        val curL = pcm[f * 2]
+                        val curR = pcm[f * 2 + 1]
+                        assertTrue("PCM output L must stay finite", curL.isFinite())
+                        assertTrue("PCM output R must stay finite", curR.isFinite())
+                        if (block > 0 || f > 0) {
+                            val delta = abs(curL - prevSampleL)
+                            if (delta > maxAdjacentDelta) maxAdjacentDelta = delta
+                        }
+                        prevSampleL = curL
+                    }
+                    if (block == 17) { // ~180 ms (mid-way through 350 ms ramp)
+                        midRampBand0 = dsp.getActiveBandGainsDb()[0]
+                    }
+                }
+
+                assertTrue(
+                    "Mid-ramp gain at ~180ms should be strictly between 0 dB and 5.0 dB (got $midRampBand0 dB)",
+                    midRampBand0 in 1.2f..3.9f
+                )
+                assertFalse("Ramp must complete cleanly after 350ms", dsp.isGainRamping)
+                assertEquals(
+                    "Final band 0 gain must reach target 5.0 dB",
+                    5.0f,
+                    dsp.getActiveBandGainsDb()[0],
+                    0.05f
+                )
+                assertTrue(
+                    "Smooth 350ms ramp must have zero audio clicks/step discontinuities (maxAdjacentDelta=$maxAdjacentDelta)",
+                    maxAdjacentDelta < 0.08f
                 )
             }
         } finally {

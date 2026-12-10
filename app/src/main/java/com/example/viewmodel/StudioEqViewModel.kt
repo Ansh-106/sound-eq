@@ -93,6 +93,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     @Volatile
     private var btVideoTrackDebounceJob: Job? = null
     @Volatile
+    private var presetGainRampJob: Job? = null
+    @Volatile
+    private var manualPresetOverrideSongKey: String? = null
+    @Volatile
     internal var btVideoTrackDebounceCancelledCount: Int = 0
         private set
     @Volatile
@@ -2100,6 +2104,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun unlockPresetsOverride() {
+        manualPresetOverrideSongKey = null
+        com.example.audio.StudioEqPipeline.clearManualPresetOverride()
         _uiState.update {
             it.copy(
                 userOverrodePresets = false,
@@ -3228,11 +3234,46 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         StudioAudioRuntime.instrumentDecoder.reset()
         acousticCritic.resetWindow()
 
+        // Resume AI auto-switching on new song if the user manually overrode a preset on the previous song
+        val newSongKey = com.example.audio.StudioEqPipeline.buildTrackKey(track)
+        val prevOverrideKey = manualPresetOverrideSongKey
+        if (prevOverrideKey != null && newSongKey.isNotBlank() && prevOverrideKey != newSongKey) {
+            manualPresetOverrideSongKey = null
+            com.example.audio.StudioEqPipeline.clearManualPresetOverride()
+            _uiState.update { s ->
+                s.copy(
+                    userOverrodePresets = false,
+                    smartAutoActive = s.aiAccessEnabled && s.aiPresetsEnabled
+                )
+            }
+        }
+
         val state = _uiState.value
         if (!state.aiAccessEnabled) return
         if (!state.autoTuneEnabled && !state.aiAutoEqEnabled) return
 
         val target = effectiveTarget(state)
+        val liveFftFor236 = currentLiveFftOrDefault(track)
+        val telemetry236 = com.example.dsp.SelfImprovingAcousticCritic.LiveAcousticTelemetry.fromFft7(
+            fft7 = liveFftFor236,
+            spectralCentroidHz = StudioAudioRuntime.lastSpectralCentroidHz,
+            dynamicRangeDb = StudioAudioRuntime.lastDynamicRangeDb
+        )
+        val decision236 = com.example.audio.StudioEqPipeline.onTrackChangedEvaluate236Presets(
+            track = track,
+            telemetry = telemetry236,
+            effectiveTarget = target,
+            outputKind = state.liveOutputKind,
+            hiddenPresetIds = state.hiddenBuiltInPresetIds
+        )
+        _uiState.update { s ->
+            s.copy(
+                aiMatchReason = decision236.reason,
+                aiMatchConfidence = decision236.confidence,
+                aiEvaluatedPresetCount = decision236.evaluatedCount
+            )
+        }
+
         val cacheKey = "${target.id}::$titleKey"
         val genToken = debouncedToken ?: cancelAiGeneration()
         aiGenerationJob = viewModelScope.launch(Dispatchers.Default) {
@@ -3645,6 +3686,34 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
 
         val allowFlowAi = state.aiFlowMapEnabled && state.flowAiMode && !state.userOverrodeFlowMap
         val canLiveSmartAuto = state.aiPresetsEnabled && !state.userOverrodePresets
+        if (canLiveSmartAuto) {
+            val liveTelemetry = com.example.dsp.SelfImprovingAcousticCritic.LiveAcousticTelemetry.fromFft7(
+                fft7 = fft7,
+                spectralCentroidHz = StudioAudioRuntime.lastSpectralCentroidHz,
+                dynamicRangeDb = StudioAudioRuntime.lastDynamicRangeDb
+            )
+            val midDecision = com.example.audio.StudioEqPipeline.evaluateMidSongTelemetry236Presets(
+                telemetry = liveTelemetry,
+                track = state.currentTrack,
+                effectiveTarget = effectiveTarget(state),
+                outputKind = state.liveOutputKind,
+                nowMs = nowMs,
+                hiddenPresetIds = state.hiddenBuiltInPresetIds,
+                estimatedBpm = state.estimatedBpm
+            )
+            if (!midDecision.pausedByManualOverride &&
+                (midDecision.reason != state.aiMatchReason ||
+                    kotlin.math.abs(midDecision.confidence - state.aiMatchConfidence) >= 0.04f)
+            ) {
+                _uiState.update { s ->
+                    s.copy(
+                        aiMatchReason = midDecision.reason,
+                        aiMatchConfidence = midDecision.confidence,
+                        aiEvaluatedPresetCount = midDecision.evaluatedCount
+                    )
+                }
+            }
+        }
         val result = songIqEngine.onAudioSpectrumFrame(
             fft7 = fft7,
             nowMs = nowMs,
@@ -3810,6 +3879,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         keepSmartAuto: Boolean = _uiState.value.smartAutoActive
     ) {
         if (!_uiState.value.aiAccessEnabled) return
+        val previousBands10 = _uiState.value.profile.bands
         val baselineKey = activeTasteDeviceKey(_uiState.value)
         if (result.bands.size == 10) {
             putBoundedDeviceMap(lastAiBaselineBands10, baselineKey, result.bands)
@@ -4009,10 +4079,79 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             )
             next.copy(autoRouteMode = recomputeAutoRouteMode(next))
         }
+        val pipeSnap = com.example.audio.StudioEqPipeline.snapshot.value
+        _uiState.update { state ->
+            state.copy(
+                aiMatchReason = pipeSnap.aiMatchReason.ifBlank { state.aiMatchReason },
+                aiMatchConfidence = if (pipeSnap.aiMatchConfidence > 0f) pipeSnap.aiMatchConfidence else state.aiMatchConfidence,
+                aiEvaluatedPresetCount = pipeSnap.aiEvaluatedPresetCount
+            )
+        }
         applyAiOrbitDecisionToUiAndRuntime(result.masterChoreography)
+        val updatedState = _uiState.value
+        val updatedBands10 = updatedState.profile.bands
+        val maxBandDelta = previousBands10.indices.maxOfOrNull { idx ->
+            kotlin.math.abs(updatedBands10.getOrElse(idx) { 0f } - previousBands10.getOrElse(idx) { 0f })
+        } ?: 0f
+        presetGainRampJob?.cancel()
         pushProfileToHardware()
+        if (maxBandDelta >= 0.45f) {
+            val rampMs = result.recommendedRampMs.coerceIn(
+                com.example.dsp.CoreTenBandDspEngine.MIN_GAIN_RAMP_MS,
+                com.example.dsp.CoreTenBandDspEngine.MAX_GAIN_RAMP_MS
+            )
+            StudioAudioRuntime.getCoreDspEngine(getApplication()).transitionToProfile(
+                profile = updatedState.profile,
+                rampMs = rampMs,
+                bypass = updatedState.bypass,
+                lockedNodes = updatedState.lockedFlowNodes
+            )
+        }
         persistDeviceMemoryAsync()
         persistSettingsAsync()
+    }
+
+    /**
+     * Smoothly interpolates 10-band hardware EQ gains over ~350 ms using smoothstep easing
+     * so switching presets produces zero clicks or pops.
+     */
+    private fun rampHardwareProfileTransition(
+        fromBands10: List<Float>,
+        rampMs: Long = com.example.audio.StudioEqPipeline.DEFAULT_PRESET_RAMP_MS
+    ) {
+        presetGainRampJob?.cancel()
+        val finalState = _uiState.value
+        val targetBands10 = finalState.profile.bands
+        val steps = 7
+        val clampedMs = rampMs.coerceIn(300L, 400L)
+        val stepDelayMs = (clampedMs / steps).coerceAtLeast(35L)
+        presetGainRampJob = viewModelScope.launch(Dispatchers.Default) {
+            for (step in 1 until steps) {
+                if (!isActive) return@launch
+                val progress = step.toFloat() / steps.toFloat()
+                val blended10 = com.example.audio.StudioEqPipeline.interpolateBands10(
+                    fromBands = fromBands10,
+                    toBands = targetBands10,
+                    progress01 = progress
+                )
+                val stepState = _uiState.value
+                val stepProfile = stepState.profile.copy(
+                    bands = blended10,
+                    bands15 = EqBandHelper.resample10To15(blended10)
+                )
+                StudioAudioRuntime.applyHardwareProfile(
+                    profile = stepProfile,
+                    effectiveTarget = effectiveTarget(stepState),
+                    bypass = stepState.bypass,
+                    clippingGuard = stepState.clippingGuard,
+                    loudnessMatchedBypass = stepState.loudnessMatchedBypass
+                )
+                delay(stepDelayMs)
+            }
+            if (isActive) {
+                pushProfileToHardware()
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -4102,11 +4241,20 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
-        // Manual preset selection locks Industry/User Presets against AI snap-back until unlocked,
+        // Manual preset selection pauses AI auto-switching for the current song
+        // (automatically resumes when the next song starts or when the user taps "Unlock for AI"),
         // while keeping Sound Separation mode, 360° directional percentages, Phone Speaker safety,
         // and Dolby Synergy fully aligned with the chosen preset.
         acousticCritic.resetWindow()
         StudioAudioRuntime.instrumentDecoder.reset()
+        val currentTrackNow = _uiState.value.currentTrack
+        manualPresetOverrideSongKey = com.example.audio.StudioEqPipeline.buildTrackKey(currentTrackNow)
+            .ifBlank { "__live_stream__" }
+        com.example.audio.StudioEqPipeline.recordManualPresetOverrideForCurrentSong(
+            presetId = preset.id,
+            presetTitle = preset.title,
+            track = currentTrackNow
+        )
         val inferredPresetSepAuto = resolvePresetAutoSeparationMode(preset)
         _uiState.update {
             val nextSepMode = if (!it.userOverrodeSoundSeparationMode) {
@@ -4126,6 +4274,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 userLockedPreamp = false,
                 smartAutoActive = false,
                 activeMatchedPresetTitle = preset.title,
+                aiMatchReason = "Manual override active for this song",
                 soundSeparationMode = nextSepMode,
                 effectiveSoundSeparationMode = resolvedEffectiveSep
             )
@@ -4784,6 +4933,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         val wasActive = activeVmInstance.compareAndSet(this, null)
         cancelBtVideoTrackDebounce()
         cancelAiGeneration()
+        presetGainRampJob?.cancel()
+        presetGainRampJob = null
         val shouldFlush = synchronized(persistLock) {
             persistDeviceMemoryJob?.cancel()
             persistDeviceMemoryJob = null

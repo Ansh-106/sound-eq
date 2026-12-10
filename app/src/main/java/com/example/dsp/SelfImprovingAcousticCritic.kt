@@ -2,7 +2,12 @@ package com.example.dsp
 
 import com.example.data.StudioStorageRepository
 import com.example.model.AudioTarget
+import com.example.model.ConnectedOutputKind
+import com.example.model.MasterDspMode
+import com.example.model.SpatialRenderMode
+import com.example.model.StudioPreset
 import kotlin.math.abs
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -431,6 +436,147 @@ class SelfImprovingAcousticCritic {
         return residual to currentTrainedWeights()
     }
 
+    /**
+     * Live audio telemetry snapshot consumed by [evaluateAll236Presets].
+     * Captures sub-bass, bass, low-mid, mid, vocal presence, treble, air energy,
+     * spectral centroid, and dynamic range from [com.example.audio.AudioTelemetryMonitor].
+     */
+    data class LiveAcousticTelemetry(
+        val subBass: Float = 0.85f,
+        val bass: Float = 0.90f,
+        val lowMid: Float = 0.82f,
+        val mid: Float = 0.92f,
+        val vocalPresence: Float = 0.95f,
+        val treble: Float = 0.90f,
+        val air: Float = 0.85f,
+        val spectralCentroidHz: Float = 1850f,
+        val normalizedCentroid: Float = 0.48f,
+        val dynamicRangeDb: Float = 9.5f,
+        val meanEnergy: Float = 0.88f,
+        val crestFactor: Float = 1.24f
+    ) {
+        fun toFft7(): FloatArray = floatArrayOf(
+            subBass, bass, lowMid, mid, vocalPresence, treble, air
+        )
+
+        companion object {
+            private val BAND_CENTER_HZ = floatArrayOf(48f, 110f, 260f, 950f, 2600f, 6500f, 13000f)
+
+            fun fromFft7(
+                fft7: FloatArray,
+                spectralCentroidHz: Float? = null,
+                dynamicRangeDb: Float? = null
+            ): LiveAcousticTelemetry {
+                val s = safeVal(fft7, 0, 0.85f)
+                val b = safeVal(fft7, 1, 0.90f)
+                val lm = safeVal(fft7, 2, 0.82f)
+                val m = safeVal(fft7, 3, 0.92f)
+                val vp = safeVal(fft7, 4, 0.95f)
+                val tr = safeVal(fft7, 5, 0.90f)
+                val ar = safeVal(fft7, 6, 0.85f)
+                val vals = floatArrayOf(s, b, lm, m, vp, tr, ar)
+                var sum = 0f
+                var maxV = 0.05f
+                var minV = 3.0f
+                var weightedHz = 0f
+                for (i in 0 until 7) {
+                    val v = vals[i]
+                    sum += v
+                    if (v > maxV) maxV = v
+                    if (v < minV) minV = v
+                    weightedHz += v * BAND_CENTER_HZ[i]
+                }
+                val mean = (sum / 7f).coerceAtLeast(0.05f)
+                val computedCentroidHz = (weightedHz / sum.coerceAtLeast(0.05f)).coerceIn(80f, 14000f)
+                val finalCentroidHz = spectralCentroidHz?.takeIf { it.isFinite() && it > 20f }
+                    ?.coerceIn(80f, 16000f) ?: computedCentroidHz
+                val normCentroid = ((log10(finalCentroidHz.toDouble()) - 1.9) / 2.25)
+                    .toFloat()
+                    .coerceIn(0.05f, 0.98f)
+                val crest = (maxV / mean).coerceIn(1.0f, 2.8f)
+                val computedDynamicRange = (20.0 * log10((maxV / minV.coerceAtLeast(0.08f)).toDouble()))
+                    .toFloat()
+                    .coerceIn(3.0f, 18.0f)
+                val finalDynamicRange = dynamicRangeDb?.takeIf { it.isFinite() }
+                    ?.coerceIn(2.0f, 22.0f) ?: computedDynamicRange
+
+                return LiveAcousticTelemetry(
+                    subBass = s,
+                    bass = b,
+                    lowMid = lm,
+                    mid = m,
+                    vocalPresence = vp,
+                    treble = tr,
+                    air = ar,
+                    spectralCentroidHz = finalCentroidHz,
+                    normalizedCentroid = normCentroid,
+                    dynamicRangeDb = finalDynamicRange,
+                    meanEnergy = mean,
+                    crestFactor = crest
+                )
+            }
+
+            private fun safeVal(arr: FloatArray, idx: Int, fallback: Float): Float {
+                if (idx >= arr.size) return fallback
+                val v = arr[idx]
+                return if (v.isFinite()) v.coerceIn(0f, 3.0f) else fallback
+            }
+        }
+    }
+
+    data class Preset236CandidateScore(
+        val preset: StudioPreset,
+        val totalScore: Float,
+        val telemetryScore: Float,
+        val metadataScore: Float,
+        val clippingPenalty: Float,
+        val muddinessPenalty: Float
+    )
+
+    data class Full236PresetEvaluation(
+        val topPreset: StudioPreset,
+        val topScore: Float,
+        val runnerUpPreset: StudioPreset?,
+        val runnerUpScore: Float,
+        val scoreMargin: Float,
+        val confidence: Float,
+        val reason: String,
+        val evaluatedCount: Int,
+        val clippingPenaltyApplied: Float,
+        val muddinessPenaltyApplied: Float,
+        val scoresByPresetId: Map<String, Float>,
+        val topCandidates: List<Preset236CandidateScore>
+    ) {
+        fun scoreForPreset(presetId: String?): Float? = presetId?.let { scoresByPresetId[it] }
+    }
+
+    /** Instance convenience wrapper around [evaluateAll236Presets]. */
+    fun scoreAll236Presets(
+        telemetry: LiveAcousticTelemetry,
+        trackTitle: String = "",
+        trackArtist: String = "",
+        trackGenreHint: String = "",
+        trackPackageName: String = "",
+        effectiveTarget: AudioTarget = AudioTarget.WIRED_USB,
+        outputKind: ConnectedOutputKind = ConnectedOutputKind.WIRED_HEADPHONES,
+        currentPresetId: String? = null,
+        hiddenPresetIds: Set<String> = emptySet(),
+        estimatedBpm: Float = 104f,
+        onsetFlux: Float = 0.24f
+    ): Full236PresetEvaluation = evaluateAll236Presets(
+        telemetry = telemetry,
+        trackTitle = trackTitle,
+        trackArtist = trackArtist,
+        trackGenreHint = trackGenreHint,
+        trackPackageName = trackPackageName,
+        effectiveTarget = effectiveTarget,
+        outputKind = outputKind,
+        currentPresetId = currentPresetId,
+        hiddenPresetIds = hiddenPresetIds,
+        estimatedBpm = estimatedBpm,
+        onsetFlux = onsetFlux
+    )
+
     companion object {
         const val MIN_FRAMES_PER_WINDOW: Int = 16
         const val MAX_WINDOW_FRAMES: Int = 64
@@ -442,6 +588,352 @@ class SelfImprovingAcousticCritic {
         const val SEP_WEIGHT_MAX: Float = 1.25f
         const val OBJ_GAIN_MIN: Float = 0.80f
         const val OBJ_GAIN_MAX: Float = 1.30f
+
+        /**
+         * Evaluates and scores **every single one of all 236 selectable built-in presets**
+         * against both live audio telemetry and track metadata, penalizing presets that would
+         * cause clipping or muddiness on bass-heavy, loud, or congested tracks.
+         */
+        fun evaluateAll236Presets(
+            telemetry: LiveAcousticTelemetry,
+            trackTitle: String = "",
+            trackArtist: String = "",
+            trackGenreHint: String = "",
+            trackPackageName: String = "",
+            effectiveTarget: AudioTarget = AudioTarget.WIRED_USB,
+            outputKind: ConnectedOutputKind = ConnectedOutputKind.WIRED_HEADPHONES,
+            currentPresetId: String? = null,
+            hiddenPresetIds: Set<String> = emptySet(),
+            estimatedBpm: Float = 104f,
+            onsetFlux: Float = 0.24f
+        ): Full236PresetEvaluation {
+            val catalog = CentroidBankEngine.getIndexed236Presets()
+            val fft7 = telemetry.toFft7()
+            val combinedMetaRaw = listOf(trackTitle, trackArtist, trackGenreHint)
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+                .trim()
+            val cleanMetaLower = combinedMetaRaw.lowercase()
+            val metaWordSet = extractMetaWordSet(cleanMetaLower)
+            val hasMeaningfulMetadata = cleanMetaLower.isNotBlank() && cleanMetaLower != "live acoustic stream"
+
+            val songClassification = PresetLibraryAiIntelligence.classifySongAndSection(
+                fft7 = fft7,
+                cleanTitle = cleanMetaLower,
+                packageName = trackPackageName,
+                estimatedBpm = estimatedBpm,
+                onsetFlux = onsetFlux,
+                meanEnergy = telemetry.meanEnergy,
+                crestRatio = telemetry.crestFactor
+            )
+
+            // Precompute live track overload / muddiness diagnostics
+            val bassEnergy = telemetry.subBass * 0.55f + telemetry.bass * 0.45f
+            val bassHeavyTrack = bassEnergy >= 1.16f || telemetry.subBass >= 1.28f || telemetry.bass >= 1.24f
+            val loudCompressedTrack = telemetry.meanEnergy >= 1.02f || telemetry.dynamicRangeDb <= 6.8f
+            val mudExcess = (telemetry.lowMid - telemetry.vocalPresence * 0.72f).coerceAtLeast(0f)
+            val muddyTrack = telemetry.lowMid >= 1.06f || mudExcess >= 0.24f
+            val isPhoneSpeaker = effectiveTarget == AudioTarget.PHONE_SPEAKER ||
+                outputKind == ConnectedOutputKind.PHONE_SPEAKER
+
+            val scoresById = HashMap<String, Float>(catalog.size * 2)
+            var bestCandidate: Preset236CandidateScore? = null
+            var runnerUpCandidate: Preset236CandidateScore? = null
+            var bestEntry: CentroidBankEngine.Preset236IndexEntry? = null
+            var evaluatedCount = 0
+
+            val topFive = ArrayList<Preset236CandidateScore>(6)
+
+            for (entry in catalog) {
+                evaluatedCount++
+                val isHidden = entry.id in hiddenPresetIds
+
+                // 1. Live Audio Telemetry Fit (7-band signature + spectral centroid + dynamic range)
+                var diff7 = 0f
+                val sig7 = entry.acousticSignature7
+                diff7 += abs(telemetry.subBass - sig7[0]) * 1.25f
+                diff7 += abs(telemetry.bass - sig7[1]) * 1.15f
+                diff7 += abs(telemetry.lowMid - sig7[2]) * 1.00f
+                diff7 += abs(telemetry.mid - sig7[3]) * 1.15f
+                diff7 += abs(telemetry.vocalPresence - sig7[4]) * 1.20f
+                diff7 += abs(telemetry.treble - sig7[5]) * 1.05f
+                diff7 += abs(telemetry.air - sig7[6]) * 0.90f
+                val weightedMae7 = diff7 / 7.70f
+                val spectrumFit = (12.5f - weightedMae7 * 17.5f).coerceIn(-6.0f, 12.5f)
+
+                val centroidDiff = abs(telemetry.normalizedCentroid - entry.spectralCentroidNorm)
+                val centroidScore = ((1f - centroidDiff * 2.1f) * 4.2f).coerceIn(-2.2f, 4.2f)
+
+                val drDiff = abs(telemetry.dynamicRangeDb - entry.preferredDynamicRangeDb)
+                val dynamicRangeScore = ((1f - (drDiff / 9.0f)) * 4.0f).coerceIn(-2.5f, 4.0f)
+
+                val songTypeBonus = if (entry.songType == songClassification.songType) 5.5f else 0f
+
+                // Psychoacoustic contour synergy
+                var contourSynergy = 0f
+                if (telemetry.vocalPresence >= 1.05f && entry.vocalPresenceBoostDb in 0.4f..3.6f && entry.bassBoostEnergyDb <= 2.4f) {
+                    contourSynergy += 1.6f
+                }
+                if (telemetry.dynamicRangeDb >= 11.5f && entry.loudnessLoad <= 0.45f) {
+                    contourSynergy += 1.8f
+                }
+                if (telemetry.subBass >= 1.20f && entry.preset.masterDsp == MasterDspMode.VOCAL_CLARITY) {
+                    contourSynergy -= 3.2f
+                }
+
+                // Output hardware fit
+                var targetBonus = 0f
+                if (isPhoneSpeaker && entry.preset.spatialMode == SpatialRenderMode.CROSSTALK_CANCEL) {
+                    targetBonus += 1.8f
+                } else if (outputKind == ConnectedOutputKind.USB_DAC && entry.preset.masterDsp == MasterDspMode.REFERENCE_LINEAR) {
+                    targetBonus += 1.6f
+                } else if (outputKind == ConnectedOutputKind.BLUETOOTH_SPEAKER && entry.bassBoostEnergyDb in 1.0f..3.5f) {
+                    targetBonus += 1.1f
+                }
+
+                val telemetryScore = spectrumFit + centroidScore + dynamicRangeScore + songTypeBonus + contourSynergy + targetBonus
+
+                // 2. Track Metadata Matching (title, artist, genre/mood keywords)
+                var metadataScore = 0f
+                if (hasMeaningfulMetadata) {
+                    val titleLower = entry.title.lowercase()
+                    var exactBonus = 0f
+                    if (containsWholePhrase(cleanMetaLower, titleLower)) {
+                        exactBonus = 28.0f + (titleLower.length.coerceAtMost(22) * 0.25f)
+                    } else {
+                        for (phrase in entry.exactPhrases) {
+                            if (containsWholePhrase(cleanMetaLower, phrase)) {
+                                exactBonus = max(exactBonus, 23.0f + (phrase.length.coerceAtMost(18) * 0.22f))
+                            }
+                        }
+                    }
+                    var specificHits = 0
+                    for (tok in entry.specificTokens) {
+                        if (tok in metaWordSet) {
+                            specificHits++
+                            if (specificHits >= 4) break
+                        }
+                    }
+                    var tagHits = 0
+                    for (tag in entry.genreMoodTags) {
+                        if (tag in metaWordSet) {
+                            tagHits++
+                            if (tagHits >= 5) break
+                        }
+                    }
+                    metadataScore = when {
+                        exactBonus > 0f -> exactBonus + (specificHits * 1.8f).coerceAtMost(5.0f)
+                        specificHits > 0 -> (16.0f + (specificHits - 1) * 4.2f + tagHits * 0.6f).coerceAtMost(25.0f)
+                        tagHits > 0 -> (tagHits * 2.8f).coerceAtMost(11.5f)
+                        else -> 0f
+                    }
+                }
+
+                // 3. Clipping & Muddiness Protection Penalties
+                var clippingPenalty = 0f
+                if (bassHeavyTrack || loudCompressedTrack) {
+                    val bassSeverity = ((bassEnergy - 1.05f) / 0.65f).coerceIn(0f, 1.4f)
+                    val loudSeverity = (
+                        ((telemetry.meanEnergy - 0.95f) / 0.55f).coerceIn(0f, 1.2f) +
+                            ((7.5f - telemetry.dynamicRangeDb) / 4.5f).coerceIn(0f, 1.2f)
+                        ).coerceIn(0f, 1.5f)
+                    val overloadSeverity = max(bassSeverity, loudSeverity)
+
+                    if (entry.bassBoostEnergyDb > 1.8f) {
+                        clippingPenalty += (entry.bassBoostEnergyDb - 1.8f) * (1.55f + overloadSeverity * 1.45f)
+                    }
+                    if (entry.maxPositiveBoostDb > 3.2f) {
+                        clippingPenalty += (entry.maxPositiveBoostDb - 3.2f) * (1.15f + overloadSeverity * 1.10f)
+                    }
+                    if (entry.preset.bassBoost && bassHeavyTrack) {
+                        clippingPenalty += 2.6f * bassSeverity.coerceAtLeast(0.5f)
+                    }
+                    if (entry.preset.subExciterAmount >= 0.55f && bassHeavyTrack) {
+                        clippingPenalty += 1.9f * bassSeverity.coerceAtLeast(0.5f)
+                    }
+                    if (entry.headroomPreampDb > -0.6f && loudCompressedTrack) {
+                        clippingPenalty += (entry.headroomPreampDb + 0.6f) * 2.4f
+                    }
+                    if (entry.loudnessLoad > 0.68f && loudCompressedTrack) {
+                        clippingPenalty += (entry.loudnessLoad - 0.68f) * 8.5f
+                    }
+                }
+                if (isPhoneSpeaker && entry.bassBoostEnergyDb > 2.2f) {
+                    clippingPenalty += (entry.bassBoostEnergyDb - 2.2f) * 2.1f
+                }
+                clippingPenalty = clippingPenalty.coerceIn(0f, 18.0f)
+
+                var muddinessPenalty = 0f
+                if (muddyTrack || bassHeavyTrack) {
+                    val mudSeverity = max(
+                        ((telemetry.lowMid - 0.95f) / 0.55f).coerceIn(0f, 1.4f),
+                        (mudExcess / 0.35f).coerceIn(0f, 1.4f)
+                    )
+                    if (entry.lowMidBoostDb > 0.35f) {
+                        muddinessPenalty += (entry.lowMidBoostDb - 0.35f) * (2.2f + mudSeverity * 1.8f)
+                    }
+                    if (entry.bassBoostEnergyDb > 2.5f && entry.vocalPresenceBoostDb < 0f && muddyTrack) {
+                        muddinessPenalty += 2.2f * mudSeverity.coerceAtLeast(0.5f)
+                    }
+                }
+                muddinessPenalty = muddinessPenalty.coerceIn(0f, 12.0f)
+                val cleanMudBonus = if (muddyTrack && entry.lowMidBoostDb <= -0.5f && entry.vocalPresenceBoostDb >= 0.4f) {
+                    2.2f
+                } else {
+                    0f
+                }
+
+                val tinyTieBreak = if (currentPresetId != null && entry.id == currentPresetId) 0.15f else 0f
+                val hiddenPenalty = if (isHidden) -1000f else 0f
+
+                val rawTotal = telemetryScore + metadataScore + cleanMudBonus + tinyTieBreak - clippingPenalty - muddinessPenalty + hiddenPenalty
+                val safeTotal = if (rawTotal.isFinite()) rawTotal else -999f
+                scoresById[entry.id] = safeTotal
+
+                val candidate = Preset236CandidateScore(
+                    preset = entry.preset,
+                    totalScore = safeTotal,
+                    telemetryScore = telemetryScore,
+                    metadataScore = metadataScore,
+                    clippingPenalty = clippingPenalty,
+                    muddinessPenalty = muddinessPenalty
+                )
+
+                if (bestCandidate == null || safeTotal > bestCandidate.totalScore) {
+                    runnerUpCandidate = bestCandidate
+                    bestCandidate = candidate
+                    bestEntry = entry
+                } else if (runnerUpCandidate == null || safeTotal > runnerUpCandidate.totalScore) {
+                    runnerUpCandidate = candidate
+                }
+
+                if (topFive.size < 5 || safeTotal > topFive.last().totalScore) {
+                    topFive.add(candidate)
+                    topFive.sortByDescending { it.totalScore }
+                    if (topFive.size > 5) topFive.removeAt(topFive.lastIndex)
+                }
+            }
+
+            val winner = bestCandidate ?: Preset236CandidateScore(
+                preset = catalog.first().preset,
+                totalScore = 0f,
+                telemetryScore = 0f,
+                metadataScore = 0f,
+                clippingPenalty = 0f,
+                muddinessPenalty = 0f
+            )
+            val winnerEntry = bestEntry ?: catalog.first()
+            val runnerScore = runnerUpCandidate?.totalScore ?: (winner.totalScore - 1f)
+            val margin = (winner.totalScore - runnerScore).coerceAtLeast(0f)
+
+            val rawConfidence = (
+                0.42f +
+                    (winner.telemetryScore.coerceIn(0f, 22f) / 22f) * 0.24f +
+                    (winner.metadataScore.coerceIn(0f, 28f) / 28f) * 0.22f +
+                    (margin.coerceIn(0f, 8f) / 8f) * 0.14f -
+                    ((winner.clippingPenalty + winner.muddinessPenalty) * 0.02f)
+                ).coerceIn(0.30f, 0.99f)
+            val safeConfidence = if (rawConfidence.isFinite()) rawConfidence else 0.72f
+
+            val reason = buildMatchReason(
+                winner = winner,
+                entry = winnerEntry,
+                telemetry = telemetry,
+                songType = songClassification.songType,
+                bassHeavyTrack = bassHeavyTrack,
+                loudCompressedTrack = loudCompressedTrack,
+                muddyTrack = muddyTrack
+            )
+
+            return Full236PresetEvaluation(
+                topPreset = winner.preset,
+                topScore = winner.totalScore,
+                runnerUpPreset = runnerUpCandidate?.preset,
+                runnerUpScore = runnerScore,
+                scoreMargin = margin,
+                confidence = safeConfidence,
+                reason = reason,
+                evaluatedCount = evaluatedCount,
+                clippingPenaltyApplied = winner.clippingPenalty,
+                muddinessPenaltyApplied = winner.muddinessPenalty,
+                scoresByPresetId = scoresById,
+                topCandidates = topFive
+            )
+        }
+
+        private fun buildMatchReason(
+            winner: Preset236CandidateScore,
+            entry: CentroidBankEngine.Preset236IndexEntry,
+            telemetry: LiveAcousticTelemetry,
+            songType: PresetLibraryAiIntelligence.SongType,
+            bassHeavyTrack: Boolean,
+            loudCompressedTrack: Boolean,
+            muddyTrack: Boolean
+        ): String {
+            return when {
+                muddyTrack && entry.lowMidBoostDb <= -0.4f ->
+                    "Cleaned muddy low-mids + vocal clarity"
+                (bassHeavyTrack || loudCompressedTrack) && entry.bassBoostEnergyDb <= 2.2f && entry.headroomPreampDb <= -0.6f ->
+                    "Controlled heavy bass + safe headroom"
+                songType == PresetLibraryAiIntelligence.SongType.INDIAN_FOLK_PAHARI ->
+                    "Matched Pahari folk rhythm + bright acoustics"
+                songType == PresetLibraryAiIntelligence.SongType.CLASSICAL_ORCHESTRAL || telemetry.dynamicRangeDb >= 12.5f ->
+                    "Matched wide orchestral dynamic range"
+                songType == PresetLibraryAiIntelligence.SongType.ELECTRONIC_EDM_CLUB ->
+                    "Matched tight sub-bass + crisp synth air"
+                songType == PresetLibraryAiIntelligence.SongType.HIPHOP_TRAP_RNB ->
+                    "Matched deep 808 punch + clean vocals"
+                songType == PresetLibraryAiIntelligence.SongType.ROCK_METAL_PUNK ->
+                    "Matched driving guitars + punchy mids"
+                songType == PresetLibraryAiIntelligence.SongType.JAZZ_BLUES_SOUL ->
+                    "Matched warm lounge mids + smooth brass"
+                songType == PresetLibraryAiIntelligence.SongType.ACOUSTIC_BALLAD_CHILL ->
+                    "Matched warm vocals + acoustic mids"
+                songType == PresetLibraryAiIntelligence.SongType.SPEECH_PODCAST ->
+                    "Matched crisp vocal presence + low-rumble cut"
+                winner.metadataScore >= 16f && telemetry.vocalPresence >= 1.0f ->
+                    "Matched track genre + clear vocal presence"
+                telemetry.vocalPresence >= 1.05f && telemetry.treble >= 0.95f ->
+                    "Matched warm vocals + airy treble detail"
+                telemetry.subBass >= 1.15f ->
+                    "Matched deep low-end + balanced highs"
+                else ->
+                    "Matched spectral balance across 236 presets"
+            }
+        }
+
+        private fun extractMetaWordSet(cleanLower: String): Set<String> {
+            if (cleanLower.isBlank()) return emptySet()
+            val out = HashSet<String>(16)
+            var start = -1
+            for (i in cleanLower.indices) {
+                val c = cleanLower[i]
+                val isWord = (c in 'a'..'z') || (c in '0'..'9')
+                if (isWord) {
+                    if (start < 0) start = i
+                } else if (start >= 0) {
+                    if (i - start >= 2) out.add(cleanLower.substring(start, i))
+                    start = -1
+                }
+            }
+            if (start >= 0 && cleanLower.length - start >= 2) {
+                out.add(cleanLower.substring(start))
+            }
+            return out
+        }
+
+        private fun containsWholePhrase(haystack: String, phrase: String): Boolean {
+            if (phrase.isBlank() || haystack.length < phrase.length) return false
+            var idx = haystack.indexOf(phrase)
+            while (idx >= 0) {
+                val beforeOk = idx == 0 || !haystack[idx - 1].isLetterOrDigit()
+                val afterIdx = idx + phrase.length
+                val afterOk = afterIdx >= haystack.length || !haystack[afterIdx].isLetterOrDigit()
+                if (beforeOk && afterOk) return true
+                idx = haystack.indexOf(phrase, idx + 1)
+            }
+            return false
+        }
 
         /**
          * Folds an autonomous acoustic self-refinement gently into an existing per-device

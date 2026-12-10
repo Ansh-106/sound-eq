@@ -1307,6 +1307,14 @@ object StudioAudioRuntime {
         onMixerMemoryTrimCallback?.invoke(level)
     }
 
+    @Volatile
+    var lastSpectralCentroidHz: Float = 1850f
+        private set
+
+    @Volatile
+    var lastDynamicRangeDb: Float = 9.5f
+        private set
+
     fun publishTelemetry(
         peakDb: Float,
         levels: FloatArray,
@@ -1314,8 +1322,16 @@ object StudioAudioRuntime {
         fft7: FloatArray,
         focusX: Float = 0.5f,
         focusY: Float = 0.5f,
-        rta15: FloatArray? = null
+        rta15: FloatArray? = null,
+        spectralCentroidHz: Float = Float.NaN,
+        dynamicRangeDb: Float = Float.NaN
     ) {
+        if (spectralCentroidHz.isFinite() && spectralCentroidHz > 20f) {
+            lastSpectralCentroidHz = spectralCentroidHz.coerceIn(60f, 18000f)
+        }
+        if (dynamicRangeDb.isFinite() && dynamicRangeDb > 0f) {
+            lastDynamicRangeDb = dynamicRangeDb.coerceIn(2.0f, 24.0f)
+        }
         _masterPeakDb.value = if (peakDb.isFinite()) peakDb else -75f
         var hasFftEnergy = false
         for (i in 0 until fft7.size) {

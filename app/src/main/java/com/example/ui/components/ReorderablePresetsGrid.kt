@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -176,6 +177,7 @@ fun ReorderablePresetsGrid(
                         androidx.compose.runtime.key(preset.id) {
                         val isActive = activeMatchedPresetTitle == preset.title ||
                             (!smartAutoActive && currentProfileName == preset.title)
+                        val isAiChosen = isActive && smartAutoActive && !userOverrodePresets
                         val isDragging = draggingPresetId == preset.id
                         val isDropTarget = hoverTargetId == preset.id
                         val isFocused = isArrangeMode && focusedPresetId == preset.id
@@ -190,20 +192,28 @@ fun ReorderablePresetsGrid(
                             label = "preset_card_scale"
                         )
 
-                        val accentColor = MaterialTheme.colorScheme.primary
+                        val accentColor = if (isAiChosen) studioColors.liveEmerald else MaterialTheme.colorScheme.primary
                         val containerColor = when {
-                            isDragging || isActive -> MaterialTheme.colorScheme.primaryContainer
+                            isDragging -> MaterialTheme.colorScheme.primaryContainer
+                            isAiChosen -> studioColors.liveEmeraldContainer.copy(alpha = 0.78f)
+                            isActive -> MaterialTheme.colorScheme.primaryContainer
                             isDropTarget -> studioColors.liveEmeraldContainer
                             else -> MaterialTheme.colorScheme.surfaceVariant
                         }
                         val borderColor = when {
-                            isDragging || isActive -> accentColor
+                            isDragging -> MaterialTheme.colorScheme.primary
+                            isAiChosen -> studioColors.liveEmerald
+                            isActive -> accentColor
                             isDropTarget -> studioColors.liveEmerald
                             isFocused -> MaterialTheme.colorScheme.error
                             isArrangeMode -> studioColors.bypassAmber.copy(alpha = 0.7f)
                             else -> studioColors.cardBorder
                         }
-                        val borderWidth = if (isDragging || isDropTarget || isFocused || isActive) 0.75.dp else 0.5.dp
+                        val borderWidth = when {
+                            isAiChosen -> 1.25.dp
+                            isDragging || isDropTarget || isFocused || isActive -> 0.75.dp
+                            else -> 0.5.dp
+                        }
 
                         Box(
                             modifier = Modifier
@@ -284,7 +294,34 @@ fun ReorderablePresetsGrid(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
-                                        if (isActive && userOverrodePresets && !isArrangeMode) {
+                                        if (isAiChosen && !isArrangeMode) {
+                                            Spacer(Modifier.width(4.dp))
+                                            Surface(
+                                                color = studioColors.liveEmerald.copy(alpha = 0.16f),
+                                                shape = RoundedCornerShape(999.dp),
+                                                border = BorderStroke(0.5.dp, studioColors.liveEmerald.copy(alpha = 0.65f)),
+                                                modifier = Modifier.testTag("ai_chosen_badge_${preset.id}")
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.AutoAwesome,
+                                                        contentDescription = "AI chosen preset",
+                                                        tint = studioColors.liveEmerald,
+                                                        modifier = Modifier.size(10.dp)
+                                                    )
+                                                    Text(
+                                                        text = "AI",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = studioColors.liveEmerald
+                                                    )
+                                                }
+                                            }
+                                        } else if (isActive && userOverrodePresets && !isArrangeMode) {
                                             Spacer(Modifier.width(4.dp))
                                             Icon(
                                                 imageVector = Icons.Filled.Lock,

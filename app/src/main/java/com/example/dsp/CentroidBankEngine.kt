@@ -3,10 +3,12 @@ package com.example.dsp
 import com.example.model.BetaDspMode
 import com.example.model.MasterDspMode
 import com.example.model.SpatialRenderMode
+import com.example.model.StudioPreset
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
@@ -880,5 +882,169 @@ class CentroidBankEngine(private val bankDir: File) : Closeable {
             StereoArchetype("Pinpoint Azimuth 360", floatArrayOf(1.0f, 1.4f, 1.1f, 0.9f, 1.1f, 1.2f), 1.28f, 0.64f, 1.30f, 0.50f, 0.20f, 0, 0.64f, 5),
             StereoArchetype("Cinema Surround Stage", floatArrayOf(1.6f, 1.3f, 0.9f, 0.8f, 1.0f, 1.3f), 1.26f, 0.66f, 1.34f, 0.58f, 0.30f, 0, 0.66f, 4)
         )
+
+        private val indexed236PresetsLazy: List<Preset236IndexEntry> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+            buildPreset236Index()
+        }
+
+        /**
+         * Returns all 236 selectable built-in presets indexed with 10-band profiles,
+         * genre/mood tags, spectral centroids, and loudness/headroom characteristics.
+         */
+        fun getIndexed236Presets(): List<Preset236IndexEntry> = indexed236PresetsLazy
+
+        /** Exact count of indexed selectable presets (236). */
+        fun indexed236PresetCount(): Int = indexed236PresetsLazy.size
+
+        private fun buildPreset236Index(): List<Preset236IndexEntry> {
+            val baseIndexed = PresetLibraryAiIntelligence.indexedPresets
+            val logBandPositions = floatArrayOf(0.05f, 0.12f, 0.21f, 0.31f, 0.42f, 0.54f, 0.66f, 0.78f, 0.89f, 0.98f)
+            return baseIndexed.map { item ->
+                val p = item.preset
+                val b10 = FloatArray(10) { idx ->
+                    val raw = p.bands.getOrElse(idx) { 0f }
+                    if (raw.isFinite()) raw.coerceIn(-12f, 12f) else 0f
+                }
+
+                var maxPos = 0f
+                var posSum = 0f
+                var weightedPos = 0f
+                var totalWeight = 0f
+                for (i in 0 until 10) {
+                    val g = b10[i]
+                    if (g > maxPos) maxPos = g
+                    if (g > 0f) posSum += g
+                    val linWeight = (g + 8.5f).coerceAtLeast(0.5f)
+                    weightedPos += linWeight * logBandPositions[i]
+                    totalWeight += linWeight
+                }
+                val centroidNorm = (weightedPos / totalWeight.coerceAtLeast(1f)).coerceIn(0.08f, 0.95f)
+                val bassBoostEnergy = ((b10[0].coerceAtLeast(0f) + b10[1].coerceAtLeast(0f) + b10[2].coerceAtLeast(0f)) / 3f)
+                val lowMidBoost = b10[3]
+                val vocalPresenceBoost = ((b10[5] + b10[6] + b10[7]) / 3f)
+                val trebleAirBoost = ((b10[8] + b10[9]) / 2f)
+
+                val preamp = if (p.preampDb.isFinite()) p.preampDb.coerceIn(-6f, 3f) else -0.6f
+                val ceiling = if (p.limiterCeilingDb.isFinite()) p.limiterCeilingDb.coerceIn(-3f, -0.1f) else -0.5f
+
+                // Estimate loudness/compression load (0 = airy/reference, 1 = heavy club/bass boost)
+                var load = (posSum / 32f).coerceIn(0f, 0.55f)
+                load += (bassBoostEnergy / 8f).coerceIn(0f, 0.22f)
+                if (p.bassBoost) load += 0.14f
+                if (p.subExciterAmount >= 0.55f) load += 0.12f
+                if (p.masterDsp == MasterDspMode.CLUB_PUNCH) load += 0.12f
+                if (p.masterDsp == MasterDspMode.REFERENCE_LINEAR) load -= 0.12f
+                if (preamp <= -1.2f) load -= 0.08f
+                val loudnessLoad = load.coerceIn(0.05f, 1.0f)
+
+                val preferredDynamicRangeDb = when (item.songType) {
+                    PresetLibraryAiIntelligence.SongType.CLASSICAL_ORCHESTRAL -> 14.0f
+                    PresetLibraryAiIntelligence.SongType.CINEMA_SOUNDTRACK -> 13.0f
+                    PresetLibraryAiIntelligence.SongType.JAZZ_BLUES_SOUL -> 12.2f
+                    PresetLibraryAiIntelligence.SongType.ACOUSTIC_BALLAD_CHILL -> 11.4f
+                    PresetLibraryAiIntelligence.SongType.INDIAN_FOLK_PAHARI -> 10.6f
+                    PresetLibraryAiIntelligence.SongType.WORLD_TRADITIONAL -> 10.4f
+                    PresetLibraryAiIntelligence.SongType.SPEECH_PODCAST -> 9.0f
+                    PresetLibraryAiIntelligence.SongType.LATIN_REGGAE_AFRO -> 8.8f
+                    PresetLibraryAiIntelligence.SongType.BOLLYWOOD_DESI_POP -> 8.6f
+                    PresetLibraryAiIntelligence.SongType.POP_MODERN_VOCAL -> 8.6f
+                    PresetLibraryAiIntelligence.SongType.GAMING_ESPORTS -> 8.4f
+                    PresetLibraryAiIntelligence.SongType.ROCK_METAL_PUNK -> 7.8f
+                    PresetLibraryAiIntelligence.SongType.HIPHOP_TRAP_RNB -> 7.0f
+                    PresetLibraryAiIntelligence.SongType.ELECTRONIC_EDM_CLUB -> 6.4f
+                }
+
+                val exactPhraseSet = item.exactMatchPhrases.toSet()
+                val specificTokenSet = item.specificTokens.toSet()
+                val tags = LinkedHashSet<String>()
+                tags.addAll(specificTokenSet)
+                tags.addAll(exactPhraseSet)
+                val metaSource = "${p.title} ${p.category} ${p.subtitle} ${item.songType.label} ${p.soundSeparationMode.label}".lowercase()
+                metaSource.split(Regex("[^a-z0-9+]+")).forEach { tok ->
+                    if (tok.length >= 3) tags.add(tok)
+                }
+                if (p.bassBoost || bassBoostEnergy >= 2.6f) {
+                    tags.add("bass")
+                    tags.add("sub")
+                    tags.add("punch")
+                }
+                if (p.vocalClarity || vocalPresenceBoost >= 1.5f) {
+                    tags.add("vocal")
+                    tags.add("vocals")
+                    tags.add("clarity")
+                }
+                if (p.trebleAir || trebleAirBoost >= 1.6f) {
+                    tags.add("bright")
+                    tags.add("air")
+                    tags.add("sparkle")
+                }
+                if (lowMidBoost <= -0.8f) {
+                    tags.add("clean")
+                    tags.add("crisp")
+                }
+                if (p.masterDsp == MasterDspMode.REFERENCE_LINEAR) {
+                    tags.add("flat")
+                    tags.add("reference")
+                    tags.add("studio")
+                }
+                if (p.masterDsp == MasterDspMode.STUDIO_GLUE || p.masterDsp == MasterDspMode.LATE_NIGHT_LOUDNESS) {
+                    tags.add("warm")
+                    tags.add("analog")
+                }
+
+                Preset236IndexEntry(
+                    preset = p,
+                    id = p.id,
+                    title = p.title,
+                    category = p.category,
+                    bands10 = b10,
+                    acousticSignature7 = item.acousticSignature7.copyOf(),
+                    genreMoodTags = tags,
+                    exactPhrases = exactPhraseSet,
+                    specificTokens = specificTokenSet,
+                    songType = item.songType,
+                    maxPositiveBoostDb = max(0f, maxPos),
+                    bassBoostEnergyDb = bassBoostEnergy,
+                    lowMidBoostDb = lowMidBoost,
+                    vocalPresenceBoostDb = vocalPresenceBoost,
+                    trebleAirBoostDb = trebleAirBoost,
+                    headroomPreampDb = preamp,
+                    limiterCeilingDb = ceiling,
+                    loudnessLoad = loudnessLoad,
+                    spectralCentroidNorm = centroidNorm,
+                    preferredDynamicRangeDb = preferredDynamicRangeDb
+                )
+            }
+        }
     }
+
+    /**
+     * Complete acoustic, metadata, and headroom index entry for a single selectable preset
+     * in Studio EQ's 236-preset library (used by [SelfImprovingAcousticCritic.evaluateAll236Presets]).
+     */
+    data class Preset236IndexEntry(
+        val preset: StudioPreset,
+        val id: String,
+        val title: String,
+        val category: String,
+        val bands10: FloatArray,
+        val acousticSignature7: FloatArray,
+        val genreMoodTags: Set<String>,
+        val exactPhrases: Set<String>,
+        val specificTokens: Set<String>,
+        val songType: PresetLibraryAiIntelligence.SongType,
+        val maxPositiveBoostDb: Float,
+        val bassBoostEnergyDb: Float,
+        val lowMidBoostDb: Float,
+        val vocalPresenceBoostDb: Float,
+        val trebleAirBoostDb: Float,
+        val headroomPreampDb: Float,
+        val limiterCeilingDb: Float,
+        val loudnessLoad: Float,
+        val spectralCentroidNorm: Float,
+        val preferredDynamicRangeDb: Float
+    )
+
+    /** Convenience accessor to the lazily built full 236-preset AI index. */
+    fun getPreset236Catalog(): List<Preset236IndexEntry> = indexed236PresetsLazy
 }

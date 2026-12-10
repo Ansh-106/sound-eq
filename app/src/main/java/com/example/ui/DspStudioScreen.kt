@@ -1288,7 +1288,11 @@ fun DspStudioScreen(
                                     sectionAiEnabled = state.aiPresetsEnabled,
                                     manualLocked = state.userOverrodePresets,
                                     onToggleSectionAi = onToggleAiPresets,
-                                    onUnlockForAi = onUnlockPresets
+                                    onUnlockForAi = onUnlockPresets,
+                                    aiSelectedPresetName = if (state.smartAutoActive) state.activeMatchedPresetTitle else null,
+                                    aiMatchReason = state.aiMatchReason.ifBlank { null },
+                                    aiMatchConfidence = state.aiMatchConfidence.takeIf { it > 0f },
+                                    evaluatedPresetCount = state.aiEvaluatedPresetCount
                                 )
 
                                 Surface(

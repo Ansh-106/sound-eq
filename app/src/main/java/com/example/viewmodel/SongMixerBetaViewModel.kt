@@ -14,6 +14,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.StudioAudioRuntime
 import com.example.audio.StudioAudioService
+import com.example.audio.StudioEqPipeline
 import com.example.data.YouTubeAudioSearchClient
 import com.example.data.YouTubeAudioTrack
 import com.example.dsp.SongMixerBetaEngine
@@ -22,6 +23,7 @@ import com.example.model.DeckControlMode
 import com.example.model.HybridMixerMode
 import com.example.model.LiveDjFxState
 import com.example.model.LiveStemFocus
+import com.example.model.MediaTrackInfo
 import com.example.model.MixerDeckId
 import com.example.model.SongMixerBetaState
 import kotlinx.coroutines.Dispatchers
@@ -331,6 +333,11 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             resolvingYouTubeTrackId = null
             if (decoded) {
                 youtubeError = null
+                publishDeckTrackMetadataForAi(
+                    title = track.title,
+                    artist = track.artist,
+                    isPlaying = engine.hasAnyDeckPlaying()
+                )
                 syncSnapshot()
                 onLoaded()
             } else {
@@ -351,8 +358,16 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             val displayName = withContext(Dispatchers.IO) {
                 resolveDisplayName(app, uri)
             }
-            withContext(Dispatchers.IO) {
+            val loaded = withContext(Dispatchers.IO) {
                 engine.loadTrackFromUri(app, deck, uri, displayName)
+            }
+            if (loaded) {
+                val (parsedTitle, parsedArtist) = parseLocalTrackMetadata(displayName)
+                publishDeckTrackMetadataForAi(
+                    title = parsedTitle,
+                    artist = parsedArtist,
+                    isPlaying = engine.hasAnyDeckPlaying()
+                )
             }
             syncSnapshot()
         }
@@ -372,6 +387,14 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         resumeDeckAOnFocusGain = false
         resumeDeckBOnFocusGain = false
         engine.togglePlayPause(deck)
+        if (willStartPlayback && targetDeckState.trackTitle.isNotBlank()) {
+            val (parsedTitle, parsedArtist) = parseLocalTrackMetadata(targetDeckState.trackTitle)
+            publishDeckTrackMetadataForAi(
+                title = parsedTitle,
+                artist = parsedArtist,
+                isPlaying = true
+            )
+        }
         syncPlaybackServiceAndFocusState()
         syncSnapshot()
         updateTickerState()
@@ -629,6 +652,45 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             uiTickerJob?.cancel()
             uiTickerJob = null
         }
+    }
+
+    private fun publishDeckTrackMetadataForAi(
+        title: String,
+        artist: String,
+        isPlaying: Boolean
+    ) {
+        val cleanTitle = title.trim()
+        val cleanArtist = artist.trim()
+        if (cleanTitle.isBlank()) return
+        val app = getApplication<Application>()
+        val trackInfo = MediaTrackInfo(
+            title = cleanTitle,
+            artist = cleanArtist,
+            packageName = app.packageName,
+            isPlaying = isPlaying
+        )
+        StudioAudioRuntime.updateTrack(trackInfo)
+        StudioEqPipeline.onTrackChangedEvaluate236Presets(
+            track = trackInfo,
+            effectiveTarget = StudioAudioRuntime.activeEffectiveTarget,
+            outputKind = StudioAudioRuntime.liveOutputKind.value
+        )
+    }
+
+    private fun parseLocalTrackMetadata(rawName: String): Pair<String, String> {
+        val stripped = rawName
+            .substringBeforeLast('.')
+            .replace('_', ' ')
+            .trim()
+        val emDashParts = stripped.split(" — ", limit = 2)
+        if (emDashParts.size == 2 && emDashParts[0].isNotBlank() && emDashParts[1].isNotBlank()) {
+            return emDashParts[0].trim() to emDashParts[1].trim()
+        }
+        val hyphenParts = stripped.split(" - ", limit = 2)
+        if (hyphenParts.size == 2 && hyphenParts[0].isNotBlank() && hyphenParts[1].isNotBlank()) {
+            return hyphenParts[1].trim() to hyphenParts[0].trim()
+        }
+        return stripped to ""
     }
 
     private fun resolveDisplayName(app: Application, uri: Uri): String {

@@ -2,8 +2,11 @@ package com.example.audio
 
 import android.content.Context
 import com.example.dsp.AllGenreMusicManifold100M
+import com.example.dsp.CentroidBankEngine
+import com.example.dsp.CoreTenBandDspEngine
 import com.example.dsp.DeviceCalibrationEngine
 import com.example.dsp.PahariMusicManifold100M
+import com.example.dsp.SelfImprovingAcousticCritic
 import com.example.model.AudioTarget
 import com.example.model.ConnectedOutputKind
 import com.example.model.DeviceCategory100M
@@ -14,6 +17,7 @@ import com.example.model.MediaTrackInfo
 import com.example.model.SoundSeparationMode
 import com.example.model.SpatialRenderMode
 import com.example.model.SpeakerCoordinate
+import com.example.model.StudioPreset
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -62,6 +66,14 @@ object StudioEqPipeline {
         val decodedBassConfidence: Float = 0f,
         val decodedMelodyConfidence: Float = 0f,
         val decodedAirConfidence: Float = 0f,
+        // Full 236-Preset AI Scorer & Anti-Glitch Auto-Switch Telemetry
+        val aiSelectedPresetId: String? = null,
+        val aiSelectedPresetTitle: String? = null,
+        val aiMatchConfidence: Float = 0f,
+        val aiMatchReason: String = "",
+        val aiEvaluatedPresetCount: Int = 236,
+        val manualOverridePausedForSong: Boolean = false,
+        val lastGainRampMs: Int = CoreTenBandDspEngine.DEFAULT_GAIN_RAMP_MS,
 
         // Layer 3: Hardware DSP, Sound Separation & Safety Guards
         val profileName: String = "Smart Auto-Routing",
@@ -180,6 +192,13 @@ object StudioEqPipeline {
             decodedBassConfidence = decoder.getConfidence(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.KICK_DHOL_SUB),
             decodedMelodyConfidence = decoder.getConfidence(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.BANSURI_FLUTE_MELODY),
             decodedAirConfidence = decoder.getConfidence(com.example.dsp.InstrumentPositionDecoder.InstrumentRole.PERCUSSION_JHANJHAR_AIR),
+            aiSelectedPresetId = prevSnap.aiSelectedPresetId,
+            aiSelectedPresetTitle = prevSnap.aiSelectedPresetTitle,
+            aiMatchConfidence = prevSnap.aiMatchConfidence,
+            aiMatchReason = prevSnap.aiMatchReason,
+            aiEvaluatedPresetCount = prevSnap.aiEvaluatedPresetCount,
+            manualOverridePausedForSong = prevSnap.manualOverridePausedForSong,
+            lastGainRampMs = prevSnap.lastGainRampMs,
             profileName = profile.profileName,
             bypass = bypass,
             preampDb = profile.preampDb,
@@ -378,6 +397,405 @@ object StudioEqPipeline {
                 clippingGuard = clippingGuard
             )
             return true
+        }
+    }
+
+    // =========================================================================
+    // FULL 236-PRESET AUTO-SWITCHING, HYSTERESIS (3s), COOLDOWN & 350ms RAMPING
+    // =========================================================================
+
+    const val DEFAULT_PRESET_RAMP_MS: Long = 350L
+    const val MID_SONG_HYSTERESIS_HOLD_MS: Long = 3_000L
+    const val MID_SONG_SWITCH_COOLDOWN_MS: Long = 3_000L
+    const val MID_SONG_HYSTERESIS_MARGIN: Float = 2.4f
+
+    data class AutoPresetSwitchDecision(
+        val shouldSwitch: Boolean,
+        val selectedPreset: StudioPreset,
+        val confidence: Float,
+        val reason: String,
+        val evaluatedCount: Int,
+        val recommendedRampMs: Int = DEFAULT_PRESET_RAMP_MS.toInt(),
+        val suppressedByHysteresis: Boolean = false,
+        val pausedByManualOverride: Boolean = false,
+        val isTrackChangeEvaluation: Boolean = false,
+        val scoreMarginOverActive: Float = 0f
+    )
+
+    private val autoSwitchLock = Any()
+    private var activeTrackKey: String = ""
+    private var activeAiPreset: StudioPreset? = null
+    private var activeAiConfidence: Float = 0f
+    private var activeAiReason: String = ""
+    private var lastPresetSwitchMs: Long = 0L
+    private var pendingChallengerId: String? = null
+    private var pendingChallengerSinceMs: Long = 0L
+    private var manualOverrideTrackKey: String? = null
+    private var manualOverridePresetId: String? = null
+    private var manualOverridePresetTitle: String? = null
+
+    fun buildTrackKey(track: MediaTrackInfo): String {
+        val t = track.title.trim().lowercase()
+        val a = track.artist.trim().lowercase()
+        val p = track.packageName.trim().lowercase()
+        return if (t.isBlank() && a.isBlank()) "" else "$t|$a|$p"
+    }
+
+    /**
+     * Records a user's manual preset tap so auto-switching pauses for the current song
+     * and resumes automatically when the next song starts (or when unlocked).
+     */
+    fun recordManualPresetOverrideForCurrentSong(
+        presetId: String?,
+        presetTitle: String,
+        track: MediaTrackInfo = StudioAudioRuntime.currentTrack.value
+    ) {
+        synchronized(autoSwitchLock) {
+            val key = buildTrackKey(track).ifBlank { activeTrackKey.ifBlank { "__live_stream__" } }
+            manualOverrideTrackKey = key
+            manualOverridePresetId = presetId
+            manualOverridePresetTitle = presetTitle
+            pendingChallengerId = null
+            pendingChallengerSinceMs = 0L
+            _snapshot.value = _snapshot.value.copy(
+                manualOverridePausedForSong = true,
+                aiMatchReason = "Manual override active for this song"
+            )
+        }
+    }
+
+    /** Clears per-song manual override so AI resumes automatic 236-preset matching. */
+    fun clearManualPresetOverride() {
+        synchronized(autoSwitchLock) {
+            manualOverrideTrackKey = null
+            manualOverridePresetId = null
+            manualOverridePresetTitle = null
+            pendingChallengerId = null
+            pendingChallengerSinceMs = 0L
+            _snapshot.value = _snapshot.value.copy(
+                manualOverridePausedForSong = false
+            )
+        }
+    }
+
+    fun isManualOverridePausedForSong(
+        track: MediaTrackInfo = StudioAudioRuntime.currentTrack.value
+    ): Boolean = synchronized(autoSwitchLock) {
+        val overrideKey = manualOverrideTrackKey ?: return false
+        val currentKey = buildTrackKey(track).ifBlank { activeTrackKey.ifBlank { "__live_stream__" } }
+        overrideKey == currentKey
+    }
+
+    /**
+     * Triggered automatically when a new song starts (via MediaSession, YouTube Audio, or local deck load).
+     * Clears any per-song manual override from the previous track, resets hysteresis/cooldown timers,
+     * and immediately runs a full 236-preset evaluation.
+     */
+    fun onTrackChangedEvaluate236Presets(
+        track: MediaTrackInfo,
+        telemetry: SelfImprovingAcousticCritic.LiveAcousticTelemetry? = null,
+        effectiveTarget: AudioTarget = StudioAudioRuntime.activeEffectiveTarget,
+        outputKind: ConnectedOutputKind = StudioAudioRuntime.liveOutputKind.value,
+        nowMs: Long = safeUptimeMillis(),
+        hiddenPresetIds: Set<String> = emptySet()
+    ): AutoPresetSwitchDecision {
+        synchronized(autoSwitchLock) {
+            val newKey = buildTrackKey(track)
+            val isNewSong = newKey.isNotBlank() && newKey != activeTrackKey
+            if (isNewSong) {
+                activeTrackKey = newKey
+                manualOverrideTrackKey = null
+                manualOverridePresetId = null
+                manualOverridePresetTitle = null
+                pendingChallengerId = null
+                pendingChallengerSinceMs = 0L
+                lastPresetSwitchMs = 0L
+            }
+
+            val effectiveTelemetry = telemetry ?: SelfImprovingAcousticCritic.LiveAcousticTelemetry(
+                spectralCentroidHz = StudioAudioRuntime.lastSpectralCentroidHz,
+                dynamicRangeDb = StudioAudioRuntime.lastDynamicRangeDb
+            )
+
+            val evaluation = SelfImprovingAcousticCritic.evaluateAll236Presets(
+                telemetry = effectiveTelemetry,
+                trackTitle = track.title,
+                trackArtist = track.artist,
+                trackPackageName = track.packageName,
+                effectiveTarget = effectiveTarget,
+                outputKind = outputKind,
+                currentPresetId = if (isNewSong) null else activeAiPreset?.id,
+                hiddenPresetIds = hiddenPresetIds
+            )
+
+            val prevId = activeAiPreset?.id
+            val switched = isNewSong || prevId == null || prevId != evaluation.topPreset.id
+            activeAiPreset = evaluation.topPreset
+            activeAiConfidence = evaluation.confidence
+            activeAiReason = evaluation.reason
+            if (switched) {
+                lastPresetSwitchMs = nowMs
+            }
+
+            _snapshot.value = _snapshot.value.copy(
+                trackTitle = track.title,
+                trackArtist = track.artist,
+                trackPackageName = track.packageName,
+                aiSelectedPresetId = evaluation.topPreset.id,
+                aiSelectedPresetTitle = evaluation.topPreset.title,
+                aiMatchConfidence = evaluation.confidence,
+                aiMatchReason = evaluation.reason,
+                aiEvaluatedPresetCount = evaluation.evaluatedCount,
+                manualOverridePausedForSong = false,
+                lastGainRampMs = DEFAULT_PRESET_RAMP_MS.toInt()
+            )
+
+            return AutoPresetSwitchDecision(
+                shouldSwitch = switched,
+                selectedPreset = evaluation.topPreset,
+                confidence = evaluation.confidence,
+                reason = evaluation.reason,
+                evaluatedCount = evaluation.evaluatedCount,
+                recommendedRampMs = DEFAULT_PRESET_RAMP_MS.toInt(),
+                suppressedByHysteresis = false,
+                pausedByManualOverride = false,
+                isTrackChangeEvaluation = true,
+                scoreMarginOverActive = evaluation.scoreMargin
+            )
+        }
+    }
+
+    /**
+     * Evaluates all 236 presets mid-song with hysteresis & 3-second cooldown protection:
+     * - Respects per-song manual override until the next song begins.
+     * - Requires a challenger preset to beat the currently active preset by at least
+     *   [MID_SONG_HYSTERESIS_MARGIN] continuously for >= [MID_SONG_HYSTERESIS_HOLD_MS] (3000 ms),
+     *   and enforces a >= [MID_SONG_SWITCH_COOLDOWN_MS] (3000 ms) post-switch cooldown.
+     */
+    fun evaluateMidSongTelemetry236Presets(
+        telemetry: SelfImprovingAcousticCritic.LiveAcousticTelemetry,
+        track: MediaTrackInfo = StudioAudioRuntime.currentTrack.value,
+        effectiveTarget: AudioTarget = StudioAudioRuntime.activeEffectiveTarget,
+        outputKind: ConnectedOutputKind = StudioAudioRuntime.liveOutputKind.value,
+        nowMs: Long = safeUptimeMillis(),
+        hiddenPresetIds: Set<String> = emptySet(),
+        estimatedBpm: Float = 104f,
+        onsetFlux: Float = 0.24f
+    ): AutoPresetSwitchDecision {
+        synchronized(autoSwitchLock) {
+            val currentTrackKey = buildTrackKey(track)
+            if (currentTrackKey.isNotBlank() && currentTrackKey != activeTrackKey) {
+                return onTrackChangedEvaluate236Presets(
+                    track = track,
+                    telemetry = telemetry,
+                    effectiveTarget = effectiveTarget,
+                    outputKind = outputKind,
+                    nowMs = nowMs,
+                    hiddenPresetIds = hiddenPresetIds
+                )
+            }
+
+            // Honor per-song manual override until next song starts
+            val overrideKey = manualOverrideTrackKey
+            val resolvedKey = currentTrackKey.ifBlank { activeTrackKey.ifBlank { "__live_stream__" } }
+            if (overrideKey != null && overrideKey == resolvedKey) {
+                val fallbackPreset = activeAiPreset ?: CentroidBankEngine.getIndexed236Presets().first().preset
+                return AutoPresetSwitchDecision(
+                    shouldSwitch = false,
+                    selectedPreset = fallbackPreset,
+                    confidence = activeAiConfidence,
+                    reason = "Manual override active for this song",
+                    evaluatedCount = CentroidBankEngine.indexed236PresetCount(),
+                    recommendedRampMs = DEFAULT_PRESET_RAMP_MS.toInt(),
+                    suppressedByHysteresis = false,
+                    pausedByManualOverride = true,
+                    isTrackChangeEvaluation = false
+                )
+            }
+
+            val currentPreset = activeAiPreset
+            val evaluation = SelfImprovingAcousticCritic.evaluateAll236Presets(
+                telemetry = telemetry,
+                trackTitle = track.title,
+                trackArtist = track.artist,
+                trackPackageName = track.packageName,
+                effectiveTarget = effectiveTarget,
+                outputKind = outputKind,
+                currentPresetId = currentPreset?.id,
+                hiddenPresetIds = hiddenPresetIds,
+                estimatedBpm = estimatedBpm,
+                onsetFlux = onsetFlux
+            )
+
+            // First-ever selection on an active stream switches immediately
+            if (currentPreset == null) {
+                activeAiPreset = evaluation.topPreset
+                activeAiConfidence = evaluation.confidence
+                activeAiReason = evaluation.reason
+                lastPresetSwitchMs = nowMs
+                pendingChallengerId = null
+                pendingChallengerSinceMs = 0L
+                _snapshot.value = _snapshot.value.copy(
+                    aiSelectedPresetId = evaluation.topPreset.id,
+                    aiSelectedPresetTitle = evaluation.topPreset.title,
+                    aiMatchConfidence = evaluation.confidence,
+                    aiMatchReason = evaluation.reason,
+                    aiEvaluatedPresetCount = evaluation.evaluatedCount,
+                    manualOverridePausedForSong = false,
+                    lastGainRampMs = DEFAULT_PRESET_RAMP_MS.toInt()
+                )
+                return AutoPresetSwitchDecision(
+                    shouldSwitch = true,
+                    selectedPreset = evaluation.topPreset,
+                    confidence = evaluation.confidence,
+                    reason = evaluation.reason,
+                    evaluatedCount = evaluation.evaluatedCount,
+                    recommendedRampMs = DEFAULT_PRESET_RAMP_MS.toInt(),
+                    scoreMarginOverActive = evaluation.scoreMargin
+                )
+            }
+
+            // Same preset still winning -> clear any challenger and refresh confidence/reason
+            if (evaluation.topPreset.id == currentPreset.id) {
+                pendingChallengerId = null
+                pendingChallengerSinceMs = 0L
+                activeAiConfidence = evaluation.confidence
+                activeAiReason = evaluation.reason
+                _snapshot.value = _snapshot.value.copy(
+                    aiSelectedPresetId = currentPreset.id,
+                    aiSelectedPresetTitle = currentPreset.title,
+                    aiMatchConfidence = evaluation.confidence,
+                    aiMatchReason = evaluation.reason,
+                    aiEvaluatedPresetCount = evaluation.evaluatedCount
+                )
+                return AutoPresetSwitchDecision(
+                    shouldSwitch = false,
+                    selectedPreset = currentPreset,
+                    confidence = evaluation.confidence,
+                    reason = evaluation.reason,
+                    evaluatedCount = evaluation.evaluatedCount,
+                    recommendedRampMs = DEFAULT_PRESET_RAMP_MS.toInt(),
+                    scoreMarginOverActive = 0f
+                )
+            }
+
+            val currentScore = evaluation.scoreForPreset(currentPreset.id) ?: (evaluation.topScore - MID_SONG_HYSTERESIS_MARGIN)
+            val marginOverActive = evaluation.topScore - currentScore
+            val cooldownElapsed = (lastPresetSwitchMs == 0L) || ((nowMs - lastPresetSwitchMs) >= MID_SONG_SWITCH_COOLDOWN_MS)
+
+            if (marginOverActive < MID_SONG_HYSTERESIS_MARGIN) {
+                // Margin too narrow -> reset challenger to avoid mid-song thrashing
+                pendingChallengerId = null
+                pendingChallengerSinceMs = 0L
+                return AutoPresetSwitchDecision(
+                    shouldSwitch = false,
+                    selectedPreset = currentPreset,
+                    confidence = activeAiConfidence,
+                    reason = activeAiReason.ifBlank { evaluation.reason },
+                    evaluatedCount = evaluation.evaluatedCount,
+                    recommendedRampMs = DEFAULT_PRESET_RAMP_MS.toInt(),
+                    suppressedByHysteresis = true,
+                    scoreMarginOverActive = marginOverActive
+                )
+            }
+
+            if (pendingChallengerId != evaluation.topPreset.id) {
+                pendingChallengerId = evaluation.topPreset.id
+                pendingChallengerSinceMs = nowMs
+                return AutoPresetSwitchDecision(
+                    shouldSwitch = false,
+                    selectedPreset = currentPreset,
+                    confidence = activeAiConfidence,
+                    reason = activeAiReason.ifBlank { evaluation.reason },
+                    evaluatedCount = evaluation.evaluatedCount,
+                    recommendedRampMs = DEFAULT_PRESET_RAMP_MS.toInt(),
+                    suppressedByHysteresis = true,
+                    scoreMarginOverActive = marginOverActive
+                )
+            }
+
+            val heldMs = (nowMs - pendingChallengerSinceMs).coerceAtLeast(0L)
+            if (heldMs >= MID_SONG_HYSTERESIS_HOLD_MS && cooldownElapsed) {
+                activeAiPreset = evaluation.topPreset
+                activeAiConfidence = evaluation.confidence
+                activeAiReason = evaluation.reason
+                lastPresetSwitchMs = nowMs
+                pendingChallengerId = null
+                pendingChallengerSinceMs = 0L
+                _snapshot.value = _snapshot.value.copy(
+                    aiSelectedPresetId = evaluation.topPreset.id,
+                    aiSelectedPresetTitle = evaluation.topPreset.title,
+                    aiMatchConfidence = evaluation.confidence,
+                    aiMatchReason = evaluation.reason,
+                    aiEvaluatedPresetCount = evaluation.evaluatedCount,
+                    manualOverridePausedForSong = false,
+                    lastGainRampMs = DEFAULT_PRESET_RAMP_MS.toInt()
+                )
+                return AutoPresetSwitchDecision(
+                    shouldSwitch = true,
+                    selectedPreset = evaluation.topPreset,
+                    confidence = evaluation.confidence,
+                    reason = evaluation.reason,
+                    evaluatedCount = evaluation.evaluatedCount,
+                    recommendedRampMs = DEFAULT_PRESET_RAMP_MS.toInt(),
+                    suppressedByHysteresis = false,
+                    scoreMarginOverActive = marginOverActive
+                )
+            }
+
+            return AutoPresetSwitchDecision(
+                shouldSwitch = false,
+                selectedPreset = currentPreset,
+                confidence = activeAiConfidence,
+                reason = activeAiReason.ifBlank { evaluation.reason },
+                evaluatedCount = evaluation.evaluatedCount,
+                recommendedRampMs = DEFAULT_PRESET_RAMP_MS.toInt(),
+                suppressedByHysteresis = true,
+                scoreMarginOverActive = marginOverActive
+            )
+        }
+    }
+
+    /**
+     * Smoothstep interpolation of 10-band EQ gains (`from` -> `to`) across `progress01 in 0..1`
+     * used for click-free `300–400 ms` (`350 ms`) hardware EQ transitions.
+     */
+    fun interpolateBands10(
+        fromBands: List<Float>,
+        toBands: List<Float>,
+        progress01: Float
+    ): List<Float> {
+        val t = progress01.coerceIn(0f, 1f)
+        val eased = t * t * (3f - 2f * t)
+        return List(10) { i ->
+            val a = fromBands.getOrElse(i) { 0f }.let { if (it.isFinite()) it else 0f }
+            val b = toBands.getOrElse(i) { 0f }.let { if (it.isFinite()) it else 0f }
+            val v = a + (b - a) * eased
+            if (v.isFinite()) v.coerceIn(-12f, 12f) else 0f
+        }
+    }
+
+    /** Resets internal 236-preset auto-switch coordinator state (for deterministic unit tests). */
+    fun resetAutoPresetSwitchStateForTest() {
+        synchronized(autoSwitchLock) {
+            activeTrackKey = ""
+            activeAiPreset = null
+            activeAiConfidence = 0f
+            activeAiReason = ""
+            lastPresetSwitchMs = 0L
+            pendingChallengerId = null
+            pendingChallengerSinceMs = 0L
+            manualOverrideTrackKey = null
+            manualOverridePresetId = null
+            manualOverridePresetTitle = null
+            _snapshot.value = _snapshot.value.copy(
+                aiSelectedPresetId = null,
+                aiSelectedPresetTitle = null,
+                aiMatchConfidence = 0f,
+                aiMatchReason = "",
+                aiEvaluatedPresetCount = 236,
+                manualOverridePausedForSong = false
+            )
         }
     }
 }

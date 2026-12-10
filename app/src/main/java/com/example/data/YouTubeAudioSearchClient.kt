@@ -15,6 +15,8 @@ import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.localization.ContentCountry
+import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.io.IOException
 import java.net.Inet4Address
@@ -70,6 +72,9 @@ object YouTubeAudioSearchClient {
     private const val MAX_SEARCH_RESULTS = 20
     private const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024 // 4 MB safety cap for low-RAM phones
 
+    private val DEFAULT_LOCALIZATION = Localization("en", "US")
+    private val DEFAULT_CONTENT_COUNTRY = ContentCountry("IN")
+
     private val initialized = AtomicBoolean(false)
 
     private val okHttpClient: OkHttpClient by lazy {
@@ -88,13 +93,19 @@ object YouTubeAudioSearchClient {
     }
 
     /**
-     * Initializes NewPipeExtractor once safely. Idempotent across repeated calls and tests.
+     * Initializes NewPipeExtractor once safely with an explicitly supported localization
+     * (`en-US`) and content country (`IN`) so device locales like `en-GB` never crash
+     * YouTube extractors. Idempotent across repeated calls and tests.
      */
     fun ensureInitialized() {
         if (initialized.get()) return
         synchronized(this) {
             if (!initialized.get()) {
-                NewPipe.init(newPipeDownloader)
+                NewPipe.init(
+                    newPipeDownloader,
+                    DEFAULT_LOCALIZATION,
+                    DEFAULT_CONTENT_COUNTRY
+                )
                 initialized.set(true)
             }
         }

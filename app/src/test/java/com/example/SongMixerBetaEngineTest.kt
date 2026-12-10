@@ -13,10 +13,16 @@ import com.example.model.LiveStemFocus
 import com.example.model.MixerDeckId
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.localization.ContentCountry
+import org.schabi.newpipe.extractor.localization.Localization
 import java.lang.management.ManagementFactory
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
@@ -485,9 +491,43 @@ class SongMixerBetaEngineTest {
 
     @Test
     fun youTubeAudioSearchClient_selectsBestAudioStream_enforcesHttpsSafety_andInitializesIdempotently() {
-        // 1. NewPipeExtractor initialization must be idempotent and safe to invoke repeatedly
-        YouTubeAudioSearchClient.ensureInitialized()
-        YouTubeAudioSearchClient.ensureInitialized()
+        // 1. NewPipeExtractor initialization must be idempotent, safe under unsupported device
+        // locales like en-GB, and explicitly pinned to Localization("en", "US") + ContentCountry("IN")
+        val previousLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.UK) // en-GB
+            YouTubeAudioSearchClient.ensureInitialized()
+            YouTubeAudioSearchClient.ensureInitialized()
+
+            assertEquals(Localization("en", "US"), NewPipe.getPreferredLocalization())
+            assertEquals(ContentCountry("IN"), NewPipe.getPreferredContentCountry())
+
+            val searchExtractor = ServiceList.YouTube.getSearchExtractor("lofi beats")
+            assertNotNull(searchExtractor)
+            assertEquals(ContentCountry("IN"), searchExtractor.extractorContentCountry)
+            assertTrue(
+                "Extractor localization must be in YouTube supported localizations",
+                ServiceList.YouTube.supportedLocalizations.contains(searchExtractor.extractorLocalization)
+            )
+            assertNotNull(
+                "TimeAgoParser must resolve for searchExtractor localization",
+                ServiceList.YouTube.getTimeAgoParser(searchExtractor.extractorLocalization)
+            )
+            assertNotNull(
+                "TimeAgoParser must resolve for en-US localization",
+                ServiceList.YouTube.getTimeAgoParser(Localization("en", "US"))
+            )
+
+            val streamExtractor = ServiceList.YouTube.getStreamExtractor("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            assertNotNull(streamExtractor)
+            assertEquals(ContentCountry("IN"), streamExtractor.extractorContentCountry)
+            assertNotNull(
+                "TimeAgoParser must resolve for streamExtractor localization",
+                ServiceList.YouTube.getTimeAgoParser(streamExtractor.extractorLocalization)
+            )
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
 
         // 2. Stream selector must prefer highest-bitrate M4A/AAC over WEBM/OPUS for native MediaExtractor/MediaCodec compatibility
         val mixedCandidates = listOf(
