@@ -6,7 +6,6 @@ import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
-import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -337,12 +336,6 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                     snackbarHostState.showSnackbar("Failed to export APO preset file.")
                 }
             }
-        }
-    }
-
-    val openNotificationListenerSettings = {
-        runCatching {
-            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         }
     }
 
@@ -855,7 +848,6 @@ fun StudioEqAppShell(viewModel: StudioEqViewModel) {
                                         viewModel.refreshPermissionsAndDiagnostics()
                                     }
                                 },
-                                onOpenNotificationListenerSettings = { openNotificationListenerSettings() },
                                 onOpenBatteryUnrestrictedSettings = { openBatterySettings() },
                                 onRefreshDiagnostics = viewModel::refreshPermissionsAndDiagnostics,
                                 onToggleDolbySynergy = viewModel::toggleDolbyAtmosSynergy,

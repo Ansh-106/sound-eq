@@ -98,7 +98,6 @@ fun SettingsScreen(
     onRequestRecordAudioPermission: () -> Unit,
     onRequestPostNotificationsPermission: () -> Unit,
     onRequestBluetoothConnectPermission: () -> Unit = {},
-    onOpenNotificationListenerSettings: () -> Unit,
     onOpenBatteryUnrestrictedSettings: () -> Unit,
     onRefreshDiagnostics: () -> Unit,
     onToggleDolbySynergy: () -> Unit = {},
