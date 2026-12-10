@@ -20,6 +20,8 @@ import com.example.model.BetaDspMode
 import com.example.model.DeviceProfile
 import com.example.model.EqBandHelper
 import com.example.model.EqMode
+import com.example.model.LiveDjFxState
+import com.example.model.LiveStemFocus
 import com.example.model.MasterDspMode
 import com.example.model.SpatialRenderMode
 import com.example.model.SpeakerCoordinate
@@ -28,6 +30,7 @@ import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -281,6 +284,176 @@ class HardwareDspController {
     private val lastSlewedPostEqLeft = FloatArray(POST_EQ_BAND_COUNT)
     private val lastSlewedPostEqRight = FloatArray(POST_EQ_BAND_COUNT)
     private var hasSlewedPostEqState: Boolean = false
+
+    // Non-destructive Live DJ FX overlay (0-alloc primitive state & scratch arrays; never mutates DeviceProfile)
+    @Volatile var liveDjFxFilterSweep: Float = 0.0f
+        private set
+    @Volatile var liveDjFxKillLow: Boolean = false
+        private set
+    @Volatile var liveDjFxKillMid: Boolean = false
+        private set
+    @Volatile var liveDjFxKillHigh: Boolean = false
+        private set
+    @Volatile var liveDjFxStemFocus: LiveStemFocus = LiveStemFocus.FULL
+        private set
+
+    private val scratchLiveDjFxOffsetsL = FloatArray(POST_EQ_BAND_COUNT)
+    private val scratchLiveDjFxOffsetsR = FloatArray(POST_EQ_BAND_COUNT)
+
+    fun isLiveDjFxActive(): Boolean =
+        abs(liveDjFxFilterSweep) >= LIVE_DJ_FX_FILTER_DEADZONE ||
+            liveDjFxKillLow ||
+            liveDjFxKillMid ||
+            liveDjFxKillHigh ||
+            liveDjFxStemFocus != LiveStemFocus.FULL
+
+    @Synchronized
+    fun updateLiveDjFxZeroAlloc(
+        filterSweep: Float,
+        killLow: Boolean,
+        killMid: Boolean,
+        killHigh: Boolean,
+        stemFocus: LiveStemFocus
+    ) {
+        liveDjFxFilterSweep = sanitizeFloat(filterSweep, 0f).coerceIn(-1f, 1f)
+        liveDjFxKillLow = killLow
+        liveDjFxKillMid = killMid
+        liveDjFxKillHigh = killHigh
+        liveDjFxStemFocus = stemFocus
+    }
+
+    @Synchronized
+    fun updateLiveDjFxZeroAlloc(state: LiveDjFxState) {
+        updateLiveDjFxZeroAlloc(
+            filterSweep = state.filterSweep,
+            killLow = state.effectiveKillLow,
+            killMid = state.effectiveKillMid,
+            killHigh = state.effectiveKillHigh,
+            stemFocus = state.stemFocus
+        )
+    }
+
+    @Synchronized
+    fun resetLiveDjFx() {
+        liveDjFxFilterSweep = 0f
+        liveDjFxKillLow = false
+        liveDjFxKillMid = false
+        liveDjFxKillHigh = false
+        liveDjFxStemFocus = LiveStemFocus.FULL
+        for (i in 0 until POST_EQ_BAND_COUNT) {
+            scratchLiveDjFxOffsetsL[i] = 0f
+            scratchLiveDjFxOffsetsR[i] = 0f
+        }
+    }
+
+    internal fun computeLiveDjFxOffsetsSnapshot(): Pair<FloatArray, FloatArray> {
+        fillLiveDjFxOffsetsZeroAlloc(scratchLiveDjFxOffsetsL, scratchLiveDjFxOffsetsR)
+        return scratchLiveDjFxOffsetsL.copyOf() to scratchLiveDjFxOffsetsR.copyOf()
+    }
+
+    private fun fillLiveDjFxOffsetsZeroAlloc(outLeft: FloatArray, outRight: FloatArray) {
+        for (i in 0 until POST_EQ_BAND_COUNT) {
+            outLeft[i] = 0f
+            outRight[i] = 0f
+        }
+        val sweep = sanitizeFloat(liveDjFxFilterSweep, 0f).coerceIn(-1f, 1f)
+        if (abs(sweep) >= LIVE_DJ_FX_FILTER_DEADZONE) {
+            val invLn2 = 1.4426950408889634
+            if (sweep < 0f) {
+                // Resonant Low-Pass Filter sweep (18 kHz -> 140 Hz)
+                val norm = ((-sweep - LIVE_DJ_FX_FILTER_DEADZONE) / (1f - LIVE_DJ_FX_FILTER_DEADZONE)).coerceIn(0f, 1f)
+                val cutoffHz = 18000.0 * (140.0 / 18000.0).pow(norm.toDouble())
+                for (i in 0 until POST_EQ_BAND_COUNT) {
+                    val centerHz = POST_EQ_CENTERS_HZ[i].toDouble()
+                    val octAbove = (ln(centerHz / cutoffHz) * invLn2).toFloat()
+                    var dB = if (octAbove > 0f) (-octAbove * 6.5f).coerceIn(-15.0f, 0f) else 0f
+                    val dist = abs(octAbove)
+                    if (dist < 0.65f) {
+                        dB += (2.2f * norm * (1f - dist / 0.65f))
+                    }
+                    outLeft[i] += dB
+                    outRight[i] += dB
+                }
+            } else {
+                // Resonant High-Pass Filter sweep (45 Hz -> 8.5 kHz)
+                val norm = ((sweep - LIVE_DJ_FX_FILTER_DEADZONE) / (1f - LIVE_DJ_FX_FILTER_DEADZONE)).coerceIn(0f, 1f)
+                val cutoffHz = 45.0 * (8500.0 / 45.0).pow(norm.toDouble())
+                for (i in 0 until POST_EQ_BAND_COUNT) {
+                    val centerHz = POST_EQ_CENTERS_HZ[i].toDouble()
+                    val octBelow = (ln(cutoffHz / centerHz) * invLn2).toFloat()
+                    var dB = if (octBelow > 0f) (-octBelow * 6.5f).coerceIn(-15.0f, 0f) else 0f
+                    val dist = abs(octBelow)
+                    if (dist < 0.65f) {
+                        dB += (2.2f * norm * (1f - dist / 0.65f))
+                    }
+                    outLeft[i] += dB
+                    outRight[i] += dB
+                }
+            }
+        }
+
+        // Instant 3-Band DJ Kill Switches (-12 dB core kill)
+        if (liveDjFxKillLow) {
+            outLeft[0] -= 12.0f; outRight[0] -= 12.0f
+            outLeft[1] -= 12.0f; outRight[1] -= 12.0f
+            outLeft[2] -= 6.0f;  outRight[2] -= 6.0f
+        }
+        if (liveDjFxKillMid) {
+            outLeft[2] -= 5.0f;  outRight[2] -= 5.0f
+            outLeft[3] -= 12.0f; outRight[3] -= 12.0f
+            outLeft[4] -= 12.0f; outRight[4] -= 12.0f
+            outLeft[5] -= 5.0f;  outRight[5] -= 5.0f
+        }
+        if (liveDjFxKillHigh) {
+            outLeft[5] -= 5.0f;  outRight[5] -= 5.0f
+            outLeft[6] -= 12.0f; outRight[6] -= 12.0f
+            outLeft[7] -= 12.0f; outRight[7] -= 12.0f
+        }
+
+        // Live 3-Stem Isolator Shortcuts mapped onto Studio EQ's 8-band 6-Zone Post-EQ
+        when (liveDjFxStemFocus) {
+            LiveStemFocus.FULL -> Unit
+            LiveStemFocus.DRUMS -> {
+                outLeft[0] += 2.5f;  outRight[0] += 2.5f
+                outLeft[1] += 2.5f;  outRight[1] += 2.5f
+                outLeft[2] -= 4.0f;  outRight[2] -= 4.0f
+                outLeft[3] -= 11.0f; outRight[3] -= 11.0f
+                outLeft[4] -= 11.0f; outRight[4] -= 11.0f
+                outLeft[5] -= 5.5f;  outRight[5] -= 5.5f
+                outLeft[6] += 2.0f;  outRight[6] += 2.0f
+                outLeft[7] += 0.5f;  outRight[7] += 0.5f
+            }
+            LiveStemFocus.INSTRUMENTS -> {
+                outLeft[0] += 1.0f;  outRight[0] += 1.0f
+                outLeft[1] += 1.0f;  outRight[1] += 1.0f
+                outLeft[2] -= 1.0f;  outRight[2] -= 1.0f
+                outLeft[3] -= 11.5f; outRight[3] -= 11.5f
+                outLeft[4] -= 9.5f;  outRight[4] -= 9.5f
+                outLeft[5] += 2.2f;  outRight[5] += 1.2f
+                outLeft[6] += 1.5f;  outRight[6] += 1.5f
+                outLeft[7] += 1.8f;  outRight[7] += 1.8f
+            }
+            LiveStemFocus.VOCALS -> {
+                outLeft[0] -= 12.0f; outRight[0] -= 12.0f
+                outLeft[1] -= 11.0f; outRight[1] -= 11.0f
+                outLeft[2] -= 7.5f;  outRight[2] -= 7.5f
+                outLeft[3] += 3.0f;  outRight[3] += 3.0f
+                outLeft[4] += 2.8f;  outRight[4] += 2.8f
+                outLeft[5] += 1.0f;  outRight[5] += 1.0f
+                outLeft[6] -= 9.5f;  outRight[6] -= 9.5f
+                outLeft[7] -= 11.0f; outRight[7] -= 11.0f
+            }
+        }
+    }
+
+    private fun applyLiveDjFxOverlayZeroAlloc() {
+        if (!isLiveDjFxActive()) return
+        fillLiveDjFxOffsetsZeroAlloc(scratchLiveDjFxOffsetsL, scratchLiveDjFxOffsetsR)
+        for (i in 0 until POST_EQ_BAND_COUNT) {
+            scratchPostGainsLeft[i] = (scratchPostGainsLeft[i] + scratchLiveDjFxOffsetsL[i]).coerceIn(-15.0f, 6.0f)
+            scratchPostGainsRight[i] = (scratchPostGainsRight[i] + scratchLiveDjFxOffsetsR[i]).coerceIn(-15.0f, 6.0f)
+        }
+    }
 
     // Zero-churn hardware state cache to skip redundant Binder IPC calls into audioserver
     private var lastHwLeftInDb: Float = Float.NaN
@@ -2554,6 +2727,7 @@ class HardwareDspController {
         scratchPostGainsRight[7] = (scratchPostGains[7] + shimmerRightTiltDb + airSurroundDb * 0.25f).coerceIn(-postCap, postCap)
 
         if (applySlew) slewPostEqZeroAlloc(postCap, effectiveTarget) else snapshotSlewedPostEqZeroAlloc()
+        applyLiveDjFxOverlayZeroAlloc()
     }
 
     private fun genreFallbackInstPan(mode: com.example.model.SoundSeparationMode): Float = when (mode) {
@@ -2781,7 +2955,9 @@ class HardwareDspController {
         const val POST_EQ_BAND_COUNT = 8
         const val SOUND_SEPARATION_HEADROOM_DB = -2.2f
         const val DENSE_MIX_DENSITY_THRESHOLD = 0.65f
+        const val LIVE_DJ_FX_FILTER_DEADZONE = 0.02f
         internal val POST_EQ_CUTOFFS_HZ = floatArrayOf(120f, 220f, 360f, 1100f, 2800f, 5500f, 10000f, 20000f)
+        internal val POST_EQ_CENTERS_HZ = floatArrayOf(65f, 165f, 280f, 630f, 1750f, 3920f, 7400f, 14140f)
 
         private val SURROUND_KEYS = setOf(
             SpeakerNode.SL.key,

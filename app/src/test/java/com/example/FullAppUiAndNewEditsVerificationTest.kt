@@ -671,10 +671,10 @@ class FullAppUiAndNewEditsVerificationTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_screen").assertIsDisplayed()
 
-        // Verify hardened manifest permissions (INTERNET for Song Mixer Beta online mode; zero WAKE_LOCK/BOOT/NotificationListener)
+        // Verify hardened offline manifest permissions (zero INTERNET/WAKE_LOCK/BOOT/NotificationListener)
         val pkgInfo = app.packageManager.getPackageInfo(app.packageName, PackageManager.GET_PERMISSIONS)
         val perms = pkgInfo.requestedPermissions?.toSet() ?: emptySet()
-        assertTrue(perms.contains("android.permission.INTERNET"))
+        assertFalse(perms.contains("android.permission.INTERNET"))
         assertFalse(perms.contains("android.permission.WAKE_LOCK"))
         assertFalse(perms.contains("android.permission.RECEIVE_BOOT_COMPLETED"))
         assertFalse(perms.contains("android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"))

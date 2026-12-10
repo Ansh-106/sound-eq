@@ -6,14 +6,14 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.audio.SongMixerOnlineClient
 import com.example.audio.StudioAudioRuntime
 import com.example.dsp.SongMixerBetaEngine
 import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
-import com.example.model.MixHelperSuggestion
+import com.example.model.HybridMixerMode
+import com.example.model.LiveDjFxState
+import com.example.model.LiveStemFocus
 import com.example.model.MixerDeckId
-import com.example.model.OnlineTrackCandidate
 import com.example.model.SongMixerBetaState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,16 +25,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.net.URI
 
 /**
- * ViewModel for the "Song Mixer (Beta)" console supporting local audio mixing AND optional
- * online track previews, direct HTTPS audio URL loading, and cloud-assisted mix suggestions
- * with automatic local offline fallback.
- *
- * Bridges [SongMixerBetaEngine] to Compose UI via an immutable [StateFlow]<[SongMixerBetaState]>,
- * binds the mixer's [android.media.AudioTrack] audioSessionId into [StudioAudioRuntime] so Studio EQ's
- * hardware DSP chain processes the live mix seamlessly, and releases idle resources on `onTrimMemory`.
+ * ViewModel for the 100% local, offline Hybrid "Song Mixer (Beta)" console:
+ * - **Mode 1 (`LIVE_FX`):** Non-destructive Live DJ FX routed directly through [StudioAudioRuntime]
+ *   and `DynamicsProcessing` for Spotify, YouTube, YouTube Music, or any playing app.
+ * - **Mode 2 (`DUAL_DECK`):** Dual-Deck local PCM mixer ([SongMixerBetaEngine]) whose `AudioTrack`
+ *   session binds cleanly into [StudioAudioRuntime].
  */
 class SongMixerBetaViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -45,18 +42,12 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         }
     )
 
-    @Volatile private var isOnlineAvailable: Boolean = SongMixerOnlineClient.isNetworkConnected(application)
-    @Volatile private var onlineSearchLoading: Boolean = false
-    @Volatile private var onlineSearchResults: List<OnlineTrackCandidate> = emptyList()
-    @Volatile private var mixSuggestionLoading: Boolean = false
-    @Volatile private var activeMixSuggestion: MixHelperSuggestion? = null
+    @Volatile private var hybridMode: HybridMixerMode = HybridMixerMode.LIVE_FX
 
     private val _state = MutableStateFlow(buildMergedState())
     val state: StateFlow<SongMixerBetaState> = _state.asStateFlow()
 
     private var uiTickerJob: Job? = null
-    private var onlineSearchJob: Job? = null
-    private var mixSuggestionJob: Job? = null
 
     init {
         StudioAudioRuntime.onMixerMemoryTrimCallback = { level ->
@@ -67,11 +58,71 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    fun refreshConnectivity() {
-        val app = getApplication<Application>()
-        isOnlineAvailable = SongMixerOnlineClient.isNetworkConnected(app)
+    // --- Hybrid Mode & Mode 1: Live DJ FX (Spotify / YouTube / Any Playing App) ---
+
+    fun setHybridMode(mode: HybridMixerMode) {
+        if (hybridMode == mode) return
+        hybridMode = mode
         syncSnapshot()
     }
+
+    fun setLiveFilterSweep(position: Float) {
+        val safe = if (position.isFinite()) position.coerceIn(-1f, 1f) else 0f
+        updateLiveFx { it.copy(filterSweep = safe) }
+    }
+
+    fun resetLiveFilterSweep() {
+        updateLiveFx { it.copy(filterSweep = 0f) }
+    }
+
+    fun toggleLiveKillLow() {
+        updateLiveFx { it.copy(killLowLatched = !it.killLowLatched) }
+    }
+
+    fun toggleLiveKillMid() {
+        updateLiveFx { it.copy(killMidLatched = !it.killMidLatched) }
+    }
+
+    fun toggleLiveKillHigh() {
+        updateLiveFx { it.copy(killHighLatched = !it.killHighLatched) }
+    }
+
+    fun setLiveMomentaryKillLow(active: Boolean) {
+        updateLiveFx { it.copy(killLowMomentary = active) }
+    }
+
+    fun setLiveMomentaryKillMid(active: Boolean) {
+        updateLiveFx { it.copy(killMidMomentary = active) }
+    }
+
+    fun setLiveMomentaryKillHigh(active: Boolean) {
+        updateLiveFx { it.copy(killHighMomentary = active) }
+    }
+
+    fun selectLiveStemFocus(focus: LiveStemFocus) {
+        updateLiveFx { current ->
+            val next = if (current.stemFocus == focus && focus != LiveStemFocus.FULL) {
+                LiveStemFocus.FULL
+            } else {
+                focus
+            }
+            current.copy(stemFocus = next)
+        }
+    }
+
+    fun resetLiveDjFx() {
+        StudioAudioRuntime.resetLiveDjFx()
+        engine.setStatusMessage("Live DJ FX reset to neutral (0.0 dB)")
+        syncSnapshot()
+    }
+
+    private fun updateLiveFx(transform: (LiveDjFxState) -> LiveDjFxState) {
+        val next = transform(StudioAudioRuntime.liveDjFxState.value)
+        StudioAudioRuntime.updateLiveDjFx(next)
+        syncSnapshot()
+    }
+
+    // --- Mode 2: Dual-Deck Local PCM Mixer ---
 
     fun loadTrackFromUri(deck: MixerDeckId, uri: Uri) {
         val app = getApplication<Application>()
@@ -86,132 +137,6 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             }
             syncSnapshot()
         }
-    }
-
-    fun searchOnlineTracks(query: String) {
-        val trimmed = query.trim()
-        val app = getApplication<Application>()
-        isOnlineAvailable = SongMixerOnlineClient.isNetworkConnected(app)
-        if (trimmed.isEmpty()) {
-            onlineSearchResults = emptyList()
-            onlineSearchLoading = false
-            syncSnapshot()
-            return
-        }
-        if (!isOnlineAvailable) {
-            onlineSearchLoading = false
-            onlineSearchResults = emptyList()
-            engine.setStatusMessage("Offline — online search unavailable; use Load Local File instead.")
-            syncSnapshot()
-            return
-        }
-        onlineSearchJob?.cancel()
-        onlineSearchLoading = true
-        syncSnapshot()
-        onlineSearchJob = viewModelScope.launch {
-            val results = withContext(Dispatchers.IO) {
-                SongMixerOnlineClient.searchOnlineTracks(app, trimmed)
-            }
-            isOnlineAvailable = SongMixerOnlineClient.isNetworkConnected(app)
-            onlineSearchLoading = false
-            onlineSearchResults = results
-            if (results.isEmpty()) {
-                engine.setStatusMessage(
-                    if (isOnlineAvailable) "No playable HTTPS previews found for \"$trimmed\"."
-                    else "Offline — reconnect to search online previews."
-                )
-            }
-            syncSnapshot()
-        }
-    }
-
-    fun loadOnlineCandidate(deck: MixerDeckId, candidate: OnlineTrackCandidate) {
-        val app = getApplication<Application>()
-        engine.markDeckLoading(deck, true)
-        syncSnapshot()
-        viewModelScope.launch {
-            val displayTitle = "${candidate.title} - ${candidate.artist}".take(48)
-            withContext(Dispatchers.IO) {
-                val onlineBpm = SongMixerOnlineClient.fetchOnlineTrackBpm(app, candidate.id)
-                engine.loadTrackFromHttpsUrl(
-                    context = app,
-                    deck = deck,
-                    rawUrl = candidate.previewUrl,
-                    displayTitle = displayTitle,
-                    bpmOverride = onlineBpm
-                )
-            }
-            isOnlineAvailable = SongMixerOnlineClient.isNetworkConnected(app)
-            syncSnapshot()
-        }
-    }
-
-    fun loadTrackFromUrl(deck: MixerDeckId, rawUrl: String) {
-        val app = getApplication<Application>()
-        val trimmed = rawUrl.trim()
-        if (trimmed.isEmpty()) {
-            engine.setStatusMessage("Enter a public https:// audio URL to load.")
-            syncSnapshot()
-            return
-        }
-        engine.markDeckLoading(deck, true)
-        syncSnapshot()
-        viewModelScope.launch {
-            val inferredTitle = runCatching {
-                val path = URI(trimmed).path.orEmpty()
-                path.substringAfterLast('/').substringBeforeLast('.').ifBlank { "Online Stream" }
-            }.getOrDefault("Online Stream")
-            withContext(Dispatchers.IO) {
-                engine.loadTrackFromHttpsUrl(
-                    context = app,
-                    deck = deck,
-                    rawUrl = trimmed,
-                    displayTitle = inferredTitle,
-                    bpmOverride = null
-                )
-            }
-            isOnlineAvailable = SongMixerOnlineClient.isNetworkConnected(app)
-            syncSnapshot()
-        }
-    }
-
-    fun requestMixSuggestion() {
-        val app = getApplication<Application>()
-        val snap = engine.snapshotState()
-        mixSuggestionJob?.cancel()
-        mixSuggestionLoading = true
-        syncSnapshot()
-        mixSuggestionJob = viewModelScope.launch {
-            val suggestion = withContext(Dispatchers.IO) {
-                SongMixerOnlineClient.computeMixHelperSuggestion(
-                    context = app,
-                    deckA = snap.deckA,
-                    deckB = snap.deckB,
-                    allowOnlineLookup = true
-                )
-            }
-            isOnlineAvailable = SongMixerOnlineClient.isNetworkConnected(app)
-            mixSuggestionLoading = false
-            activeMixSuggestion = suggestion
-            engine.setStatusMessage(suggestion.summary)
-            syncSnapshot()
-        }
-    }
-
-    fun applyMixSuggestion() {
-        val suggestion = activeMixSuggestion ?: return
-        engine.configureAutomixFromSuggestion(
-            curve = suggestion.recommendedCurve,
-            durationSec = suggestion.recommendedTransitionSec
-        )
-        val snap = engine.snapshotState()
-        if (snap.deckA.isLoaded && snap.deckB.isLoaded) {
-            engine.syncDeckBpm(MixerDeckId.DECK_B)
-        }
-        engine.setStatusMessage(
-            "Applied ${suggestion.recommendedCurve.label} (${suggestion.recommendedTransitionSec}s) + BPM Sync"
-        )
-        syncSnapshot()
     }
 
     fun togglePlayPause(deck: MixerDeckId) {
@@ -323,11 +248,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     private fun buildMergedState(): SongMixerBetaState = engine.snapshotState().copy(
-        isOnlineAvailable = isOnlineAvailable,
-        onlineSearchLoading = onlineSearchLoading,
-        onlineSearchResults = onlineSearchResults,
-        mixSuggestionLoading = mixSuggestionLoading,
-        activeMixSuggestion = activeMixSuggestion
+        mode = hybridMode,
+        liveDjFx = StudioAudioRuntime.liveDjFxState.value
     )
 
     private fun syncSnapshot() {
@@ -371,8 +293,6 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     override fun onCleared() {
         uiTickerJob?.cancel()
-        onlineSearchJob?.cancel()
-        mixSuggestionJob?.cancel()
         uiTickerJob = null
         StudioAudioRuntime.onMixerMemoryTrimCallback = null
         engine.release()

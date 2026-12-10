@@ -2,6 +2,51 @@ package com.example.model
 
 import androidx.compose.runtime.Immutable
 
+enum class HybridMixerMode(val id: String, val label: String) {
+    LIVE_FX("live_fx", "LIVE FX (SPOTIFY / YT)"),
+    DUAL_DECK("dual_deck", "DUAL DECK (LOCAL)");
+
+    companion object {
+        fun fromId(id: String?): HybridMixerMode =
+            entries.firstOrNull { it.id == id } ?: LIVE_FX
+    }
+}
+
+enum class LiveStemFocus(val id: String, val label: String, val shortHint: String) {
+    FULL("full", "Full Mix", "Neutral 0 dB pass-through"),
+    DRUMS("drums", "Drums", "Isolates kick, sub & percussion"),
+    INSTRUMENTS("instruments", "Instruments", "Carves center vocals for karaoke"),
+    VOCALS("vocals", "Vocals", "Isolates center voice & trims bass");
+
+    companion object {
+        fun fromId(id: String?): LiveStemFocus =
+            entries.firstOrNull { it.id == id } ?: FULL
+    }
+}
+
+@Immutable
+data class LiveDjFxState(
+    val filterSweep: Float = 0.0f,
+    val killLowLatched: Boolean = false,
+    val killMidLatched: Boolean = false,
+    val killHighLatched: Boolean = false,
+    val killLowMomentary: Boolean = false,
+    val killMidMomentary: Boolean = false,
+    val killHighMomentary: Boolean = false,
+    val stemFocus: LiveStemFocus = LiveStemFocus.FULL
+) {
+    val effectiveKillLow: Boolean get() = killLowLatched || killLowMomentary
+    val effectiveKillMid: Boolean get() = killMidLatched || killMidMomentary
+    val effectiveKillHigh: Boolean get() = killHighLatched || killHighMomentary
+
+    val isActive: Boolean
+        get() = kotlin.math.abs(filterSweep) >= 0.02f ||
+            effectiveKillLow ||
+            effectiveKillMid ||
+            effectiveKillHigh ||
+            stemFocus != LiveStemFocus.FULL
+}
+
 enum class MixerDeckId(val label: String, val shortLabel: String) {
     DECK_A("Deck A", "A"),
     DECK_B("Deck B", "B");
@@ -31,34 +76,11 @@ enum class CrossfaderCurve(val id: String, val label: String) {
 }
 
 @Immutable
-data class OnlineTrackCandidate(
-    val id: Long,
-    val title: String,
-    val artist: String,
-    val previewUrl: String,
-    val durationSec: Int = 30,
-    val bpm: Float? = null
-)
-
-@Immutable
-data class MixHelperSuggestion(
-    val sourceLabel: String,
-    val isOnlineEnriched: Boolean,
-    val recommendedCurve: CrossfaderCurve,
-    val recommendedTransitionSec: Int,
-    val bpmCompatibilityScore: Int,
-    val suggestedTempoSyncPercent: Float,
-    val stemTransitionHint: String,
-    val summary: String
-)
-
-@Immutable
 data class DeckUiState(
     val deckId: MixerDeckId,
     val trackTitle: String = "",
     val isLoaded: Boolean = false,
     val isLoading: Boolean = false,
-    val isOnlineSource: Boolean = false,
     val isPlaying: Boolean = false,
     val durationMs: Long = 0L,
     val positionMs: Long = 0L,
@@ -90,6 +112,8 @@ data class DeckUiState(
 
 @Immutable
 data class SongMixerBetaState(
+    val mode: HybridMixerMode = HybridMixerMode.LIVE_FX,
+    val liveDjFx: LiveDjFxState = LiveDjFxState(),
     val deckA: DeckUiState = DeckUiState(MixerDeckId.DECK_A),
     val deckB: DeckUiState = DeckUiState(MixerDeckId.DECK_B),
     val crossfader: Float = 0.0f,
@@ -100,10 +124,5 @@ data class SongMixerBetaState(
     val automixProgress: Float = 0.0f,
     val masterPeakLevel: Float = 0.0f,
     val audioSessionId: Int = 0,
-    val isOnlineAvailable: Boolean = false,
-    val onlineSearchLoading: Boolean = false,
-    val onlineSearchResults: List<OnlineTrackCandidate> = emptyList(),
-    val mixSuggestionLoading: Boolean = false,
-    val activeMixSuggestion: MixHelperSuggestion? = null,
     val statusMessage: String? = null
 )

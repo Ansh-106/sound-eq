@@ -756,12 +756,17 @@ fun StudioEqAppShell(
                                 onTriggerMixNow = mixerViewModel::triggerMixNow,
                                 onBackToStudio = { showSongMixerBeta = false },
                                 isLandscape = isLandscape,
-                                onSearchOnlineTracks = mixerViewModel::searchOnlineTracks,
-                                onLoadOnlineCandidate = mixerViewModel::loadOnlineCandidate,
-                                onLoadTrackFromUrl = mixerViewModel::loadTrackFromUrl,
-                                onRequestMixSuggestion = mixerViewModel::requestMixSuggestion,
-                                onApplyMixSuggestion = mixerViewModel::applyMixSuggestion,
-                                onRefreshConnectivity = mixerViewModel::refreshConnectivity
+                                onSetHybridMode = mixerViewModel::setHybridMode,
+                                onSetLiveFilterSweep = mixerViewModel::setLiveFilterSweep,
+                                onResetLiveFilterSweep = mixerViewModel::resetLiveFilterSweep,
+                                onToggleLiveKillLow = mixerViewModel::toggleLiveKillLow,
+                                onToggleLiveKillMid = mixerViewModel::toggleLiveKillMid,
+                                onToggleLiveKillHigh = mixerViewModel::toggleLiveKillHigh,
+                                onSetLiveMomentaryKillLow = mixerViewModel::setLiveMomentaryKillLow,
+                                onSetLiveMomentaryKillMid = mixerViewModel::setLiveMomentaryKillMid,
+                                onSetLiveMomentaryKillHigh = mixerViewModel::setLiveMomentaryKillHigh,
+                                onSelectLiveStemFocus = mixerViewModel::selectLiveStemFocus,
+                                onResetLiveDjFx = mixerViewModel::resetLiveDjFx
                             )
                         } else when (state.selectedTab) {
                             AppTab.EQ -> EqConsoleScreen(

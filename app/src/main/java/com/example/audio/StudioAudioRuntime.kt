@@ -38,6 +38,7 @@ import com.example.model.AudioTarget
 import com.example.model.ConnectedOutputKind
 import com.example.model.DetectedOutputDevice
 import com.example.model.DeviceProfile
+import com.example.model.LiveDjFxState
 import com.example.model.MasterOrbitMode
 import com.example.model.MediaTrackInfo
 import com.example.model.SpeakerCoordinate
@@ -272,6 +273,9 @@ object StudioAudioRuntime {
 
     private val _engineDiagnostics = MutableStateFlow(hardwareDsp.buildDiagnosticSnapshot())
     val engineDiagnostics: StateFlow<AudioEngineDiagnosticSnapshot> = _engineDiagnostics.asStateFlow()
+
+    private val _liveDjFxState = MutableStateFlow(LiveDjFxState())
+    val liveDjFxState: StateFlow<LiveDjFxState> = _liveDjFxState.asStateFlow()
 
     private val _dolbyAtmosDetected = MutableStateFlow(false)
     val dolbyAtmosDetected: StateFlow<Boolean> = _dolbyAtmosDetected.asStateFlow()
@@ -589,6 +593,37 @@ object StudioAudioRuntime {
             clippingGuard = activeClippingGuard,
             audioSessionId = safeId
         )
+    }
+
+    /**
+     * Applies non-destructive Live DJ FX (Master Filter Sweep, 3-Band Kills, Live 3-Stem Isolators)
+     * directly onto the active hardware `DynamicsProcessing` session (Spotify, YouTube Music, or any playing app)
+     * without mutating the user's saved [DeviceProfile].
+     */
+    fun updateLiveDjFx(nextState: LiveDjFxState) {
+        val safeSweep = if (nextState.filterSweep.isFinite()) {
+            nextState.filterSweep.coerceIn(-1f, 1f)
+        } else {
+            0f
+        }
+        val sanitized = nextState.copy(filterSweep = safeSweep)
+        _liveDjFxState.value = sanitized
+        hardwareDsp.updateLiveDjFxZeroAlloc(sanitized)
+        applyHardwareProfile(
+            profile = activeProfileSnapshot,
+            effectiveTarget = activeEffectiveTarget,
+            bypass = activeBypass,
+            clippingGuard = activeClippingGuard,
+            loudnessMatchedBypass = activeLoudnessMatchedBypass,
+            audioSessionId = _activeAudioSessionId.value
+        )
+    }
+
+    /**
+     * Immediately resets all Live DJ FX offsets to neutral (`0.0 dB`) and re-syncs hardware DSP.
+     */
+    fun resetLiveDjFx() {
+        updateLiveDjFx(LiveDjFxState())
     }
 
     private val LOW_LATENCY_VIDEO_PACKAGES: Set<String> = setOf(

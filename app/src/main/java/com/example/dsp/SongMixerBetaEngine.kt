@@ -9,7 +9,6 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Process
-import com.example.audio.SongMixerOnlineClient
 import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
 import com.example.model.DeckUiState
@@ -144,7 +143,6 @@ class SongMixerBetaEngine(
         val ioLock = Any()
 
         @Volatile var trackTitle: String = ""
-        @Volatile var isOnlineSource: Boolean = false
         @Volatile var isLoaded: Boolean = false
         @Volatile var isLoading: Boolean = false
         @Volatile var isPlaying: Boolean = false
@@ -292,8 +290,7 @@ class SongMixerBetaEngine(
             file: File,
             frames: Int,
             title: String,
-            bpm: Float,
-            isOnline: Boolean = false
+            bpm: Float
         ) {
             synchronized(ioLock) {
                 releaseBackingLocked(deleteFile = true)
@@ -310,7 +307,6 @@ class SongMixerBetaEngine(
                 totalFrames = frames
                 playheadFrame = 0.0
                 trackTitle = title
-                isOnlineSource = isOnline
                 detectedBpm = sanitizeFinite(bpm, 120f).coerceIn(65f, 185f)
                 tempoPercent = 0f
                 isSynced = false
@@ -337,7 +333,6 @@ class SongMixerBetaEngine(
                 totalFrames = interleavedStereo.size / 2
                 playheadFrame = 0.0
                 trackTitle = title
-                isOnlineSource = false
                 detectedBpm = sanitizeFinite(bpm, 120f).coerceIn(65f, 185f)
                 tempoPercent = 0f
                 isSynced = false
@@ -358,7 +353,6 @@ class SongMixerBetaEngine(
                 isPlaying = false
                 isLoaded = false
                 isLoading = false
-                isOnlineSource = false
                 totalFrames = 0
                 playheadFrame = 0.0
                 peakLevel = 0f
@@ -401,7 +395,6 @@ class SongMixerBetaEngine(
         fun toUiState(): DeckUiState = DeckUiState(
             deckId = deckId,
             trackTitle = trackTitle,
-            isOnlineSource = isOnlineSource,
             isLoaded = isLoaded,
             isLoading = isLoading,
             isPlaying = isPlaying,
@@ -523,9 +516,7 @@ class SongMixerBetaEngine(
                 context = context,
                 deck = deck,
                 extractor = extractor,
-                displayTitle = displayTitle,
-                bpmOverride = null,
-                isOnlineSource = false
+                displayTitle = displayTitle
             )
         } catch (t: Throwable) {
             ch.isLoading = false
@@ -536,94 +527,11 @@ class SongMixerBetaEngine(
         }
     }
 
-    /**
-     * Decodes an already-downloaded temporary audio [sourceFile] (e.g., from an HTTPS audio preview
-     * or direct HTTPS stream URL) into the 48 kHz stereo mmap cache file.
-     */
-    fun loadTrackFromFile(
-        context: Context,
-        deck: MixerDeckId,
-        sourceFile: File,
-        displayTitle: String,
-        bpmOverride: Float? = null,
-        isOnlineSource: Boolean = true
-    ): Boolean {
-        val ch = channelFor(deck)
-        ch.isLoading = true
-        val extractor = MediaExtractor()
-        return try {
-            extractor.setDataSource(sourceFile.absolutePath)
-            decodeExtractorToDeck(
-                context = context,
-                deck = deck,
-                extractor = extractor,
-                displayTitle = displayTitle,
-                bpmOverride = bpmOverride,
-                isOnlineSource = isOnlineSource
-            )
-        } catch (t: Throwable) {
-            ch.isLoading = false
-            statusMessage = "Could not decode online audio stream: ${t.message ?: "unsupported format"}"
-            false
-        } finally {
-            runCatching { extractor.release() }
-        }
-    }
-
-    /**
-     * Securely downloads a validated public `https://` audio URL off the main thread into a bounded
-     * cache file, decodes it into the read-only mmap PCM backing, and deletes the compressed temp file.
-     */
-    fun loadTrackFromHttpsUrl(
-        context: Context,
-        deck: MixerDeckId,
-        rawUrl: String,
-        displayTitle: String,
-        bpmOverride: Float? = null
-    ): Boolean {
-        val ch = channelFor(deck)
-        val trimmedUrl = rawUrl.trim()
-        if (SongMixerOnlineClient.validateSafeHttpsUrl(trimmedUrl, resolveDns = false) == null) {
-            ch.isLoading = false
-            statusMessage = "Only public https:// audio URLs are permitted."
-            return false
-        }
-        if (!SongMixerOnlineClient.isNetworkConnected(context)) {
-            ch.isLoading = false
-            statusMessage = "Offline — load a local audio file or reconnect for online streams."
-            return false
-        }
-        ch.isLoading = true
-        val dir = cacheDir ?: File(context.cacheDir, "song_mixer_beta")
-        var downloaded: File? = null
-        return try {
-            downloaded = SongMixerOnlineClient.downloadAudioUrlToTempFile(context, trimmedUrl, dir)
-            if (downloaded == null) {
-                ch.isLoading = false
-                statusMessage = "Online audio download timed out, exceeded 20 MB, or was blocked."
-                false
-            } else {
-                loadTrackFromFile(
-                    context = context,
-                    deck = deck,
-                    sourceFile = downloaded,
-                    displayTitle = displayTitle,
-                    bpmOverride = bpmOverride,
-                    isOnlineSource = true
-                )
-            }
-        } finally {
-            runCatching { downloaded?.delete() }
-        }
-    }
-
     private fun decodeExtractorToDeck(
         context: Context,
         deck: MixerDeckId,
         extractor: MediaExtractor,
-        displayTitle: String,
-        bpmOverride: Float?,
-        isOnlineSource: Boolean
+        displayTitle: String
     ): Boolean {
         val ch = channelFor(deck)
         val dir = cacheDir ?: File(context.cacheDir, "song_mixer_beta")
@@ -793,13 +701,10 @@ class SongMixerBetaEngine(
                 return false
             }
 
-            val validOverride = bpmOverride?.takeIf { it.isFinite() && it in 65f..185f }
-            val bpm = validOverride ?: estimateBpmFromOnsetEnvelope(onsetEnergy, onsetCount)
-            val fallbackLabel = if (isOnlineSource) "Online Track" else "Local Track"
-            val cleanTitle = displayTitle.substringBeforeLast('.').trim().take(48).ifBlank { fallbackLabel }
-            ch.attachMappedFile(tempFile, outFramesWritten, cleanTitle, bpm, isOnline = isOnlineSource)
-            val tag = if (isOnlineSource) "Online" else "Local"
-            statusMessage = "Loaded $tag \"$cleanTitle\" (${String.format(java.util.Locale.US, "%.1f", bpm)} BPM)"
+            val bpm = estimateBpmFromOnsetEnvelope(onsetEnergy, onsetCount)
+            val cleanTitle = displayTitle.substringBeforeLast('.').trim().take(48).ifBlank { "Local Track" }
+            ch.attachMappedFile(tempFile, outFramesWritten, cleanTitle, bpm)
+            statusMessage = "Loaded \"$cleanTitle\" (${String.format(java.util.Locale.US, "%.1f", bpm)} BPM)"
             return true
         } catch (t: Throwable) {
             runCatching { tempFile.delete() }

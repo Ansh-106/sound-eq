@@ -1,13 +1,16 @@
 package com.example
 
-import com.example.audio.SongMixerOnlineClient
+import com.example.dsp.HardwareDspController
 import com.example.dsp.SongMixerBetaEngine
+import com.example.model.AudioTarget
 import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
+import com.example.model.DeviceProfile
+import com.example.model.LiveDjFxState
+import com.example.model.LiveStemFocus
 import com.example.model.MixerDeckId
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -312,137 +315,169 @@ class SongMixerBetaEngineTest {
     }
 
     @Test
-    fun onlineUrlValidation_allowsPublicHttpsAndBlocksUnsafeSchemesAndPrivateHosts() {
-        // Valid public HTTPS audio/API URLs pass syntactic validation
-        assertNotNull(
-            SongMixerOnlineClient.validateSafeHttpsUrl(
-                "https://cdns-preview-d.dzcdn.net/stream/c-sample-preview.mp3",
-                resolveDns = false
-            )
-        )
-        assertNotNull(
-            SongMixerOnlineClient.validateSafeHttpsUrl(
-                "https://api.deezer.com/search?q=daft+punk&limit=8",
-                resolveDns = false
-            )
+    fun liveDjFxFilterSweepAndSanitization_shapePostEqSafelyAndDeterministically() {
+        val dsp = HardwareDspController()
+        val profile = DeviceProfile()
+
+        // Baseline neutral state must be inactive and produce identical L/R Post-EQ
+        dsp.resetLiveDjFx()
+        assertFalse(dsp.isLiveDjFxActive())
+        val (neutralL, neutralR) = dsp.computeSeparatedChannelPostEq(
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH
         )
 
-        // Unsafe schemes, userinfo credentials, loopback, LAN, and cloud metadata IPs are strictly blocked
-        val blockedUrls = listOf(
-            "",
-            "   ",
-            "http://example.com/track.mp3",
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "https://user:pass@example.com/track.mp3",
-            "https://localhost/audio.mp3",
-            "https://127.0.0.1/audio.mp3",
-            "https://10.0.0.5/audio.mp3",
-            "https://192.168.1.10/audio.mp3",
-            "https://172.16.0.2/audio.mp3",
-            "https://169.254.169.254/latest/meta-data/",
-            "https://[::1]/audio.mp3",
-            "https://printer.local/stream.mp3"
+        // NaN / Infinity filter sweep must sanitize cleanly to neutral (0.0)
+        dsp.updateLiveDjFxZeroAlloc(
+            filterSweep = Float.NaN,
+            killLow = false,
+            killMid = false,
+            killHigh = false,
+            stemFocus = LiveStemFocus.FULL
         )
-        for (url in blockedUrls) {
-            assertNull("Expected URL to be rejected: $url", SongMixerOnlineClient.validateSafeHttpsUrl(url, resolveDns = false))
+        assertEquals(0f, dsp.liveDjFxFilterSweep, 0.0001f)
+        assertFalse(dsp.isLiveDjFxActive())
+
+        dsp.updateLiveDjFxZeroAlloc(
+            filterSweep = Float.POSITIVE_INFINITY,
+            killLow = false,
+            killMid = false,
+            killHigh = false,
+            stemFocus = LiveStemFocus.FULL
+        )
+        assertEquals(0f, dsp.liveDjFxFilterSweep, 0.0001f)
+        assertFalse(dsp.isLiveDjFxActive())
+
+        // Strong LPF (-0.80f): strongly cuts high bands (6 & 7) while keeping low band (0) intact
+        dsp.updateLiveDjFxZeroAlloc(
+            filterSweep = -0.80f,
+            killLow = false,
+            killMid = false,
+            killHigh = false,
+            stemFocus = LiveStemFocus.FULL
+        )
+        assertTrue(dsp.isLiveDjFxActive())
+        val (lpfL, lpfR) = dsp.computeSeparatedChannelPostEq(
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH
+        )
+        assertTrue("LPF must keep band 0 near neutral", abs(lpfL[0] - neutralL[0]) < 2.5f)
+        assertTrue("LPF must strongly attenuate band 6 (delta=${lpfL[6] - neutralL[6]})", lpfL[6] <= neutralL[6] - 8.0f)
+        assertTrue("LPF must strongly attenuate band 7 (delta=${lpfL[7] - neutralL[7]})", lpfL[7] <= neutralL[7] - 10.0f)
+        assertTrue("LPF Post-EQ right channel must remain finite", lpfR.all { it.isFinite() })
+
+        // Strong HPF (+0.80f): strongly cuts low bands (0 & 1) while keeping top band (7) intact
+        dsp.updateLiveDjFxZeroAlloc(
+            filterSweep = 0.80f,
+            killLow = false,
+            killMid = false,
+            killHigh = false,
+            stemFocus = LiveStemFocus.FULL
+        )
+        assertTrue(dsp.isLiveDjFxActive())
+        val (hpfL, hpfR) = dsp.computeSeparatedChannelPostEq(
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH
+        )
+        assertTrue("HPF must strongly attenuate band 0 (delta=${hpfL[0] - neutralL[0]})", hpfL[0] <= neutralL[0] - 10.0f)
+        assertTrue("HPF must strongly attenuate band 1 (delta=${hpfL[1] - neutralL[1]})", hpfL[1] <= neutralL[1] - 8.0f)
+        assertTrue("HPF must keep band 7 near neutral", abs(hpfL[7] - neutralL[7]) < 2.5f)
+        assertTrue("HPF Post-EQ right channel must remain finite", hpfR.all { it.isFinite() })
+
+        // Reset FX returns exact neutral Post-EQ
+        dsp.resetLiveDjFx()
+        assertFalse(dsp.isLiveDjFxActive())
+        val (restoredL, restoredR) = dsp.computeSeparatedChannelPostEq(
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH
+        )
+        for (i in 0 until HardwareDspController.POST_EQ_BAND_COUNT) {
+            assertEquals("Restored L[$i] must match neutral", neutralL[i], restoredL[i], 0.001f)
+            assertEquals("Restored R[$i] must match neutral", neutralR[i], restoredR[i], 0.001f)
         }
     }
 
     @Test
-    fun onlineJsonParsingAndMixHelper_sanitizesInvalidFieldsAndFallsBackCleanly() {
-        val sampleJson = """
-            {
-              "data": [
-                {
-                  "id": 1001,
-                  "title_short": "Midnight Groove",
-                  "duration": 215,
-                  "preview": "https://cdns-preview-1.dzcdn.net/stream/c-valid.mp3",
-                  "artist": { "name": "Studio Collective" }
-                },
-                {
-                  "id": 1002,
-                  "title_short": "Cleartext Should Drop",
-                  "duration": 180,
-                  "preview": "http://insecure.example.com/bad.mp3",
-                  "artist": { "name": "Blocked" }
-                },
-                {
-                  "id": 1003,
-                  "title_short": "Localhost Should Drop",
-                  "duration": 180,
-                  "preview": "https://127.0.0.1/private.mp3",
-                  "artist": { "name": "Blocked" }
-                }
-              ]
-            }
-        """.trimIndent()
+    fun liveDjFxThreeBandKillsStemIsolatorsAndReset_areNonDestructiveAndExact() {
+        val dsp = HardwareDspController()
+        val profile = DeviceProfile()
+        val originalBandsSnapshot = profile.bands.toList()
 
-        val parsed = SongMixerOnlineClient.parseDeezerSearchJson(sampleJson)
-        assertEquals(1, parsed.size)
-        assertEquals(1001L, parsed[0].id)
-        assertEquals("Midnight Groove", parsed[0].title)
-        assertEquals("Studio Collective", parsed[0].artist)
-
-        assertEquals(124.5f, SongMixerOnlineClient.parseDeezerTrackBpm("""{"bpm": 124.5}""") ?: -1f, 0.01f)
-        assertNull(SongMixerOnlineClient.parseDeezerTrackBpm("""{"bpm": 0}"""))
-        assertNull(SongMixerOnlineClient.parseDeezerTrackBpm("""{"bpm": 999}"""))
-        assertNull(SongMixerOnlineClient.parseDeezerTrackBpm("not-json"))
-
-        // Close BPM -> BASS_SWAP (8s), online enriched label
-        val closeOnline = SongMixerOnlineClient.buildMixSuggestionDeterministic(
-            deckABpm = 124f,
-            deckBBpm = 126f,
-            deckALoaded = true,
-            deckBLoaded = true,
-            isOnlineEnriched = true
+        dsp.resetLiveDjFx()
+        val (baseL, baseR) = dsp.computeSeparatedChannelPostEq(
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH
         )
-        assertEquals(CrossfaderCurve.BASS_SWAP, closeOnline.recommendedCurve)
-        assertEquals(8, closeOnline.recommendedTransitionSec)
-        assertTrue(closeOnline.isOnlineEnriched)
-        assertEquals("Online Mix Helper", closeOnline.sourceLabel)
-        assertTrue(closeOnline.bpmCompatibilityScore >= 90)
 
-        // Medium BPM gap -> CONSTANT_POWER (10s), offline fallback label
-        val mediumOffline = SongMixerOnlineClient.buildMixSuggestionDeterministic(
-            deckABpm = 120f,
-            deckBBpm = 130f,
-            deckALoaded = true,
-            deckBLoaded = true,
-            isOnlineEnriched = false
+        // 1. 3-Band Kill Switches: tap-to-kill (-12 dB core) & momentary press/release via LiveDjFxState
+        val lowKillState = LiveDjFxState(killLowMomentary = true)
+        assertTrue(lowKillState.effectiveKillLow)
+        assertTrue(lowKillState.isActive)
+        dsp.updateLiveDjFxZeroAlloc(lowKillState)
+        val (lowOffL, _) = dsp.computeLiveDjFxOffsetsSnapshot()
+        assertEquals(-12.0f, lowOffL[0], 0.01f)
+        assertEquals(-12.0f, lowOffL[1], 0.01f)
+        assertEquals(0.0f, lowOffL[6], 0.01f)
+
+        // Momentary release restores instantly to neutral when not latched
+        val lowReleasedState = lowKillState.copy(killLowMomentary = false)
+        assertFalse(lowReleasedState.effectiveKillLow)
+        assertFalse(lowReleasedState.isActive)
+        dsp.updateLiveDjFxZeroAlloc(lowReleasedState)
+        assertFalse(dsp.isLiveDjFxActive())
+
+        // Mid Kill & High Kill core bands (-12 dB)
+        dsp.updateLiveDjFxZeroAlloc(LiveDjFxState(killMidLatched = true))
+        val (midOffL, _) = dsp.computeLiveDjFxOffsetsSnapshot()
+        assertEquals(-12.0f, midOffL[3], 0.01f)
+        assertEquals(-12.0f, midOffL[4], 0.01f)
+
+        dsp.updateLiveDjFxZeroAlloc(LiveDjFxState(killHighLatched = true))
+        val (highOffL, _) = dsp.computeLiveDjFxOffsetsSnapshot()
+        assertEquals(-12.0f, highOffL[6], 0.01f)
+        assertEquals(-12.0f, highOffL[7], 0.01f)
+
+        // 2. Live 3-Stem Isolator Shortcuts: VOCALS, INSTRUMENTS, DRUMS
+        dsp.updateLiveDjFxZeroAlloc(LiveDjFxState(stemFocus = LiveStemFocus.VOCALS))
+        val (vocalOffL, _) = dsp.computeLiveDjFxOffsetsSnapshot()
+        assertTrue("Vocals isolator must boost vocal mid bands", vocalOffL[3] > 2.0f && vocalOffL[4] > 2.0f)
+        assertTrue("Vocals isolator must strongly cut sub/bass & air", vocalOffL[0] <= -10.0f && vocalOffL[7] <= -10.0f)
+
+        dsp.updateLiveDjFxZeroAlloc(LiveDjFxState(stemFocus = LiveStemFocus.INSTRUMENTS))
+        val (instOffL, _) = dsp.computeLiveDjFxOffsetsSnapshot()
+        assertTrue("Instruments isolator must carve center vocal bands", instOffL[3] <= -10.0f && instOffL[4] <= -8.0f)
+        assertTrue("Instruments isolator must preserve/lift upper harmonics", instOffL[5] > 0f && instOffL[7] > 0f)
+
+        dsp.updateLiveDjFxZeroAlloc(LiveDjFxState(stemFocus = LiveStemFocus.DRUMS))
+        val (drumOffL, _) = dsp.computeLiveDjFxOffsetsSnapshot()
+        assertTrue("Drums isolator must lift kick/punch & snap", drumOffL[0] >= 2.0f && drumOffL[1] >= 2.0f && drumOffL[6] >= 1.5f)
+        assertTrue("Drums isolator must carve vocal/melody midrange", drumOffL[3] <= -10.0f && drumOffL[4] <= -10.0f)
+
+        // 3. Apply combined FX to Post-EQ and confirm DeviceProfile is never mutated
+        dsp.updateLiveDjFxZeroAlloc(
+            LiveDjFxState(
+                filterSweep = -0.35f,
+                killMidLatched = true,
+                stemFocus = LiveStemFocus.DRUMS
+            )
         )
-        assertEquals(CrossfaderCurve.CONSTANT_POWER, mediumOffline.recommendedCurve)
-        assertEquals(10, mediumOffline.recommendedTransitionSec)
-        assertFalse(mediumOffline.isOnlineEnriched)
-        assertEquals("Local Offline Fallback", mediumOffline.sourceLabel)
-
-        // NaN / Infinity inputs stay finite and clamped safely
-        val nanFallback = SongMixerOnlineClient.buildMixSuggestionDeterministic(
-            deckABpm = Float.NaN,
-            deckBBpm = Float.POSITIVE_INFINITY,
-            deckALoaded = true,
-            deckBLoaded = true,
-            isOnlineEnriched = false
+        val (activeL, activeR) = dsp.computeSeparatedChannelPostEq(
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH
         )
-        assertTrue(nanFallback.suggestedTempoSyncPercent.isFinite())
-        assertTrue(nanFallback.bpmCompatibilityScore in 25..100)
+        assertTrue("All combined FX Post-EQ gains must stay within hardware bounds [-15, +6]", activeL.all { it in -15.0f..6.0f })
+        assertTrue("All combined FX Post-EQ right gains must stay within hardware bounds [-15, +6]", activeR.all { it in -15.0f..6.0f })
+        assertEquals("Saved DeviceProfile EQ bands must NEVER be mutated by Live DJ FX", originalBandsSnapshot, profile.bands.toList())
 
-        // Engine applies suggested curve & duration cleanly
-        val engine = SongMixerBetaEngine()
-        val trackA = synthToneStereoPcm(freqHz = 220f, durationSeconds = 15.0f)
-        val trackB = synthToneStereoPcm(freqHz = 330f, durationSeconds = 15.0f)
-        engine.loadTestPcm(MixerDeckId.DECK_A, trackA, "A", bpm = 120f)
-        engine.loadTestPcm(MixerDeckId.DECK_B, trackB, "B", bpm = 128f)
-        engine.setCrossfader(-1.0f)
-        engine.configureAutomixFromSuggestion(CrossfaderCurve.CONSTANT_POWER, durationSec = 10)
-        assertTrue(engine.triggerMixNow(startAudioLoop = false))
-        assertEquals(CrossfaderCurve.CONSTANT_POWER, engine.crossfaderCurve)
-        engine.stepAutomixZeroAlloc(5000f, startAudioLoop = false)
-        assertEquals(0.5f, engine.automixProgress, 0.02f)
-        engine.stepAutomixZeroAlloc(5100f, startAudioLoop = false)
-        assertFalse(engine.isAutomixing)
-        assertEquals(1.0f, engine.crossfader, 0.001f)
-        engine.release()
+        // 4. 1-Tap Reset FX restores exact baseline Post-EQ
+        dsp.resetLiveDjFx()
+        val (afterResetL, afterResetR) = dsp.computeSeparatedChannelPostEq(
+            profile = profile,
+            effectiveTarget = AudioTarget.BLUETOOTH
+        )
+        for (i in 0 until HardwareDspController.POST_EQ_BAND_COUNT) {
+            assertEquals("Post-reset L[$i] must match baseline", baseL[i], afterResetL[i], 0.001f)
+            assertEquals("Post-reset R[$i] must match baseline", baseR[i], afterResetR[i], 0.001f)
+        }
     }
 }
