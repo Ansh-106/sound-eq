@@ -142,22 +142,26 @@ class StudioAudioService : Service() {
             val hasActivePlayback = !configs.isNullOrEmpty() || (audioManager?.isMusicActive == true)
             val heldActive = StudioAudioRuntime.evaluateQuietPassageHold(hasActivePlayback)
             evaluateTelemetryState(heldActive)
+            if (isScreenInteractive && heldActive) {
+                mainHandler.removeCallbacks(activityPollRunnable)
+                mainHandler.postDelayed(activityPollRunnable, ACTIVE_POLL_INTERVAL_MS)
+            } else if (!heldActive) {
+                mainHandler.removeCallbacks(activityPollRunnable)
+            }
         }
     }
 
-    // Runs ONLY while screen is ON; cancelled completely on ACTION_SCREEN_OFF
+    // Runs ONLY while screen is ON and playback (or 4s quiet-passage hold) is active;
+    // stops rescheduling on genuine silence so AudioPlaybackCallback acts as the zero-cost wake trigger.
     private val activityPollRunnable = object : Runnable {
         override fun run() {
             if (!isScreenInteractive) return
             val musicActive = audioManager?.isMusicActive == true
             val heldActive = StudioAudioRuntime.evaluateQuietPassageHold(musicActive)
             evaluateTelemetryState(heldActive)
-            val nextDelayMs = if (!heldActive) {
-                IDLE_BACKGROUND_POLL_INTERVAL_MS
-            } else {
-                ACTIVE_POLL_INTERVAL_MS
+            if (heldActive) {
+                mainHandler.postDelayed(this, ACTIVE_POLL_INTERVAL_MS)
             }
-            mainHandler.postDelayed(this, nextDelayMs)
         }
     }
 
@@ -379,7 +383,12 @@ class StudioAudioService : Service() {
             telemetryMonitor?.stopAndRelease()
             return
         }
-        mainHandler.post(activityPollRunnable)
+        val musicActive = audioManager?.isMusicActive == true
+        val heldActive = StudioAudioRuntime.evaluateQuietPassageHold(musicActive)
+        evaluateTelemetryState(heldActive)
+        if (heldActive) {
+            mainHandler.postDelayed(activityPollRunnable, ACTIVE_POLL_INTERVAL_MS)
+        }
     }
 
     private fun registerSystemCallbacks() {
@@ -570,7 +579,6 @@ class StudioAudioService : Service() {
         private const val CHANNEL_ID = "studio_eq_dsp_channel"
         private const val NOTIFICATION_ID = 4102
         private const val ACTIVE_POLL_INTERVAL_MS = 1000L
-        private const val IDLE_BACKGROUND_POLL_INTERVAL_MS = 2500L
         private const val ORBIT_TICK_INTERVAL_MS = 80L
         private const val BACKGROUND_ORBIT_TICK_INTERVAL_MS = 200L
         const val ACTION_STOP = "com.example.audio.ACTION_STOP_DSP_SERVICE"

@@ -1226,12 +1226,19 @@ object StudioAudioRuntime {
 
     /**
      * Responds to [ComponentCallbacks2.onTrimMemory] on 4 GB RAM devices by immediately dropping
-     * UI meter buffers and releasing idle cooldown/history state while preserving hardware DSP.
+     * UI meter buffers, releasing idle cooldown/history state, and closing idle manifold readers
+     * while backgrounded (auto-reopening via `ensureInitialized()` on next query) while preserving
+     * hardware DSP.
      */
     fun onMemoryPressure(level: Int) {
         clearLiveMeters()
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
             songIqEngineInstance?.resetShiftHistory()
+            if (!_isUiForeground.value) {
+                runCatching { pahariManifold100MInstance?.close() }
+                runCatching { allGenreManifold100MInstance?.close() }
+                runCatching { deviceManifold100MInstance?.close() }
+            }
         }
         onMemoryTrimCallback?.invoke(level)
     }

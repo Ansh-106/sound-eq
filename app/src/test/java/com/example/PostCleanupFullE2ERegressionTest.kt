@@ -798,10 +798,10 @@ class PostCleanupFullE2ERegressionTest {
         }
         hotPathDsp.release()
 
-        val allGenreBytes = StudioAudioRuntime.getAllGenreManifold100M(app).mappedBytes
-        val pahariBytes = StudioAudioRuntime.getPahariManifold100M(app).mappedBytes
-        val phone5mBytes = StudioAudioRuntime.getPhoneSpeakerManifold(app).mappedBytes
-        val device100mBytes = StudioAudioRuntime.getDeviceManifold100M(app).mappedBytes
+        val allGenreBytes = StudioAudioRuntime.getAllGenreManifold100M(app).apply { ensureInitialized() }.mappedBytes
+        val pahariBytes = StudioAudioRuntime.getPahariManifold100M(app).apply { ensureInitialized() }.mappedBytes
+        val phone5mBytes = StudioAudioRuntime.getPhoneSpeakerManifold(app).apply { ensureInitialized() }.mappedBytes
+        val device100mBytes = StudioAudioRuntime.getDeviceManifold100M(app).apply { ensureInitialized() }.mappedBytes
         val coreLutBytes = StudioAudioRuntime.getCoreDspEngine(app).mappedTableBytes
         val centroidDir = StudioAudioRuntime.getBankEngine(app).bankDirectory
         val eqLutBytes = File(centroidDir, "eq_lut_bank.bin").length()

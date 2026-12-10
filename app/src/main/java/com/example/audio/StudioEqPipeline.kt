@@ -85,17 +85,15 @@ object StudioEqPipeline {
     val snapshot: StateFlow<PipelineSnapshot> = _snapshot.asStateFlow()
 
     /**
-     * Initializes all read-only indexed `MappedByteBuffer` banks on `Dispatchers.IO`.
+     * Initializes only the core read-only indexed `MappedByteBuffer` bank ([CentroidBankEngine])
+     * on `Dispatchers.IO`. Specialized manifolds (`PhoneSpeakerManifold5M`, `DeviceAcousticManifold100M`,
+     * `PahariMusicManifold100M`, `AllGenreMusicManifold100M`, `AbsoluteSoundManifold1B`) initialize
+     * lazily on first query to minimize cold-start I/O and background RAM.
      * Must NEVER be called synchronously on the Main thread.
      */
     fun initializeManifoldsOffMain(context: Context) {
         val appContext = context.applicationContext
         StudioAudioRuntime.getBankEngine(appContext).ensureInitialized()
-        StudioAudioRuntime.getPhoneSpeakerManifold(appContext).ensureInitialized()
-        StudioAudioRuntime.getDeviceManifold100M(appContext).ensureInitialized()
-        StudioAudioRuntime.getPahariManifold100M(appContext).ensureInitialized()
-        StudioAudioRuntime.getAllGenreManifold100M(appContext).ensureInitialized()
-        StudioAudioRuntime.getAbsoluteManifold1B(appContext).ensureInitialized()
         refreshSnapshotFromRuntime()
     }
 
