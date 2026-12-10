@@ -221,17 +221,21 @@ fun StudioEqAppShell(
     var pendingMixerDeckName by rememberSaveable { mutableStateOf(MixerDeckId.DECK_A.name) }
 
     // After returning from Song Mixer Beta (which requests portrait on dispose on compact phones),
-    // release orientation back to UNSPECIFIED once settled so regular screens remain adaptive.
+    // wait until configuration settles into portrait before releasing orientation back to UNSPECIFIED.
+    // Reopening the mixer cancels any pending reset immediately because showSongMixerBeta is a key.
     // On Android 17 (API 37) large screens / multi-window, requestedOrientation is ignored cleanly.
-    LaunchedEffect(showSongMixerBeta) {
+    val currentOrientation = LocalConfiguration.current.orientation
+    LaunchedEffect(showSongMixerBeta, currentOrientation) {
         if (showSongMixerBeta) {
             mixerWasOpened = true
-        } else if (mixerWasOpened) {
-            delay(500L)
-            runCatching {
-                context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        } else if (mixerWasOpened && currentOrientation == Configuration.ORIENTATION_PORTRAIT) {
+            delay(150L)
+            if (!showSongMixerBeta) {
+                runCatching {
+                    context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+                mixerWasOpened = false
             }
-            mixerWasOpened = false
         }
     }
 
@@ -414,6 +418,9 @@ fun StudioEqAppShell(
                 activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
             onDispose {
+                if (!StudioAudioRuntime.isServiceRunning.value) {
+                    mixerViewModel.pauseDualDeckPlaybackCleanly()
+                }
                 runCatching {
                     activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 }

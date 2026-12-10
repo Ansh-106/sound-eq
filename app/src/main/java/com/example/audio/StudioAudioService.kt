@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.database.ContentObserver
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -84,14 +85,6 @@ class StudioAudioService : Service() {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> onScreenStateChanged(false)
                 Intent.ACTION_SCREEN_ON -> onScreenStateChanged(true)
-                AudioManager.ACTION_AUDIO_BECOMING_NOISY -> {
-                    StudioAudioRuntime.onBecomingNoisyCallback?.invoke()
-                    if (!StudioAudioRuntime.isDeviceMonitorActive()) refreshDetectedAudioOutput()
-                }
-                AudioManager.ACTION_HEADSET_PLUG -> if (!StudioAudioRuntime.isDeviceMonitorActive()) refreshDetectedAudioOutput()
-                StudioAudioRuntime.ACTION_VOLUME_CHANGED -> if (!StudioAudioRuntime.isDeviceMonitorActive()) {
-                    StudioAudioRuntime.handleSystemVolumeChanged(applicationContext)
-                }
             }
         }
     }
@@ -100,6 +93,9 @@ class StudioAudioService : Service() {
      * Bridges third-party player AudioEffect sessions (Spotify, YouTube Music, Samsung Music, etc.)
      * so phones that block global session 0 (e.g., Xiaomi/MIUI/HyperOS, Vivo/FuntouchOS, Oppo/ColorOS)
      * seamlessly receive hardware DSP on the active media app's sessionId.
+     *
+     * Security hardening: validates `sourcePackage` against the active track package (when non-empty)
+     * or active media playback configurations (API 26+) before rebinding away from session 0.
      */
     private val audioEffectSessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -116,6 +112,17 @@ class StudioAudioService : Service() {
                         StudioAudioRuntime.bindAudioSession(0)
                         telemetryMonitor?.rebindSessionIfNeeded(0)
                     } else {
+                        val hasActiveMediaPlayback = hasConfirmedActiveMediaPlayback(audioManager)
+                        val allowRebind = shouldAcceptAudioEffectSessionOpen(
+                            sourcePackage = sourcePackage,
+                            currentTrackPackage = StudioAudioRuntime.currentTrack.value.packageName,
+                            currentTrackPlaying = StudioAudioRuntime.currentTrack.value.isPlaying,
+                            hasActiveMediaPlayback = hasActiveMediaPlayback
+                        )
+                        if (!allowRebind) {
+                            Log.w(TAG, "Ignored unverified AudioEffect session open from $sourcePackage (session=$sessionId)")
+                            return
+                        }
                         StudioAudioRuntime.bindAudioSession(sessionId)
                         telemetryMonitor?.rebindSessionIfNeeded(sessionId)
                     }
@@ -243,6 +250,7 @@ class StudioAudioService : Service() {
         StudioAudioRuntime.updateScreenInteractive(isScreenInteractive)
 
         createNotificationChannel()
+        StudioAudioRuntime.registerRealTimeDeviceMonitor(applicationContext, refreshNow = false)
         registerSystemCallbacks()
         refreshDetectedAudioOutput()
         StudioAudioRuntime.refreshMusicVolumeRatio(applicationContext)
@@ -422,11 +430,6 @@ class StudioAudioService : Service() {
             val screenFilter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
-                addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
-                addAction(AudioManager.ACTION_HEADSET_PLUG)
-                if (!StudioAudioRuntime.isDeviceMonitorActive()) {
-                    addAction(StudioAudioRuntime.ACTION_VOLUME_CHANGED)
-                }
             }
             ContextCompat.registerReceiver(
                 this,
@@ -665,6 +668,37 @@ class StudioAudioService : Service() {
             val detected = StudioAudioRuntime.detectPrimaryOutputDetails(outputs, context)
             return detected.target to detected.deviceName
         }
+
+        internal fun hasConfirmedActiveMediaPlayback(am: AudioManager?): Boolean {
+            if (am == null) return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val configs = runCatching { Api26PlaybackCallbackHelper.activeConfigs(am) }
+                    .getOrNull()
+                    .orEmpty()
+                return configs.any { cfg ->
+                    val usage = cfg.audioAttributes.usage
+                    usage == AudioAttributes.USAGE_MEDIA ||
+                        usage == AudioAttributes.USAGE_GAME
+                }
+            }
+            return runCatching { am.isMusicActive }.getOrDefault(false)
+        }
+
+        internal fun shouldAcceptAudioEffectSessionOpen(
+            sourcePackage: String,
+            currentTrackPackage: String,
+            currentTrackPlaying: Boolean,
+            hasActiveMediaPlayback: Boolean
+        ): Boolean {
+            val src = sourcePackage.trim()
+            if (src.isEmpty()) return false
+            val curPkg = currentTrackPackage.trim()
+            if (curPkg.isNotEmpty()) {
+                if (src.equals(curPkg, ignoreCase = true)) return true
+                if (currentTrackPlaying) return false
+            }
+            return hasActiveMediaPlayback
+        }
     }
 
     @RequiresApi(Build.VERSION_CODES.O)
@@ -682,6 +716,9 @@ class StudioAudioService : Service() {
             am.registerAudioPlaybackCallback(callback, handler)
             return callback
         }
+
+        fun activeConfigs(am: AudioManager): List<AudioPlaybackConfiguration> =
+            am.activePlaybackConfigurations
 
         fun unregister(am: AudioManager, callback: Any) {
             am.unregisterAudioPlaybackCallback(callback as AudioManager.AudioPlaybackCallback)

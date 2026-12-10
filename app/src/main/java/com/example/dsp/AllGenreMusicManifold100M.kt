@@ -509,7 +509,6 @@ class AllGenreMusicManifold100M(
     /**
      * Classifies and resolves a deterministic 100M multi-genre acoustic manifold state in `< 5 ms`.
      */
-    @Synchronized
     fun resolveGenreManifold(
         title: String,
         artist: String = "",
@@ -523,7 +522,7 @@ class AllGenreMusicManifold100M(
         dolbyAtmosSynergyEnabled: Boolean = false,
         useHysteresis: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
-    ): AllGenreManifoldResult {
+    ): AllGenreManifoldResult = synchronized(lock) {
         val startNs = System.nanoTime()
         ensureInitialized()
 
@@ -753,7 +752,7 @@ class AllGenreMusicManifold100M(
         val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000.0).toFloat()
         val summary = "100M All-Genre [${family.displayName}] #${String.format(Locale.US, "%,d", presetId100M)} • ${family.recommendedSeparationMode.label}"
 
-        return AllGenreManifoldResult(
+        AllGenreManifoldResult(
             presetId100M = presetId100M,
             genreFamily = family,
             isExplicitGenreMatch = isExplicit,

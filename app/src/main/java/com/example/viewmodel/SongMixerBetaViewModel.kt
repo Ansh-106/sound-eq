@@ -518,6 +518,18 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         updateTickerState()
     }
 
+    fun pauseDualDeckPlaybackCleanly() {
+        if (!engine.hasAnyDeckPlaying() && !hasAudioFocus) return
+        resumeDeckAOnFocusGain = false
+        resumeDeckBOnFocusGain = false
+        engine.setDuckGain(1.0f)
+        engine.pauseAllDecks()
+        abandonAudioFocus()
+        StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
+        syncSnapshot()
+        updateTickerState()
+    }
+
     fun stopAll() {
         resumeDeckAOnFocusGain = false
         resumeDeckBOnFocusGain = false

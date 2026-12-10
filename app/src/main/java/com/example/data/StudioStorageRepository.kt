@@ -329,9 +329,9 @@ class StudioStorageRepository(private val rootDir: File) {
                 } ?: emptySet(),
                 userLockedPeqBands = o.optJSONArray("userLockedPeqBands")?.let { arr ->
                     buildSet {
-                        for (i in 0 until arr.length().coerceAtMost(20)) {
+                        for (i in 0 until arr.length().coerceAtMost(15)) {
                             val idx = arr.optInt(i, -1)
-                            if (idx in 0..19) add(idx)
+                            if (idx in 0..14) add(idx)
                         }
                     }
                 } ?: emptySet(),
@@ -441,7 +441,7 @@ class StudioStorageRepository(private val rootDir: File) {
             put("userOverrodeOrbitSpeed", settings.userOverrodeOrbitSpeed)
             put("userOverrodeOrbitRadius", settings.userOverrodeOrbitRadius)
             put("lockedFlowNodes", JSONArray(settings.lockedFlowNodes.take(16)))
-            put("userLockedPeqBands", JSONArray(settings.userLockedPeqBands.filter { it in 0..19 }.sorted().take(20)))
+            put("userLockedPeqBands", JSONArray(settings.userLockedPeqBands.filter { it in 0..14 }.sorted().take(15)))
             put("userPinnedBassBoost", settings.userPinnedBassBoost)
             put("userPinnedVocalClarity", settings.userPinnedVocalClarity)
             put("userPinnedTrebleAir", settings.userPinnedTrebleAir)
@@ -603,20 +603,40 @@ class StudioStorageRepository(private val rootDir: File) {
     }
 
     @Synchronized
-    fun putCachedSongProfile(key: String, profile: CachedSongProfile) {
+    fun putCachedSongProfile(
+        key: String,
+        profile: CachedSongProfile,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
         val safeKey = key.take(160)
         val root = readTextSafely(songCacheFile)?.let {
             runCatching { JSONObject(it) }.getOrNull()
         } ?: JSONObject()
 
-        if (root.length() >= MAX_SONG_CACHE_ENTRIES && !root.has(safeKey)) {
-            val firstKey = root.keys().asSequence().firstOrNull()
-            if (firstKey != null) root.remove(firstKey)
+        while (root.length() >= MAX_SONG_CACHE_ENTRIES && !root.has(safeKey)) {
+            var oldestKey: String? = null
+            var oldestTs = Long.MAX_VALUE
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val candidateKey = keys.next()
+                val candidateTs = root.optJSONObject(candidateKey)?.optLong("updatedAt", Long.MIN_VALUE)
+                    ?: Long.MIN_VALUE
+                if (oldestKey == null || candidateTs < oldestTs) {
+                    oldestTs = candidateTs
+                    oldestKey = candidateKey
+                }
+            }
+            if (oldestKey != null) {
+                root.remove(oldestKey)
+            } else {
+                break
+            }
         }
 
         root.put(
             safeKey,
             JSONObject().apply {
+                put("updatedAt", nowMs)
                 put("bands", floatListToJsonArray(profile.bands))
                 put("preampDb", profile.preampDb.coerceIn(-2.0f, 0.0f).toDouble())
                 put("masterDsp", profile.masterDsp.id)

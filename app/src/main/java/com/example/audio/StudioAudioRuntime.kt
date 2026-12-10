@@ -238,11 +238,16 @@ object StudioAudioRuntime {
         val address: String? = null
     )
 
+    private val a2dpProxyLock = Any()
+
     @Volatile
     private var a2dpProxy: BluetoothA2dp? = null
 
     @Volatile
     private var a2dpProxyRequested: Boolean = false
+
+    @Volatile
+    private var runtimeReleased: Boolean = false
 
     @Volatile
     private var isDeviceMonitorRegistered: Boolean = false
@@ -764,27 +769,50 @@ object StudioAudioRuntime {
     @SuppressLint("MissingPermission")
     private fun ensureA2dpProfileProxyAsync(context: Context) {
         if (!hasBluetoothConnectPermission(context)) return
-        if (a2dpProxy != null || a2dpProxyRequested) return
+        synchronized(a2dpProxyLock) {
+            if (runtimeReleased || a2dpProxy != null || a2dpProxyRequested) return
+            a2dpProxyRequested = true
+        }
         val appCtx = context.applicationContext ?: context
         val adapter = runCatching {
             appCtx.getSystemService(BluetoothManager::class.java)?.adapter
-        }.getOrNull() ?: return
-        a2dpProxyRequested = true
+        }.getOrNull()
+        if (adapter == null) {
+            synchronized(a2dpProxyLock) {
+                a2dpProxyRequested = false
+            }
+            return
+        }
         val started = runCatching {
             adapter.getProfileProxy(
                 appCtx,
                 object : BluetoothProfile.ServiceListener {
                     override fun onServiceConnected(profile: Int, proxy: BluetoothProfile?) {
                         if (profile == BluetoothProfile.A2DP && proxy is BluetoothA2dp) {
-                            a2dpProxy = proxy
-                            refreshDetectedOutputFromSystem(monitoredAppContext ?: appCtx)
+                            val closeStaleProxy = synchronized(a2dpProxyLock) {
+                                if (runtimeReleased) {
+                                    true
+                                } else {
+                                    a2dpProxy = proxy
+                                    false
+                                }
+                            }
+                            if (closeStaleProxy) {
+                                runCatching {
+                                    adapter.closeProfileProxy(BluetoothProfile.A2DP, proxy)
+                                }
+                            } else {
+                                refreshDetectedOutputFromSystem(monitoredAppContext ?: appCtx)
+                            }
                         }
                     }
 
                     override fun onServiceDisconnected(profile: Int) {
                         if (profile == BluetoothProfile.A2DP) {
-                            a2dpProxy = null
-                            a2dpProxyRequested = false
+                            synchronized(a2dpProxyLock) {
+                                a2dpProxy = null
+                                a2dpProxyRequested = false
+                            }
                         }
                     }
                 },
@@ -792,7 +820,36 @@ object StudioAudioRuntime {
             )
         }.getOrDefault(false)
         if (!started) {
-            a2dpProxyRequested = false
+            synchronized(a2dpProxyLock) {
+                a2dpProxyRequested = false
+            }
+        }
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun onA2dpProxyConnectedForTest(
+        proxy: BluetoothA2dp?,
+        onCloseImmediate: () -> Unit
+    ): Boolean {
+        val shouldClose = synchronized(a2dpProxyLock) {
+            if (runtimeReleased) {
+                true
+            } else {
+                a2dpProxy = proxy
+                false
+            }
+        }
+        if (shouldClose) {
+            onCloseImmediate()
+            return false
+        }
+        return true
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun resetRuntimeReleasedForTest() {
+        synchronized(a2dpProxyLock) {
+            runtimeReleased = false
         }
     }
 
@@ -808,7 +865,8 @@ object StudioAudioRuntime {
             // Query ONLY actively connected A2DP devices via BluetoothA2dp proxy.
             // Never call BluetoothManager.getConnectedDevices(A2DP) (throws IllegalArgumentException)
             // and never fall back to arbitrary bondedDevices.
-            val connectedA2dp = runCatching { a2dpProxy?.connectedDevices }
+            val currentProxy = synchronized(a2dpProxyLock) { a2dpProxy }
+            val connectedA2dp = runCatching { currentProxy?.connectedDevices }
                 .getOrNull()
                 .orEmpty()
             if (connectedA2dp.isEmpty()) return@runCatching null to null
@@ -975,6 +1033,9 @@ object StudioAudioRuntime {
     fun registerRealTimeDeviceMonitor(context: Context, refreshNow: Boolean = true) {
         val appCtx = context.applicationContext
         monitoredAppContext = appCtx
+        synchronized(a2dpProxyLock) {
+            runtimeReleased = false
+        }
         if (isDeviceMonitorRegistered) {
             if (refreshNow) refreshDetectedOutputFromSystem(appCtx)
             return
@@ -993,10 +1054,13 @@ object StudioAudioRuntime {
 
             val receiver = runtimeRouteBroadcastReceiver ?: object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
-                    if (intent?.action == ACTION_VOLUME_CHANGED) {
-                        handleSystemVolumeChanged(ctx ?: monitoredAppContext)
-                    } else {
-                        refreshDetectedOutputFromSystem(ctx ?: monitoredAppContext)
+                    when (intent?.action) {
+                        ACTION_VOLUME_CHANGED -> handleSystemVolumeChanged(ctx ?: monitoredAppContext)
+                        AudioManager.ACTION_AUDIO_BECOMING_NOISY -> {
+                            onBecomingNoisyCallback?.invoke()
+                            refreshDetectedOutputFromSystem(ctx ?: monitoredAppContext)
+                        }
+                        else -> refreshDetectedOutputFromSystem(ctx ?: monitoredAppContext)
                     }
                 }
             }.also { runtimeRouteBroadcastReceiver = it }
@@ -1278,6 +1342,11 @@ object StudioAudioRuntime {
     }
 
     fun updateServiceRunning(running: Boolean) {
+        if (running) {
+            synchronized(a2dpProxyLock) {
+                runtimeReleased = false
+            }
+        }
         _isServiceRunning.value = running
     }
 
@@ -1287,21 +1356,22 @@ object StudioAudioRuntime {
 
     /**
      * Responds to [ComponentCallbacks2.onTrimMemory] under Android 17 App Memory Limits by
-     * immediately dropping UI meter buffers, releasing idle cooldown/history state, and closing
-     * idle manifold readers while backgrounded (auto-reopening via `ensureInitialized()` on next
-     * query) while preserving hardware DSP.
+     * immediately dropping UI meter buffers and idle cooldown/history state. Clean read-only
+     * OS-page-cached LUT/manifold readers remain open on `TRIM_MEMORY_UI_HIDDEN` (the kernel
+     * reclaims clean read-only `mmap` pages automatically without fd churn) and are only closed
+     * under severe `TRIM_MEMORY_COMPLETE` pressure or in [releaseHardwareAndBanks].
      */
     fun onMemoryPressure(level: Int) {
         clearLiveMeters()
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             songIqEngineInstance?.resetShiftHistory()
-            if (!_isUiForeground.value) {
-                runCatching { pahariManifold100MInstance?.close() }
-                runCatching { allGenreManifold100MInstance?.close() }
-                runCatching { deviceManifold100MInstance?.close() }
-                runCatching { phoneSpeakerManifoldInstance?.close() }
-                runCatching { absoluteManifold1BInstance?.close() }
-            }
+        }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+            runCatching { pahariManifold100MInstance?.close() }
+            runCatching { allGenreManifold100MInstance?.close() }
+            runCatching { deviceManifold100MInstance?.close() }
+            runCatching { phoneSpeakerManifoldInstance?.close() }
+            runCatching { absoluteManifold1BInstance?.close() }
         }
         onMemoryTrimCallback?.invoke(level)
         onMixerMemoryTrimCallback?.invoke(level)
@@ -1567,18 +1637,11 @@ object StudioAudioRuntime {
         val anchor = activeProfileSnapshot.speakerPositions[SpeakerNode.MASTER.key] ?: SpeakerCoordinate(0.5f, 0.5f)
         liveMasterX = anchor.x
         liveMasterY = anchor.y
-        hardwareDsp.updateLiveSpatialContext(anchor.x, anchor.y, activeLockedFlowNodes)
         val prev = _liveMasterPosition.value
         if (kotlin.math.abs(anchor.x - prev.x) > 0.0005f || kotlin.math.abs(anchor.y - prev.y) > 0.0005f) {
             _liveMasterPosition.value = anchor
         }
         _liveMasterAzimuthDeg.value = 0f
-        instrumentDecoder.reset()
-        hardwareDsp.updateDecodedInstrumentWeightsZeroAlloc(
-            decoder = instrumentDecoder,
-            aiAccessEnabled = false,
-            soundSeparationEnabled = false
-        )
     }
 
     fun releaseHardwareAndBanks() {
@@ -1601,9 +1664,13 @@ object StudioAudioRuntime {
         songIqEngineInstance = null
         coreDspEngineInstance?.close()
         coreDspEngineInstance = null
-        val proxyToClose = a2dpProxy
-        a2dpProxy = null
-        a2dpProxyRequested = false
+        val proxyToClose = synchronized(a2dpProxyLock) {
+            runtimeReleased = true
+            val existing = a2dpProxy
+            a2dpProxy = null
+            a2dpProxyRequested = false
+            existing
+        }
         if (proxyToClose != null) {
             runCatching {
                 val adapter = monitoredAppContext?.getSystemService(BluetoothManager::class.java)?.adapter

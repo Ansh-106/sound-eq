@@ -424,6 +424,7 @@ object StudioEqPipeline {
 
     private val autoSwitchLock = Any()
     private var activeTrackKey: String = ""
+    private var activeTrackPackage: String = ""
     private var activeAiPreset: StudioPreset? = null
     private var activeAiConfidence: Float = 0f
     private var activeAiReason: String = ""
@@ -451,6 +452,10 @@ object StudioEqPipeline {
         track: MediaTrackInfo = StudioAudioRuntime.currentTrack.value
     ) {
         synchronized(autoSwitchLock) {
+            val pkg = track.packageName.trim().lowercase()
+            if (pkg.isNotEmpty()) {
+                activeTrackPackage = pkg
+            }
             val key = buildTrackKey(track).ifBlank { activeTrackKey.ifBlank { "__live_stream__" } }
             manualOverrideTrackKey = key
             manualOverridePresetId = presetId
@@ -501,9 +506,16 @@ object StudioEqPipeline {
     ): AutoPresetSwitchDecision {
         synchronized(autoSwitchLock) {
             val newKey = buildTrackKey(track)
-            val isNewSong = newKey.isNotBlank() && newKey != activeTrackKey
+            val newPackage = track.packageName.trim().lowercase()
+            val transitionedToEmptyKey = activeTrackKey.isNotBlank() && newKey.isBlank()
+            val packageChanged = newPackage != activeTrackPackage &&
+                (newPackage.isNotBlank() || activeTrackPackage.isNotBlank())
+            val isNewSong = (newKey.isNotBlank() && newKey != activeTrackKey) ||
+                transitionedToEmptyKey ||
+                packageChanged
             if (isNewSong) {
                 activeTrackKey = newKey
+                activeTrackPackage = newPackage
                 manualOverrideTrackKey = null
                 manualOverridePresetId = null
                 manualOverridePresetTitle = null
@@ -584,7 +596,14 @@ object StudioEqPipeline {
     ): AutoPresetSwitchDecision {
         synchronized(autoSwitchLock) {
             val currentTrackKey = buildTrackKey(track)
-            if (currentTrackKey.isNotBlank() && currentTrackKey != activeTrackKey) {
+            val currentPackage = track.packageName.trim().lowercase()
+            val transitionedToEmptyKey = activeTrackKey.isNotBlank() && currentTrackKey.isBlank()
+            val packageChanged = currentPackage != activeTrackPackage &&
+                (currentPackage.isNotBlank() || activeTrackPackage.isNotBlank())
+            if ((currentTrackKey.isNotBlank() && currentTrackKey != activeTrackKey) ||
+                transitionedToEmptyKey ||
+                packageChanged
+            ) {
                 return onTrackChangedEvaluate236Presets(
                     track = track,
                     telemetry = telemetry,
@@ -779,6 +798,7 @@ object StudioEqPipeline {
     fun resetAutoPresetSwitchStateForTest() {
         synchronized(autoSwitchLock) {
             activeTrackKey = ""
+            activeTrackPackage = ""
             activeAiPreset = null
             activeAiConfidence = 0f
             activeAiReason = ""

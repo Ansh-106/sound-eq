@@ -32,6 +32,8 @@ class AudioTelemetryMonitor(private val context: Context) {
     private var attachedSessionId: Int = -1
     private var consecutiveSilentFrames: Int = 0
     private var silentFallbackSessionId: Int = -1
+    private var silentFallbackTimestampMs: Long = 0L
+    private var lastObservedAudioActive: Boolean = false
     @Volatile
     var isRunning: Boolean = false
         private set
@@ -48,9 +50,52 @@ class AudioTelemetryMonitor(private val context: Context) {
     internal fun attachedSessionIdForTest(): Int = attachedSessionId
 
     @androidx.annotation.VisibleForTesting
+    internal fun silentFallbackSessionIdForTest(): Int = silentFallbackSessionId
+
+    @androidx.annotation.VisibleForTesting
+    internal fun simulateSilentFallbackForTest(sessionId: Int, timestampMs: Long) {
+        silentFallbackSessionId = sessionId
+        silentFallbackTimestampMs = timestampMs
+        lastObservedAudioActive = StudioAudioRuntime.isAudioActive.value
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun evaluateSilentFallbackRecoveryForTest(nowMs: Long): Int {
+        refreshSilentFallbackState(nowMs)
+        return silentFallbackSessionId
+    }
+
+    @androidx.annotation.VisibleForTesting
     internal fun simulateRunningSessionForTest(running: Boolean, sessionId: Int = 0) {
         isRunning = running
         attachedSessionId = if (running) sessionId else -1
+    }
+
+    private fun safeUptimeMillis(): Long = try {
+        android.os.SystemClock.uptimeMillis()
+    } catch (_: Throwable) {
+        System.nanoTime() / 1_000_000L
+    }
+
+    @Synchronized
+    private fun refreshSilentFallbackState(nowMs: Long = safeUptimeMillis()) {
+        val currentActive = StudioAudioRuntime.isAudioActive.value
+        val transitionedToActive = !lastObservedAudioActive && currentActive
+        lastObservedAudioActive = currentActive
+        if (transitionedToActive && silentFallbackSessionId > 0) {
+            silentFallbackSessionId = -1
+            silentFallbackTimestampMs = 0L
+            consecutiveSilentFrames = 0
+            return
+        }
+        if (silentFallbackSessionId > 0 && silentFallbackTimestampMs > 0L) {
+            val elapsed = nowMs - silentFallbackTimestampMs
+            if (elapsed < 0L || elapsed >= SILENT_FALLBACK_RECOVERY_MS) {
+                silentFallbackSessionId = -1
+                silentFallbackTimestampMs = 0L
+                consecutiveSilentFrames = 0
+            }
+        }
     }
 
     // Pre-allocated scratch buffers (zero GC churn)
@@ -79,6 +124,7 @@ class AudioTelemetryMonitor(private val context: Context) {
 
     @Synchronized
     fun startIfPermitted(): Boolean {
+        refreshSilentFallbackState()
         val rawPreferred = if (StudioAudioRuntime.isBluetoothOutputActive()) {
             0
         } else {
@@ -152,6 +198,7 @@ class AudioTelemetryMonitor(private val context: Context) {
 
     @Synchronized
     fun rebindSessionIfNeeded(sessionId: Int) {
+        refreshSilentFallbackState()
         if (StudioAudioRuntime.isBluetoothOutputActive()) {
             // On Bluetooth output, maintain a stable global mix (session 0) Visualizer attachment
             // so short Reel/video transitions never tear down & recreate Visualizer.
@@ -167,6 +214,7 @@ class AudioTelemetryMonitor(private val context: Context) {
         val targetSessionId = sessionId.coerceAtLeast(0)
         if (targetSessionId != silentFallbackSessionId) {
             silentFallbackSessionId = -1
+            silentFallbackTimestampMs = 0L
         }
         if (!isRunning) return
         val resolvedTarget = if (targetSessionId > 0 && targetSessionId == silentFallbackSessionId) 0 else targetSessionId
@@ -180,6 +228,8 @@ class AudioTelemetryMonitor(private val context: Context) {
         if (!isRunning || attachedSessionId != failedSessionId || failedSessionId <= 0) return
         Log.w(TAG, "Visualizer session $failedSessionId returned consecutive silent frames; falling back to global session 0")
         silentFallbackSessionId = failedSessionId
+        silentFallbackTimestampMs = safeUptimeMillis()
+        lastObservedAudioActive = StudioAudioRuntime.isAudioActive.value
         consecutiveSilentFrames = 0
         StudioAudioRuntime.bindAudioSession(0)
         stopAndRelease()
@@ -248,6 +298,7 @@ class AudioTelemetryMonitor(private val context: Context) {
         val focusYSnapshot: Float
         var sessionToFallback = -1
 
+        refreshSilentFallbackState(nowUptimeOverrideMs ?: safeUptimeMillis())
         synchronized(captureLock) {
             if (!isRunning) return
             val now = nowOverrideMs ?: System.currentTimeMillis()
@@ -575,6 +626,7 @@ class AudioTelemetryMonitor(private val context: Context) {
         private const val TAG = "AudioTelemetryMonitor"
         private const val SILENT_FRAME_ENERGY_THRESHOLD = 0.005f
         private const val SILENT_FALLBACK_FRAME_THRESHOLD = 8
+        const val SILENT_FALLBACK_RECOVERY_MS = 3_000L
         private val FFT_BIN_RANGES = intArrayOf(1, 3, 6, 12, 24, 48, 96, 220)
         private val FFT_BIN_RANGES_15 = intArrayOf(1, 2, 3, 4, 6, 8, 11, 15, 21, 29, 41, 58, 82, 116, 162, 225)
     }
