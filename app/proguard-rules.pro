@@ -13,3 +13,9 @@
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
 -keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
 -dontwarn kotlinx.coroutines.**
+
+# Keep Mozilla Rhino (NewPipeExtractor JS engine) and suppress missing desktop java.beans.* references
+-dontwarn java.beans.**
+-dontwarn org.mozilla.javascript.**
+-keep class org.mozilla.javascript.** { *; }
+
