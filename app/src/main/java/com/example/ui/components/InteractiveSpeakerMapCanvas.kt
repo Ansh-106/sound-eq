@@ -788,9 +788,11 @@ fun InteractiveSpeakerMapCanvas(
             }
 
             // 5. Crisp Acoustic Focus Marker (zero glowing orb)
+            val safeFocusX = if (activeAcousticFocusPoint.x.isFinite()) activeAcousticFocusPoint.x.coerceIn(0.08f, 0.92f) else 0.50f
+            val safeFocusY = if (activeAcousticFocusPoint.y.isFinite()) activeAcousticFocusPoint.y.coerceIn(0.08f, 0.92f) else 0.50f
             val focusPt = Offset(
-                x = activeAcousticFocusPoint.x.coerceIn(0.08f, 0.92f) * w,
-                y = activeAcousticFocusPoint.y.coerceIn(0.08f, 0.92f) * h
+                x = safeFocusX * w,
+                y = safeFocusY * h
             )
             if (audioPowerLive) {
                 drawLine(
@@ -829,8 +831,10 @@ fun InteractiveSpeakerMapCanvas(
                     if (!decodedObjGate[rIdx] || decodedObjConf[rIdx] < com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE) {
                         continue
                     }
-                    val ox = decodedObjX[rIdx].coerceIn(0.08f, 0.92f) * w
-                    val oy = decodedObjY[rIdx].coerceIn(0.08f, 0.92f) * h
+                    val rawOx = decodedObjX[rIdx]
+                    val rawOy = decodedObjY[rIdx]
+                    val ox = (if (rawOx.isFinite()) rawOx.coerceIn(0.08f, 0.92f) else 0.50f) * w
+                    val oy = (if (rawOy.isFinite()) rawOy.coerceIn(0.08f, 0.92f) else 0.50f) * h
                     val objPt = Offset(ox, oy)
                     val markerColor = when (rIdx) {
                         1 -> emeraldColor // Vocals / Movie Dialogue (Center)

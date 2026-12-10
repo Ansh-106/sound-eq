@@ -2044,6 +2044,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setSubExciterAmount(amount: Float) {
+        if (!amount.isFinite()) return
         _uiState.update { it.copy(userOverrodeSubExciter = true, userOverrodeIndustryRack = true) }
         updateActiveProfile { it.copy(subExciterAmount = ((amount.coerceIn(0f, 1f)) * 100f).roundToInt() / 100f) }
         persistSettingsAsync()
@@ -2056,12 +2057,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setMultibandGlueAmount(amount: Float) {
+        if (!amount.isFinite()) return
         _uiState.update { it.copy(userOverrodeMultibandGlue = true, userOverrodeIndustryRack = true) }
         updateActiveProfile { it.copy(multibandGlueAmount = ((amount.coerceIn(0f, 1f)) * 100f).roundToInt() / 100f) }
         persistSettingsAsync()
     }
 
     fun setTransientPunchAmount(amount: Float) {
+        if (!amount.isFinite()) return
         _uiState.update { it.copy(userOverrodeMultibandGlue = true, userOverrodeIndustryRack = true) }
         updateActiveProfile { it.copy(transientPunchAmount = ((amount.coerceIn(0f, 1f)) * 100f).roundToInt() / 100f) }
         persistSettingsAsync()
@@ -2074,6 +2077,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setLimiterCeilingDb(ceilingDb: Float) {
+        if (!ceilingDb.isFinite()) return
         _uiState.update { it.copy(userOverrodeTruePeakLimiter = true, userOverrodeIndustryRack = true) }
         updateActiveProfile { it.copy(limiterCeilingDb = ((ceilingDb.coerceIn(-2.0f, -0.1f)) * 10f).roundToInt() / 10f) }
         persistSettingsAsync()
@@ -2412,6 +2416,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setSpatialWidth(width: Float) {
+        if (!width.isFinite()) return
         val snappedWidth = ((width.coerceIn(0.5f, 2.0f)) * 100f).roundToInt() / 100f
         _uiState.update { it.copy(userOverrodeSpatial = true) }
         updateActiveProfile { it.copy(spatialWidth = snappedWidth) }
@@ -2420,12 +2425,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setSpatialDepth(depth: Float) {
+        if (!depth.isFinite()) return
         _uiState.update { it.copy(userOverrodeSpatial = true) }
         updateActiveProfile { it.copy(spatialDepth = ((depth.coerceIn(0f, 1f)) * 100f).roundToInt() / 100f) }
         persistSettingsAsync()
     }
 
     fun setSpatialRoomSize(room: Float) {
+        if (!room.isFinite()) return
         _uiState.update { it.copy(userOverrodeSpatial = true) }
         updateActiveProfile { it.copy(spatialRoomSize = ((room.coerceIn(0f, 1f)) * 100f).roundToInt() / 100f) }
         persistSettingsAsync()

@@ -313,8 +313,13 @@ fun MatteStudioSlider(
     val studioColors = LocalStudioColors.current
     val primaryColor = MaterialTheme.colorScheme.primary
     val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val safeValue = if (value.isFinite()) {
+        value.coerceIn(valueRange.start, valueRange.endInclusive)
+    } else {
+        valueRange.start
+    }
     Slider(
-        value = value,
+        value = safeValue,
         onValueChange = onValueChange,
         enabled = enabled,
         valueRange = valueRange,

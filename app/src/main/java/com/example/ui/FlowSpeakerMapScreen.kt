@@ -508,8 +508,10 @@ fun FlowSpeakerMapScreen(
                         }
                     }
 
+                    val safeStrength = (if (state.soundSeparationStrength.isFinite()) state.soundSeparationStrength else 1.0f)
+                        .coerceIn(0.50f, 1.35f)
                     Slider(
-                        value = state.soundSeparationStrength.coerceIn(0.50f, 1.35f),
+                        value = safeStrength,
                         onValueChange = { onSetSoundSeparationStrength(it) },
                         valueRange = 0.50f..1.35f,
                         enabled = state.soundSeparationEnabled,
@@ -1506,8 +1508,13 @@ private fun MotionParameterSliderRow(
                 }
             }
         }
+        val safeSliderVal = if (value.isFinite()) {
+            value.coerceIn(valueRange.start, valueRange.endInclusive)
+        } else {
+            valueRange.start
+        }
         Slider(
-            value = value,
+            value = safeSliderVal,
             onValueChange = onValueChange,
             valueRange = valueRange,
             enabled = sliderEnabled,

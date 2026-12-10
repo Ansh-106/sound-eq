@@ -181,7 +181,7 @@ fun DspStudioScreen(
     var quickControlsExpanded by rememberSaveable { mutableStateOf(true) }
     var showSaveDialog by rememberSaveable { mutableStateOf(false) }
     var presetNameInput by rememberSaveable { mutableStateOf("") }
-    var presetPendingDelete by remember { mutableStateOf<StudioPreset?>(null) }
+    var presetPendingDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var presetCategoryFilter by rememberSaveable { mutableStateOf("All") }
     var presetSearchQuery by rememberSaveable { mutableStateOf("") }
     var allViewLimit by rememberSaveable { mutableIntStateOf(24) }
@@ -228,10 +228,13 @@ fun DspStudioScreen(
         )
     }
 
-    val deletingPreset = presetPendingDelete
+    val deletingPreset = remember(presetPendingDeleteId, state.userPresets, state.presetOrderIds, state.hiddenBuiltInPresetIds) {
+        val targetId = presetPendingDeleteId ?: return@remember null
+        state.orderedVisiblePresets().firstOrNull { it.id == targetId }
+    }
     if (deletingPreset != null) {
         AlertDialog(
-            onDismissRequest = { presetPendingDelete = null },
+            onDismissRequest = { presetPendingDeleteId = null },
             title = {
                 Text(if (deletingPreset.isUserPreset) "Delete User Preset?" else "Remove Preset?")
             },
@@ -248,7 +251,7 @@ fun DspStudioScreen(
                 Button(
                     onClick = {
                         onRemovePreset(deletingPreset.id)
-                        presetPendingDelete = null
+                        presetPendingDeleteId = null
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
@@ -261,7 +264,7 @@ fun DspStudioScreen(
             },
             dismissButton = {
                 TextButton(
-                    onClick = { presetPendingDelete = null },
+                    onClick = { presetPendingDeleteId = null },
                     modifier = Modifier.testTag("cancel_delete_preset_button")
                 ) {
                     Text("Cancel")
@@ -1633,7 +1636,7 @@ fun DspStudioScreen(
                                             focusedArrangePresetId = presetId
                                         },
                                         onApplyPreset = onApplyPreset,
-                                        onRequestDeletePreset = { preset -> presetPendingDelete = preset },
+                                        onRequestDeletePreset = { preset -> presetPendingDeleteId = preset.id },
                                         onReorderPreset = onReorderPreset
                                     )
 
@@ -1985,8 +1988,13 @@ private fun MatteSlider(
     modifier: Modifier = Modifier
 ) {
     val studioColors = LocalStudioColors.current
+    val safeValue = if (value.isFinite()) {
+        value.coerceIn(valueRange.start, valueRange.endInclusive)
+    } else {
+        valueRange.start
+    }
     Slider(
-        value = value,
+        value = safeValue,
         onValueChange = onValueChange,
         enabled = enabled,
         valueRange = valueRange,

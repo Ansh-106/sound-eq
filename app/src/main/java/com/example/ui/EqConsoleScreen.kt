@@ -66,7 +66,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -1696,10 +1695,6 @@ private fun EqSplineCurveCanvas(
     val dashedEffect = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f) }
     val xsScratch = remember { FloatArray(16) }
     val ysScratch = remember { FloatArray(16) }
-    val fillGradientColors = remember(accentColor) {
-        listOf(accentColor.copy(alpha = 0.22f), accentColor.copy(alpha = 0.03f))
-    }
-    val fillBrush = remember(fillGradientColors) { Brush.verticalGradient(colors = fillGradientColors) }
 
     Canvas(modifier = modifier) {
         val count = bands.size.coerceIn(2, xsScratch.size)
@@ -1756,7 +1751,7 @@ private fun EqSplineCurveCanvas(
 
         drawPath(
             path = fillPath,
-            brush = fillBrush
+            color = accentColor.copy(alpha = 0.10f)
         )
         drawPath(
             path = linePath,
@@ -1849,7 +1844,8 @@ private fun VerticalEqFader(
                 val pad = 9.dp.toPx()
                 val usableH = (size.height - pad * 2f).coerceAtLeast(1f)
                 val midY = pad + usableH * 0.5f
-                val norm = ((gainDb.coerceIn(-12f, 12f) + 12f) / 24f)
+                val safeGain = if (gainDb.isFinite()) gainDb.coerceIn(-12f, 12f) else 0f
+                val norm = ((safeGain + 12f) / 24f)
                 val thumbY = pad + usableH * (1f - norm)
                 val trackW = 3.dp.toPx()
                 val halfTrackW = trackW * 0.5f

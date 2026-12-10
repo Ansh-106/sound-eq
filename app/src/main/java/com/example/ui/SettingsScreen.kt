@@ -660,8 +660,10 @@ fun SettingsScreen(
                             }
                         }
 
+                        val safeBalance = (if (profile.lrBalance.isFinite()) profile.lrBalance else 0f)
+                            .coerceIn(-1.0f, 1.0f)
                         Slider(
-                            value = profile.lrBalance.coerceIn(-1.0f, 1.0f),
+                            value = safeBalance,
                             onValueChange = onSetLrBalance,
                             valueRange = -1.0f..1.0f,
                             colors = matteSliderColors,
@@ -674,9 +676,10 @@ fun SettingsScreen(
                     // Mid-Shift Sensitivity
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Mid-Song Shift Sensitivity", style = MaterialTheme.typography.titleSmall)
+                        val safeBpm = (if (state.estimatedBpm.isFinite()) state.estimatedBpm else 120f).roundToInt()
                         Text(
                             text = if (state.midShiftSensitivity == MidShiftSensitivity.AUTO_BEAT && !state.userOverrodeMidShift) {
-                                "Auto-Beat (${state.estimatedBpm.roundToInt()} BPM • ${state.lastShiftRampMs} ms ramp) — Beat-synced loudness-matched transitions"
+                                "Auto-Beat ($safeBpm BPM • ${state.lastShiftRampMs} ms ramp) — Beat-synced loudness-matched transitions"
                             } else {
                                 "Manual Lock (${state.midShiftSensitivity.label}) — Select Auto-Beat to unlock beat-synced AI"
                             },
