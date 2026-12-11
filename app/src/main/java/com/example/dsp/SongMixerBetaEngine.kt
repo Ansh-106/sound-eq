@@ -778,6 +778,7 @@ class SongMixerBetaEngine(
         private var stemDrmFile: File? = null
         private var stemHrmFile: File? = null
         @Volatile var trackGeneration: Long = 0L
+        @Volatile var neuralSwapFadeRemaining: Int = 0
 
         // Pre-allocated zero-alloc DSP filter & scratch state
         val lowSplitFilter = StereoBiquad().apply { setLowPass(CROSSOVER_LOW_HZ, 0.7071f) }
@@ -917,6 +918,7 @@ class SongMixerBetaEngine(
                 isPlaying = false
                 isLoading = false
                 isLoaded = frames > 0
+                neuralSwapFadeRemaining = 0
                 trackGeneration++
                 resetDspState()
             }
@@ -978,6 +980,7 @@ class SongMixerBetaEngine(
                         testHrmArray = null
                         stemFrames = min(frames, totalFrames)
                         hasNeuralThreeStems = stemFrames > 1
+                        neuralSwapFadeRemaining = if (hasNeuralThreeStems && isPlaying) NEURAL_SWAP_FADE_FRAMES else 0
                         attached = hasNeuralThreeStems
                     }
                 }
@@ -1067,6 +1070,7 @@ class SongMixerBetaEngine(
                 isPlaying = false
                 isLoading = false
                 isLoaded = frames > 0
+                neuralSwapFadeRemaining = 0
                 trackGeneration++
                 resetDspState()
             }
@@ -2171,6 +2175,7 @@ class SongMixerBetaEngine(
             var smV = ch.smoothVocalsGain
             var echoIdx = ch.echoWriteIdx
             var echoEnergy = ch.echoTailEnergy
+            var swapFadeRem = ch.neuralSwapFadeRemaining
             var deckPeak = 0f
 
             for (i in 0 until frames) {
@@ -2214,8 +2219,22 @@ class SongMixerBetaEngine(
                     val hrmL = ch.readInterpolatedStemL(StemSlot.HARMONICS, stemIdx, frac, stemMaxFrames)
                     val hrmR = ch.readInterpolatedStemR(StemSlot.HARMONICS, stemIdx, frac, stemMaxFrames)
 
-                    val stemOutL = drmL * smD + hrmL * smH + vocL * smV
-                    val stemOutR = drmR * smD + hrmR * smH + vocR * smV
+                    var stemOutL = drmL * smD + hrmL * smH + vocL * smV
+                    var stemOutR = drmR * smD + hrmR * smH + vocR * smV
+
+                    if (swapFadeRem > 0) {
+                        val blend = 1.0f - (swapFadeRem.toFloat() / NEURAL_SWAP_FADE_FRAMES.toFloat())
+                        val invBlend = 1.0f - blend
+                        val base0L = ch.readSampleL(i0)
+                        val base1L = ch.readSampleL(i0 + 1)
+                        val base0R = ch.readSampleR(i0)
+                        val base1R = ch.readSampleR(i0 + 1)
+                        val fullL = base0L + (base1L - base0L) * frac
+                        val fullR = base0R + (base1R - base0R) * frac
+                        stemOutL = fullL * invBlend + stemOutL * blend
+                        stemOutR = fullR * invBlend + stemOutR * blend
+                        swapFadeRem--
+                    }
 
                     outLowL = lowSplit.processLeft(stemOutL)
                     outLowR = lowSplit.processRight(stemOutR)
@@ -2363,6 +2382,7 @@ class SongMixerBetaEngine(
             ch.smoothVocalsGain = smV
             ch.echoWriteIdx = echoIdx
             ch.echoTailEnergy = echoEnergy
+            ch.neuralSwapFadeRemaining = swapFadeRem
             ch.peakLevel = deckPeak.coerceIn(0f, 1f)
         }
     }
@@ -2534,6 +2554,7 @@ class SongMixerBetaEngine(
         const val ECHO_DELAY_FRAMES = 12_000 // 250 ms at 48 kHz
         const val MUTE_FX_FEEDBACK = 0.42f
         const val GAIN_SMOOTH_COEFF = 0.006f
+        const val NEURAL_SWAP_FADE_FRAMES = 256
         const val ONSET_ENV_HZ = 100
         const val AUTOMIX_OUTRO_TRIGGER_MS = 12_000L
         const val AUTOMIX_DURATION_MS = 8_000.0f

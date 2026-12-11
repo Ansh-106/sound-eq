@@ -91,6 +91,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     private var deckASepJob: Job? = null
     private var deckBSepJob: Job? = null
     private var modelDownloadJob: Job? = null
+    private var prewarmJob: Job? = null
 
     private val audioManager: AudioManager? =
         application.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -187,6 +188,30 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 updateTickerState()
             }
         }
+        prewarmSessionAsync()
+    }
+
+    /**
+     * Pre-warms the ONNX `OrtSession` asynchronously on `Dispatchers.IO` when Song Mixer opens
+     * if the `.onnx` model is already downloaded and >= 900 MB free RAM is available.
+     */
+    fun prewarmSessionAsync() {
+        if (!neuralStemsEnabled || isExitingAndWiping) return
+        if (!neuralSeparator.isModelDownloaded() || !neuralSeparator.hasSufficientRamForNeuralStems()) return
+        if (neuralSeparator.hasActiveNativeSession() || prewarmJob?.isActive == true) return
+        prewarmJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                neuralMutex.withLock {
+                    if (!isExitingAndWiping && neuralStemsEnabled) {
+                        neuralSeparator.prewarmSession()
+                    }
+                }
+            } catch (_: CancellationException) {
+                // Cancelled cleanly on exit
+            } catch (_: Throwable) {
+                // Safe no-op; separation falls back cleanly if ONNX unavailable
+            }
+        }
     }
 
     // --- Hybrid Mode & Mode 1: Live DJ FX (Spotify / YouTube / Any Playing App) ---
@@ -269,6 +294,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             return
         }
         val snap = engine.snapshotState()
+        prewarmSessionAsync()
         if (snap.deckA.isLoaded && !snap.deckA.neuralStemsReady) {
             launchStemSeparationForDeck(MixerDeckId.DECK_A)
         }
@@ -279,6 +305,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun clearDownloadedAiModel() {
+        prewarmJob?.cancel()
+        prewarmJob = null
         cancelAllSeparationJobs()
         modelDownloadJob?.cancel()
         modelDownloadJob = null
@@ -847,6 +875,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             youtubeLoadJob = null
             modelDownloadJob?.cancel()
             modelDownloadJob = null
+            prewarmJob?.cancel()
+            prewarmJob = null
             cancelAllSeparationJobs()
             uiTickerJob?.cancel()
             uiTickerJob = null
