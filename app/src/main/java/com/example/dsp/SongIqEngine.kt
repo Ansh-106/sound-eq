@@ -696,7 +696,8 @@ class SongIqEngine(
             deviceCategory100M = deviceCategory100M,
             learnedTasteResidual = learnedTasteResidual,
             sectionTransitionReason = transitionReason,
-            nowMs = nowMs
+            nowMs = nowMs,
+            aiAccessEnabled = aiAccessEnabled
         )
     }
 
@@ -748,7 +749,8 @@ class SongIqEngine(
         dolbySynergyActive: Boolean = false,
         outputKind: ConnectedOutputKind? = null,
         deviceCategory100M: DeviceCategory100M? = null,
-        learnedTasteResidual: com.example.data.StudioStorageRepository.DeviceTasteResidual? = null
+        learnedTasteResidual: com.example.data.StudioStorageRepository.DeviceTasteResidual? = null,
+        aiAccessEnabled: Boolean = true
     ): AdaptationResult {
         val safe = sanitizeFft(fft7)
         val pacing = analyzeBeatAndPacing(
@@ -808,7 +810,8 @@ class SongIqEngine(
             dolbySynergyActive = dolbySynergyActive,
             outputKind = outputKind,
             deviceCategory100M = deviceCategory100M,
-            learnedTasteResidual = learnedTasteResidual
+            learnedTasteResidual = learnedTasteResidual,
+            aiAccessEnabled = aiAccessEnabled
         )
     }
 
@@ -1565,7 +1568,8 @@ class SongIqEngine(
         deviceCategory100M: DeviceCategory100M? = null,
         learnedTasteResidual: com.example.data.StudioStorageRepository.DeviceTasteResidual? = null,
         sectionTransitionReason: String = "",
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        aiAccessEnabled: Boolean = true
     ): AdaptationResult {
         val resolvedKind = resolveOutputKind(effectiveTarget, outputKind)
         val genreFirstMeta = track.genreFirstMetaText.ifBlank { track.displayTitle }
@@ -1659,17 +1663,17 @@ class SongIqEngine(
         val crestRatio = (peakE / meanE).coerceIn(0.5f, 3.0f)
 
         // Effective permission gates per section & per processor (Master && Section/Processor AI ON && !Manual Lock)
-        val canPresets = aiAllowsPresets && !userOverrodePresets
-        val canMaster = aiAllowsMaster && !userOverrodeMaster
-        val canMsImager = aiAllowsIndustryRack && aiAllowsMsImager && !userOverrodeMsImager
-        val canSubExciter = aiAllowsIndustryRack && aiAllowsSubExciter && !userOverrodeSubExciter
-        val canMultibandGlue = aiAllowsIndustryRack && aiAllowsMultibandGlue && !userOverrodeMultibandGlue
-        val canTruePeakLimiter = aiAllowsIndustryRack && aiAllowsTruePeakLimiter && !userOverrodeTruePeakLimiter
-        val canLrBalance = aiAllowsLrBalance && !userOverrodeLrBalance
-        val canBeta = aiAllowsBeta && !userOverrodeBeta
-        val canSpatial = aiAllowsSpatial && !userOverrodeSpatial
-        val canStereo = aiAllowsSpatial && !userOverrodeStereo
-        val canFlowMap = aiAllowsFlowMap && !userOverrodeFlowMap
+        val canPresets = aiAccessEnabled && aiAllowsPresets && !userOverrodePresets
+        val canMaster = aiAccessEnabled && aiAllowsMaster && !userOverrodeMaster
+        val canMsImager = aiAccessEnabled && aiAllowsIndustryRack && aiAllowsMsImager && !userOverrodeMsImager
+        val canSubExciter = aiAccessEnabled && aiAllowsIndustryRack && aiAllowsSubExciter && !userOverrodeSubExciter
+        val canMultibandGlue = aiAccessEnabled && aiAllowsIndustryRack && aiAllowsMultibandGlue && !userOverrodeMultibandGlue
+        val canTruePeakLimiter = aiAccessEnabled && aiAllowsIndustryRack && aiAllowsTruePeakLimiter && !userOverrodeTruePeakLimiter
+        val canLrBalance = aiAccessEnabled && aiAllowsLrBalance && !userOverrodeLrBalance
+        val canBeta = aiAccessEnabled && aiAllowsBeta && !userOverrodeBeta
+        val canSpatial = aiAccessEnabled && aiAllowsSpatial && !userOverrodeSpatial
+        val canStereo = aiAccessEnabled && aiAllowsSpatial && !userOverrodeStereo
+        val canFlowMap = aiAccessEnabled && aiAllowsFlowMap && !userOverrodeFlowMap
 
         // Stage 3A: Dedicated Spatial & 360° Acoustic Judge AI (active Binaural vs Speaker XTC Wide switching + L/R micro-balance)
         val rawSpatialDecision = evaluateSpatialAndStereoJudge(
@@ -2004,11 +2008,11 @@ class SongIqEngine(
         }
         val invAlpha = 1.0f - alpha
 
-        // Resolve enhancer states respecting User-Enabled Pin-ON ("Build Around It" rule)
-        val resolvedBassBoost = if (userPinnedBassBoost) true else (subE < 0.65f || bassE < 0.65f)
-        val resolvedVocalClarity = if (userPinnedVocalClarity) true else (midE < 0.55f && hmidE < 0.55f)
-        val resolvedTrebleAir = if (userPinnedTrebleAir) true else ((1.0f - airE * 0.9f) > 0.5f && upperMidHarshness < 1.15f)
-        val resolvedSpeakerProtection = if (userPinnedSpeakerProtection) true else (effectiveTarget == AudioTarget.PHONE_SPEAKER || bassEnergy > 1.35f)
+        // Resolve enhancer states respecting User-Enabled Pin-ON ("Build Around It" rule) and Master AI Access
+        val resolvedBassBoost = if (userPinnedBassBoost) true else if (aiAccessEnabled) (subE < 0.65f || bassE < 0.65f) else currentProfile.bassBoost
+        val resolvedVocalClarity = if (userPinnedVocalClarity) true else if (aiAccessEnabled) (midE < 0.55f && hmidE < 0.55f) else currentProfile.vocalClarity
+        val resolvedTrebleAir = if (userPinnedTrebleAir) true else if (aiAccessEnabled) ((1.0f - airE * 0.9f) > 0.5f && upperMidHarshness < 1.15f) else currentProfile.trebleAir
+        val resolvedSpeakerProtection = if (userPinnedSpeakerProtection) true else if (aiAccessEnabled) (effectiveTarget == AudioTarget.PHONE_SPEAKER || bassEnergy > 1.35f) else currentProfile.speakerProtection
 
         // Synthesize 10-band mastering EQ curve with 5M Phone-Speaker resonance/de-harsh control,
         // 360° upper-mid de-harshing, phase-coherent sub-bass, and "Build Around It" compensation
@@ -2292,7 +2296,10 @@ class SongIqEngine(
         }
 
         // Perceptual loudness-matched fast shift & anti-ducking preamp clamp (<= 0.4 dB drop on fast shifts, ±0.3 dB perceived loudness)
-        val (matchedBandList, clampedPreamp) = if (isMidShift && currentProfile.bands.size == 10) {
+        val (matchedBandList, clampedPreamp) = if (!aiAccessEnabled) {
+            currentProfile.bands.takeIf { it.size == 10 }?.let { it to currentProfile.preampDb }
+                ?: (finalBands.toList() to baseClampedPreamp)
+        } else if (isMidShift && currentProfile.bands.size == 10) {
             matchPerceptualLoudnessAndClampPreamp(
                 currentBands = currentProfile.bands,
                 targetBands = finalBands.toList(),
@@ -2391,7 +2398,7 @@ class SongIqEngine(
             nowMs = nowMs,
             lastTeleportMs = lastMasterTeleportMs
         )
-        val masterChoreography = if (pahariMatch != null) {
+        val rawMasterChoreography2 = if (pahariMatch != null) {
             rawMasterChoreography.copy(
                 shouldRotate = pahariMatch.recommendedOrbitMode != MasterOrbitMode.STATIC_CENTER,
                 effectivePattern = pahariMatch.recommendedOrbitMode,
@@ -2408,6 +2415,15 @@ class SongIqEngine(
             )
         } else {
             rawMasterChoreography
+        }
+        val masterChoreography = if (aiAccessEnabled) {
+            rawMasterChoreography2
+        } else {
+            rawMasterChoreography2.copy(
+                shouldRotate = false,
+                shouldTeleport = false,
+                teleportTarget = null
+            )
         }
         if (masterChoreography.shouldTeleport) {
             masterTeleportStep++
@@ -2435,7 +2451,8 @@ class SongIqEngine(
             "4-Stage AI [$srcTag] $trackFlavor (${String.format(Locale.US, "%.0f", winningScore)}pt)$sectionTag • ${chosenMaster.label} • ${chosenSpatialMode.label}$phoneTag$pahariTag$dolbyTag • ${String.format(Locale.US, "%.1f", totalSearchMs)} ms"
         }
 
-        val calibratedPeqBands = if (!aiAllowsPeq) {
+        val effectiveAiAllowsPeq = aiAccessEnabled && aiAllowsPeq
+        val calibratedPeqBands = if (!effectiveAiAllowsPeq) {
             currentProfile.peqBands.ifEmpty { EqBandHelper.defaultPeqBandsFrom(currentProfile.bands) }
         } else {
             val peqGainCap = if (dolbySynergyActive) 3.5f else 12.0f
@@ -2497,14 +2514,23 @@ class SongIqEngine(
                 dolbySynergyActive = dolbySynergyActive
             )
         }
-        val calibratedBands15 = EqBandHelper.resample10To15(matchedBandList)
-        val resolvedRecommendedSepMode = when {
-            matchedPresetDecision != null &&
-                matchedPresetDecision.soundSeparationMode != com.example.model.SoundSeparationMode.AUTO_AI ->
-                matchedPresetDecision.soundSeparationMode
-            pahariMatch != null -> com.example.model.SoundSeparationMode.PAHARI_FOLK
-            allGenreMatch != null -> allGenreMatch.recommendedSeparationMode
-            else -> unified1B.recommendedSeparationMode
+        val calibratedBands15 = if (!aiAccessEnabled && currentProfile.bands15.size == 15) {
+            currentProfile.bands15
+        } else {
+            EqBandHelper.resample10To15(matchedBandList)
+        }
+        val canSoundSeparation = aiAccessEnabled && aiAllowsSoundSeparation
+        val resolvedRecommendedSepMode = if (!canSoundSeparation) {
+            currentProfile.resolvedAutoSeparationMode
+        } else {
+            when {
+                matchedPresetDecision != null &&
+                    matchedPresetDecision.soundSeparationMode != com.example.model.SoundSeparationMode.AUTO_AI ->
+                    matchedPresetDecision.soundSeparationMode
+                pahariMatch != null -> com.example.model.SoundSeparationMode.PAHARI_FOLK
+                allGenreMatch != null -> allGenreMatch.recommendedSeparationMode
+                else -> unified1B.recommendedSeparationMode
+            }
         }
         val baseRecommendedSepStrength = when {
             appCategory1B == AbsoluteSoundManifold1B.AppAcousticCategory.PODCAST_SPEECH ||
@@ -2545,7 +2571,8 @@ class SongIqEngine(
         if (dolbySynergyActive) {
             cappedSepStrength = cappedSepStrength.coerceAtMost(0.90f)
         }
-        val canSoundSeparationStrength = aiAllowsSoundSeparation &&
+        val canSoundSeparationStrength = aiAccessEnabled &&
+            aiAllowsSoundSeparation &&
             aiAllowsSoundSeparationStrength &&
             !userOverrodeSoundSeparationStrength
         val targetSepStrength = ((cappedSepStrength.coerceIn(0.65f, 1.30f) * 100f).roundToInt() / 100f)

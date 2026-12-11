@@ -653,11 +653,13 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         cancelAiGeneration()
         val adaptation = decision.adaptationResult
         if (adaptation != null) {
-            applyAdaptationSafely(
-                result = adaptation,
-                showToast = false,
-                keepSmartAuto = state.smartAutoActive
-            )
+            if (_uiState.value.aiAccessEnabled) {
+                applyAdaptationSafely(
+                    result = adaptation,
+                    showToast = false,
+                    keepSmartAuto = state.smartAutoActive
+                )
+            }
             val appliedProfile = _uiState.value.profile
             outputKindMemory[decision.classification.outputKind] = appliedProfile
             deviceMemory[detected.target] = appliedProfile
@@ -670,36 +672,50 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         } else {
-            val rawNext = decision.baseProfile.copy(
-                soundSeparationEnabled = state.soundSeparationEnabled,
-                soundSeparationMode = state.soundSeparationMode,
-                soundSeparationStrength = state.soundSeparationStrength,
-                resolvedAutoSeparationMode = state.profile.resolvedAutoSeparationMode
-            )
-            val nextProfile = if (state.userLockedPeqBands.isNotEmpty()) {
-                val mergedPeq = EqBandHelper.mergeAiPeqWithLocks(
-                    currentPeq = state.profile.peqBands,
-                    aiPeq = rawNext.peqBands,
-                    lockedIndices = state.userLockedPeqBands,
-                    dolbySynergyActive = state.isDolbySynergyActive
+            var appliedProfile = state.profile
+            _uiState.update { s ->
+                val p = s.profile
+                val canSpatial = s.aiAccessEnabled && s.aiSpatial3dEnabled && !s.userOverrodeSpatial
+                val canMsImager = s.aiAccessEnabled && s.aiIndustryRackEnabled && s.aiMsImagerEnabled && !s.userOverrodeMsImager
+                val canPeq = s.aiAccessEnabled && s.aiPeqEnabled
+                val rawNext = decision.baseProfile.copy(
+                    soundSeparationEnabled = s.soundSeparationEnabled,
+                    soundSeparationMode = s.soundSeparationMode,
+                    soundSeparationStrength = p.soundSeparationStrength,
+                    resolvedAutoSeparationMode = p.resolvedAutoSeparationMode,
+                    spatialWidth = if (canSpatial) decision.baseProfile.spatialWidth else p.spatialWidth,
+                    spatialDepth = if (canSpatial) decision.baseProfile.spatialDepth else p.spatialDepth,
+                    spatialRoomSize = if (canSpatial) decision.baseProfile.spatialRoomSize else p.spatialRoomSize,
+                    spatialDeHarshAmount = if (canSpatial) decision.baseProfile.spatialDeHarshAmount else p.spatialDeHarshAmount,
+                    msImagerWidth = if (canMsImager) decision.baseProfile.msImagerWidth else p.msImagerWidth
                 )
-                rawNext.copy(peqBands = mergedPeq)
-            } else {
-                rawNext
-            }
-            _uiState.update {
-                it.copy(
+                val nextProfile = if (!canPeq) {
+                    rawNext.copy(peqBands = p.peqBands)
+                } else if (s.userLockedPeqBands.isNotEmpty()) {
+                    val mergedPeq = EqBandHelper.mergeAiPeqWithLocks(
+                        currentPeq = p.peqBands,
+                        aiPeq = rawNext.peqBands,
+                        lockedIndices = s.userLockedPeqBands,
+                        dolbySynergyActive = s.isDolbySynergyActive
+                    )
+                    rawNext.copy(peqBands = mergedPeq)
+                } else {
+                    rawNext
+                }
+                appliedProfile = nextProfile
+                s.copy(
                     profile = nextProfile,
+                    soundSeparationStrength = nextProfile.soundSeparationStrength,
                     effectiveSoundSeparationMode = nextProfile.effectiveSoundSeparationMode,
                     phoneManifold5MActive = detected.target == AudioTarget.PHONE_SPEAKER,
                     aiStatusText = "${decision.badgeText} (${nextProfile.spatialMode.label})"
                 )
             }
-            outputKindMemory[decision.classification.outputKind] = nextProfile
-            deviceMemory[detected.target] = nextProfile
-            deviceMemory[state.activeTarget] = nextProfile
+            outputKindMemory[decision.classification.outputKind] = appliedProfile
+            deviceMemory[detected.target] = appliedProfile
+            deviceMemory[state.activeTarget] = appliedProfile
             if (decision.classification.isManualOverride) {
-                putBoundedDeviceMap(preferredDeviceProfiles, deviceKey, nextProfile, maxEntries = 32)
+                putBoundedDeviceMap(preferredDeviceProfiles, deviceKey, appliedProfile, maxEntries = 32)
                 val preferredSnapshot = preferredDeviceProfiles.toMap()
                 viewModelScope.launch(persistWriteDispatcher) {
                     storage.savePreferredDeviceProfiles(preferredSnapshot)
@@ -1013,18 +1029,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setAiAccessEnabled(enabled: Boolean) {
-        com.example.audio.StudioEqPipeline.setAiAccessEnabled(enabled)
         if (!enabled) {
             cancelAiGeneration()
             cancelBtVideoTrackDebounce()
             aiGenerationJob = null
-            StudioAudioRuntime.aiAutoEqActive = false
-            StudioAudioRuntime.instrumentDecoder.reset()
-            StudioAudioRuntime.hardwareDsp.updateDecodedInstrumentWeightsZeroAlloc(
-                decoder = StudioAudioRuntime.instrumentDecoder,
-                aiAccessEnabled = false,
-                soundSeparationEnabled = false
-            )
             _uiState.update {
                 it.copy(
                     aiAccessEnabled = false,
@@ -1035,7 +1043,16 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                     snackbarMessage = "AI Access OFF — All EQ, Presets, Stereo, 3D Spatial, Beta DSP & FLOW are Manual"
                 )
             }
+            com.example.audio.StudioEqPipeline.setAiAccessEnabled(false)
+            StudioAudioRuntime.aiAutoEqActive = false
+            StudioAudioRuntime.instrumentDecoder.reset()
+            StudioAudioRuntime.hardwareDsp.updateDecodedInstrumentWeightsZeroAlloc(
+                decoder = StudioAudioRuntime.instrumentDecoder,
+                aiAccessEnabled = false,
+                soundSeparationEnabled = false
+            )
         } else {
+            com.example.audio.StudioEqPipeline.setAiAccessEnabled(true)
             StudioAudioRuntime.aiAutoEqActive = true
             _uiState.update {
                 val nextState = it.copy(
@@ -1134,10 +1151,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 snackbarMessage = if (enabled) "10-Band EQ AI Access ON" else "10-Band EQ AI Access OFF (Manual)"
             )
         }
-        if (enabled && _uiState.value.aiAccessEnabled) {
-            generateSongIqEq(silentSnackbar = true)
-        }
         persistSettingsAsync()
+        if (enabled && _uiState.value.aiAccessEnabled) {
+            generateSongIqEq(silentSnackbar = true, debounceMs = 25L)
+        }
     }
 
     fun setSectionAiFifteenBand(enabled: Boolean) {
@@ -1148,10 +1165,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 snackbarMessage = if (enabled) "15-Band EQ AI Access ON" else "15-Band EQ AI Access OFF (Manual)"
             )
         }
-        if (enabled && _uiState.value.aiAccessEnabled) {
-            generateSongIqEq(silentSnackbar = true)
-        }
         persistSettingsAsync()
+        if (enabled && _uiState.value.aiAccessEnabled) {
+            generateSongIqEq(silentSnackbar = true, debounceMs = 25L)
+        }
     }
 
     fun setSectionAiPeq(enabled: Boolean) {
@@ -1175,10 +1192,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 snackbarMessage = if (enabled) "Preamp & Quick Enhancers AI Access ON" else "Preamp & Quick Enhancers AI Access OFF (Manual)"
             )
         }
-        if (enabled && _uiState.value.aiAccessEnabled) {
-            generateSongIqEq(silentSnackbar = true)
-        }
         persistSettingsAsync()
+        if (enabled && _uiState.value.aiAccessEnabled) {
+            generateSongIqEq(silentSnackbar = true, debounceMs = 25L)
+        }
     }
 
     fun setSectionAiSoundSeparation(enabled: Boolean) {
@@ -1191,11 +1208,11 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 snackbarMessage = if (enabled) "Sound Separation AI Access ON" else "Sound Separation AI Access OFF (Manual)"
             )
         }
+        persistSettingsAsync()
         val s = _uiState.value
         if (enabled && s.aiAccessEnabled && (!s.userOverrodeSoundSeparationMode || (s.aiSoundSeparationStrengthEnabled && !s.userOverrodeSoundSeparationStrength))) {
-            generateSongIqEq(silentSnackbar = true)
+            generateSongIqEq(silentSnackbar = true, debounceMs = 25L)
         }
-        persistSettingsAsync()
     }
 
     fun setAiSoundSeparationStrengthEnabled(enabled: Boolean) {
@@ -1208,11 +1225,11 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 snackbarMessage = if (enabled) "Separation Strength AI ON" else "Separation Strength AI OFF (Manual)"
             )
         }
+        persistSettingsAsync()
         val s = _uiState.value
         if (enabled && s.aiAccessEnabled && s.aiSoundSeparationEnabled && !s.userOverrodeSoundSeparationStrength) {
-            generateSongIqEq(silentSnackbar = true)
+            generateSongIqEq(silentSnackbar = true, debounceMs = 25L)
         }
-        persistSettingsAsync()
     }
 
     private fun refreshPeqFromAi() {
@@ -1220,7 +1237,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         if (!state.aiAccessEnabled || !state.aiPeqEnabled) return
         val target = effectiveTarget(state)
         val liveFft = currentLiveFftOrDefault(state.currentTrack)
-        val allowFlowAi = state.aiFlowMapEnabled && state.flowAiMode && !state.userOverrodeFlowMap
+        val allowFlowAi = state.aiAccessEnabled && state.aiFlowMapEnabled && state.flowAiMode && !state.userOverrodeFlowMap
         val result = songIqEngine.synthesizeForTrack(
             track = state.currentTrack,
             effectiveTarget = target,
@@ -1240,20 +1257,20 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             userOverrodeLrBalance = state.userOverrodeLrBalance,
             userOverrodeFlowMap = state.userOverrodeFlowMap,
             lockedFlowNodes = state.lockedFlowNodes,
-            aiAllowsPresets = state.aiPresetsEnabled,
-            aiAllowsMaster = state.aiMasterDspEnabled,
-            aiAllowsIndustryRack = state.aiIndustryRackEnabled,
-            aiAllowsMsImager = state.aiMsImagerEnabled,
-            aiAllowsSubExciter = state.aiSubExciterEnabled,
-            aiAllowsMultibandGlue = state.aiMultibandGlueEnabled,
-            aiAllowsTruePeakLimiter = state.aiTruePeakLimiterEnabled,
-            aiAllowsLrBalance = state.aiLrBalanceEnabled,
-            aiAllowsBeta = state.aiBetaDspEnabled,
-            aiAllowsSpatial = state.aiSpatial3dEnabled,
+            aiAllowsPresets = state.aiAccessEnabled && state.aiPresetsEnabled,
+            aiAllowsMaster = state.aiAccessEnabled && state.aiMasterDspEnabled,
+            aiAllowsIndustryRack = state.aiAccessEnabled && state.aiIndustryRackEnabled,
+            aiAllowsMsImager = state.aiAccessEnabled && state.aiMsImagerEnabled,
+            aiAllowsSubExciter = state.aiAccessEnabled && state.aiSubExciterEnabled,
+            aiAllowsMultibandGlue = state.aiAccessEnabled && state.aiMultibandGlueEnabled,
+            aiAllowsTruePeakLimiter = state.aiAccessEnabled && state.aiTruePeakLimiterEnabled,
+            aiAllowsLrBalance = state.aiAccessEnabled && state.aiLrBalanceEnabled,
+            aiAllowsBeta = state.aiAccessEnabled && state.aiBetaDspEnabled,
+            aiAllowsSpatial = state.aiAccessEnabled && state.aiSpatial3dEnabled,
             aiAllowsFlowMap = allowFlowAi,
-            aiAllowsPeq = true,
-            aiAllowsSoundSeparation = state.aiSoundSeparationEnabled,
-            aiAllowsSoundSeparationStrength = state.aiSoundSeparationStrengthEnabled,
+            aiAllowsPeq = state.aiAccessEnabled && state.aiPeqEnabled,
+            aiAllowsSoundSeparation = state.aiAccessEnabled && state.aiSoundSeparationEnabled,
+            aiAllowsSoundSeparationStrength = state.aiAccessEnabled && state.aiSoundSeparationStrengthEnabled,
             userOverrodeSoundSeparationStrength = state.userOverrodeSoundSeparationStrength,
             lockedPeqBands = state.userLockedPeqBands,
             userPresets = state.userPresets,
@@ -1265,11 +1282,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             dolbySynergyActive = state.isDolbySynergyActive,
             outputKind = state.liveOutputKind,
             deviceCategory100M = state.matched100MCategory,
-            learnedTasteResidual = activeTasteResidual(state)
+            learnedTasteResidual = activeTasteResidual(state),
+            aiAccessEnabled = state.aiAccessEnabled
         )
         val aiPeq = result.peqBands?.takeIf { it.isNotEmpty() }
             ?: EqBandHelper.defaultPeqBandsFrom(result.bands)
+        var committed = false
         _uiState.update { s ->
+            if (!s.aiAccessEnabled || !s.aiPeqEnabled) return@update s
             val mergedPeq = EqBandHelper.mergeAiPeqWithLocks(
                 currentPeq = s.profile.peqBands,
                 aiPeq = aiPeq,
@@ -1300,10 +1320,13 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 bands15 = preserved15
             )
             deviceMemory[s.activeTarget] = updated
+            committed = true
             s.copy(profile = updated)
         }
-        pushProfileToHardware()
-        persistDeviceMemoryAsync()
+        if (committed) {
+            pushProfileToHardware()
+            persistDeviceMemoryAsync()
+        }
     }
 
     fun setAiOrbitSpeedEnabled(enabled: Boolean) {
@@ -2154,10 +2177,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 snackbarMessage = "All 10-Band EQ sliders unlocked for AI"
             )
         }
-        if (_uiState.value.aiAccessEnabled && _uiState.value.aiTenBandEnabled) {
-            generateSongIqEq(silentSnackbar = true)
-        }
         persistSettingsAsync()
+        if (_uiState.value.aiAccessEnabled && _uiState.value.aiTenBandEnabled) {
+            generateSongIqEq(silentSnackbar = true, debounceMs = 25L)
+        }
     }
 
     fun unlockFifteenBandOverrides() {
@@ -2168,10 +2191,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 snackbarMessage = "All 15-Band EQ sliders unlocked for AI"
             )
         }
-        if (_uiState.value.aiAccessEnabled && _uiState.value.aiFifteenBandEnabled) {
-            generateSongIqEq(silentSnackbar = true)
-        }
         persistSettingsAsync()
+        if (_uiState.value.aiAccessEnabled && _uiState.value.aiFifteenBandEnabled) {
+            generateSongIqEq(silentSnackbar = true, debounceMs = 25L)
+        }
     }
 
     fun unlockEnhancersOverrides() {
@@ -2186,10 +2209,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 snackbarMessage = "Preamp & Quick Enhancers unlocked for AI"
             )
         }
-        if (_uiState.value.aiAccessEnabled && _uiState.value.aiEnhancersEnabled) {
-            generateSongIqEq(silentSnackbar = true)
-        }
         persistSettingsAsync()
+        if (_uiState.value.aiAccessEnabled && _uiState.value.aiEnhancersEnabled) {
+            generateSongIqEq(silentSnackbar = true, debounceMs = 25L)
+        }
     }
 
     fun unlockSoundSeparationOverride() {
@@ -2202,10 +2225,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             )
         }
         updateActiveProfile { it.copy(soundSeparationMode = SoundSeparationMode.AUTO_AI) }
-        if (_uiState.value.aiAccessEnabled && _uiState.value.aiSoundSeparationEnabled) {
-            generateSongIqEq(silentSnackbar = true)
-        }
         persistSettingsAsync()
+        if (_uiState.value.aiAccessEnabled && _uiState.value.aiSoundSeparationEnabled) {
+            generateSongIqEq(silentSnackbar = true, debounceMs = 25L)
+        }
     }
 
     fun unlockSoundSeparationStrengthOverride() {
@@ -2218,7 +2241,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         persistSettingsAsync()
         val s = _uiState.value
         if (s.aiAccessEnabled && s.aiSoundSeparationEnabled && s.aiSoundSeparationStrengthEnabled) {
-            generateSongIqEq(silentSnackbar = true)
+            generateSongIqEq(silentSnackbar = true, debounceMs = 25L)
         }
     }
 
@@ -2344,12 +2367,12 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         updateActiveProfile { it.copy(soundSeparationMode = SoundSeparationMode.AUTO_AI) }
         StudioAudioRuntime.updateLockedFlowNodes(emptySet())
         refreshFlowLayoutFromAi()
-        if (_uiState.value.aiAccessEnabled && _uiState.value.aiSoundSeparationEnabled) {
-            generateSongIqEq(silentSnackbar = true)
-        }
         pushMaster360Runtime()
         evaluateCurrentTrackChoreography()
         persistSettingsAsync()
+        if (_uiState.value.aiAccessEnabled && _uiState.value.aiSoundSeparationEnabled) {
+            generateSongIqEq(silentSnackbar = true, debounceMs = 25L)
+        }
     }
 
     fun unlockAllPeqOverrides() {
@@ -2442,11 +2465,11 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         StudioAudioRuntime.updateLockedFlowNodes(emptySet())
         updateActiveProfile { it.copy(soundSeparationMode = SoundSeparationMode.AUTO_AI) }
         refreshPeqFromAi()
-        if (_uiState.value.aiAccessEnabled && _uiState.value.aiSoundSeparationEnabled) {
-            generateSongIqEq(silentSnackbar = true)
-        }
         pushMaster360Runtime()
         persistSettingsAsync()
+        if (_uiState.value.aiAccessEnabled && _uiState.value.aiSoundSeparationEnabled) {
+            generateSongIqEq(silentSnackbar = true, debounceMs = 25L)
+        }
     }
 
     fun unlockSpatialOverride() {
@@ -3025,72 +3048,95 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         persistSettingsAsync()
     }
 
-    fun generateSongIqEq(silentSnackbar: Boolean = false, forceSmartAuto: Boolean = false) {
+    fun generateSongIqEq(
+        silentSnackbar: Boolean = false,
+        forceSmartAuto: Boolean = false,
+        debounceMs: Long = 0L
+    ) {
         val state = _uiState.value
-        if (!state.aiAccessEnabled && !forceSmartAuto) {
-            _uiState.update {
-                it.copy(
-                    snackbarMessage = "AI Access is OFF in Pro Settings — Enable AI Access for AI tuning"
-                )
+        if (!state.aiAccessEnabled) {
+            if (!silentSnackbar) {
+                _uiState.update {
+                    it.copy(
+                        snackbarMessage = "AI Access is OFF in Pro Settings — Enable AI Access for AI tuning"
+                    )
+                }
             }
             return
         }
 
         val genToken = cancelAiGeneration()
-        val target = effectiveTarget(state)
         val expectAiOn = state.aiAutoEqEnabled
-        val allowFlowAi = state.aiAccessEnabled && state.aiFlowMapEnabled && state.flowAiMode && !state.userOverrodeFlowMap
         aiGenerationJob = viewModelScope.launch(Dispatchers.Default) {
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+                if (!isActive || aiGenerationSeq.get() != genToken) return@launch
+            }
+            val liveState = _uiState.value
+            if (!liveState.aiAccessEnabled) return@launch
+            if (expectAiOn && !liveState.aiAutoEqEnabled) return@launch
+            val target = effectiveTarget(liveState)
+            val allowFlowAi = liveState.aiAccessEnabled && liveState.aiFlowMapEnabled && liveState.flowAiMode && !liveState.userOverrodeFlowMap
             val result = songIqEngine.synthesizeForTrack(
-                track = state.currentTrack,
+                track = liveState.currentTrack,
                 effectiveTarget = target,
-                currentProfile = state.profile,
-                fft7 = currentLiveFftOrDefault(state.currentTrack),
-                sensitivity = state.midShiftSensitivity,
-                userOverrodeMaster = state.userOverrodeMasterDsp,
-                userOverrodeBeta = state.userOverrodeBetaDsp,
-                userOverrodeSpatial = state.userOverrodeSpatial,
-                userOverrodeStereo = state.userOverrodeStereoLayout,
-                userOverrodePresets = state.userOverrodePresets,
-                userOverrodeIndustryRack = state.userOverrodeIndustryRack,
-                userOverrodeMsImager = state.userOverrodeMsImager,
-                userOverrodeSubExciter = state.userOverrodeSubExciter,
-                userOverrodeMultibandGlue = state.userOverrodeMultibandGlue,
-                userOverrodeTruePeakLimiter = state.userOverrodeTruePeakLimiter,
-                userOverrodeLrBalance = state.userOverrodeLrBalance,
-                userOverrodeFlowMap = state.userOverrodeFlowMap,
-                lockedFlowNodes = state.lockedFlowNodes,
-                aiAllowsPresets = state.aiAccessEnabled && state.aiPresetsEnabled,
-                aiAllowsMaster = state.aiAccessEnabled && state.aiMasterDspEnabled,
-                aiAllowsIndustryRack = state.aiAccessEnabled && state.aiIndustryRackEnabled,
-                aiAllowsMsImager = state.aiAccessEnabled && state.aiMsImagerEnabled,
-                aiAllowsSubExciter = state.aiAccessEnabled && state.aiSubExciterEnabled,
-                aiAllowsMultibandGlue = state.aiAccessEnabled && state.aiMultibandGlueEnabled,
-                aiAllowsTruePeakLimiter = state.aiAccessEnabled && state.aiTruePeakLimiterEnabled,
-                aiAllowsLrBalance = state.aiAccessEnabled && state.aiLrBalanceEnabled,
-                aiAllowsBeta = state.aiAccessEnabled && state.aiBetaDspEnabled,
-                aiAllowsSpatial = state.aiAccessEnabled && state.aiSpatial3dEnabled,
+                currentProfile = liveState.profile,
+                fft7 = currentLiveFftOrDefault(liveState.currentTrack),
+                sensitivity = liveState.midShiftSensitivity,
+                userOverrodeMaster = liveState.userOverrodeMasterDsp,
+                userOverrodeBeta = liveState.userOverrodeBetaDsp,
+                userOverrodeSpatial = liveState.userOverrodeSpatial,
+                userOverrodeStereo = liveState.userOverrodeStereoLayout,
+                userOverrodePresets = liveState.userOverrodePresets,
+                userOverrodeIndustryRack = liveState.userOverrodeIndustryRack,
+                userOverrodeMsImager = liveState.userOverrodeMsImager,
+                userOverrodeSubExciter = liveState.userOverrodeSubExciter,
+                userOverrodeMultibandGlue = liveState.userOverrodeMultibandGlue,
+                userOverrodeTruePeakLimiter = liveState.userOverrodeTruePeakLimiter,
+                userOverrodeLrBalance = liveState.userOverrodeLrBalance,
+                userOverrodeFlowMap = liveState.userOverrodeFlowMap,
+                lockedFlowNodes = liveState.lockedFlowNodes,
+                aiAllowsPresets = liveState.aiAccessEnabled && liveState.aiPresetsEnabled,
+                aiAllowsMaster = liveState.aiAccessEnabled && liveState.aiMasterDspEnabled,
+                aiAllowsIndustryRack = liveState.aiAccessEnabled && liveState.aiIndustryRackEnabled,
+                aiAllowsMsImager = liveState.aiAccessEnabled && liveState.aiMsImagerEnabled,
+                aiAllowsSubExciter = liveState.aiAccessEnabled && liveState.aiSubExciterEnabled,
+                aiAllowsMultibandGlue = liveState.aiAccessEnabled && liveState.aiMultibandGlueEnabled,
+                aiAllowsTruePeakLimiter = liveState.aiAccessEnabled && liveState.aiTruePeakLimiterEnabled,
+                aiAllowsLrBalance = liveState.aiAccessEnabled && liveState.aiLrBalanceEnabled,
+                aiAllowsBeta = liveState.aiAccessEnabled && liveState.aiBetaDspEnabled,
+                aiAllowsSpatial = liveState.aiAccessEnabled && liveState.aiSpatial3dEnabled,
                 aiAllowsFlowMap = allowFlowAi,
-                aiAllowsPeq = state.aiAccessEnabled && state.aiPeqEnabled,
-                aiAllowsSoundSeparation = state.aiAccessEnabled && state.aiSoundSeparationEnabled,
-                aiAllowsSoundSeparationStrength = state.aiAccessEnabled && state.aiSoundSeparationStrengthEnabled,
-                userOverrodeSoundSeparationStrength = state.userOverrodeSoundSeparationStrength,
-                lockedPeqBands = state.userLockedPeqBands,
-                userPresets = state.userPresets,
-                hiddenBuiltInPresetIds = state.hiddenBuiltInPresetIds,
-                userPinnedBassBoost = state.userPinnedBassBoost,
-                userPinnedVocalClarity = state.userPinnedVocalClarity,
-                userPinnedTrebleAir = state.userPinnedTrebleAir,
-                userPinnedSpeakerProtection = state.userPinnedSpeakerProtection,
-                dolbySynergyActive = state.isDolbySynergyActive,
-                outputKind = state.liveOutputKind,
-                deviceCategory100M = state.matched100MCategory,
-                learnedTasteResidual = activeTasteResidual(state)
+                aiAllowsPeq = liveState.aiAccessEnabled && liveState.aiPeqEnabled,
+                aiAllowsSoundSeparation = liveState.aiAccessEnabled && liveState.aiSoundSeparationEnabled,
+                aiAllowsSoundSeparationStrength = liveState.aiAccessEnabled && liveState.aiSoundSeparationStrengthEnabled,
+                userOverrodeSoundSeparationStrength = liveState.userOverrodeSoundSeparationStrength,
+                lockedPeqBands = liveState.userLockedPeqBands,
+                userPresets = liveState.userPresets,
+                hiddenBuiltInPresetIds = liveState.hiddenBuiltInPresetIds,
+                userPinnedBassBoost = liveState.userPinnedBassBoost,
+                userPinnedVocalClarity = liveState.userPinnedVocalClarity,
+                userPinnedTrebleAir = liveState.userPinnedTrebleAir,
+                userPinnedSpeakerProtection = liveState.userPinnedSpeakerProtection,
+                dolbySynergyActive = liveState.isDolbySynergyActive,
+                outputKind = liveState.liveOutputKind,
+                deviceCategory100M = liveState.matched100MCategory,
+                learnedTasteResidual = activeTasteResidual(liveState),
+                aiAccessEnabled = liveState.aiAccessEnabled
             )
             if (!isActive || aiGenerationSeq.get() != genToken) return@launch
-            if (expectAiOn && !_uiState.value.aiAutoEqEnabled) return@launch
-            applyAdaptationSafely(result, showToast = !silentSnackbar, keepSmartAuto = state.smartAutoActive)
-            val cacheKey = "${target.id}::${state.currentTrack.displayTitle.ifBlank { "live_stream" }}"
+            val postState = _uiState.value
+            if (!postState.aiAccessEnabled) return@launch
+            if (expectAiOn && !postState.aiAutoEqEnabled) return@launch
+            applyAdaptationInternal(
+                result = result,
+                showToast = !silentSnackbar,
+                keepSmartAuto = postState.smartAutoActive,
+                choreoNowMs = System.currentTimeMillis(),
+                expectedGenToken = genToken
+            )
+            if (!isActive || aiGenerationSeq.get() != genToken || !_uiState.value.aiAccessEnabled) return@launch
+            val cacheKey = "${target.id}::${liveState.currentTrack.displayTitle.ifBlank { "live_stream" }}"
             storage.putCachedSongProfile(
                 cacheKey,
                 StudioStorageRepository.CachedSongProfile(
@@ -3157,7 +3203,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         lastProcessedTrackKey = state.currentTrack.displayTitle
 
         val target = effectiveTarget(state)
-        val allowFlowAi = state.aiFlowMapEnabled && state.flowAiMode && !state.userOverrodeFlowMap
+        val allowFlowAi = state.aiAccessEnabled && state.aiFlowMapEnabled && state.flowAiMode && !state.userOverrodeFlowMap
         val liveFft = currentLiveFftOrDefault(state.currentTrack)
         val localResult = songIqEngine.synthesizeForTrack(
             track = state.currentTrack,
@@ -3178,20 +3224,20 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             userOverrodeLrBalance = state.userOverrodeLrBalance,
             userOverrodeFlowMap = state.userOverrodeFlowMap,
             lockedFlowNodes = state.lockedFlowNodes,
-            aiAllowsPresets = state.aiPresetsEnabled,
-            aiAllowsMaster = state.aiMasterDspEnabled,
-            aiAllowsIndustryRack = state.aiIndustryRackEnabled,
-            aiAllowsMsImager = state.aiMsImagerEnabled,
-            aiAllowsSubExciter = state.aiSubExciterEnabled,
-            aiAllowsMultibandGlue = state.aiMultibandGlueEnabled,
-            aiAllowsTruePeakLimiter = state.aiTruePeakLimiterEnabled,
-            aiAllowsLrBalance = state.aiLrBalanceEnabled,
-            aiAllowsBeta = state.aiBetaDspEnabled,
-            aiAllowsSpatial = state.aiSpatial3dEnabled,
+            aiAllowsPresets = state.aiAccessEnabled && state.aiPresetsEnabled,
+            aiAllowsMaster = state.aiAccessEnabled && state.aiMasterDspEnabled,
+            aiAllowsIndustryRack = state.aiAccessEnabled && state.aiIndustryRackEnabled,
+            aiAllowsMsImager = state.aiAccessEnabled && state.aiMsImagerEnabled,
+            aiAllowsSubExciter = state.aiAccessEnabled && state.aiSubExciterEnabled,
+            aiAllowsMultibandGlue = state.aiAccessEnabled && state.aiMultibandGlueEnabled,
+            aiAllowsTruePeakLimiter = state.aiAccessEnabled && state.aiTruePeakLimiterEnabled,
+            aiAllowsLrBalance = state.aiAccessEnabled && state.aiLrBalanceEnabled,
+            aiAllowsBeta = state.aiAccessEnabled && state.aiBetaDspEnabled,
+            aiAllowsSpatial = state.aiAccessEnabled && state.aiSpatial3dEnabled,
             aiAllowsFlowMap = allowFlowAi,
-            aiAllowsPeq = state.aiPeqEnabled,
-            aiAllowsSoundSeparation = state.aiSoundSeparationEnabled,
-            aiAllowsSoundSeparationStrength = state.aiSoundSeparationStrengthEnabled,
+            aiAllowsPeq = state.aiAccessEnabled && state.aiPeqEnabled,
+            aiAllowsSoundSeparation = state.aiAccessEnabled && state.aiSoundSeparationEnabled,
+            aiAllowsSoundSeparationStrength = state.aiAccessEnabled && state.aiSoundSeparationStrengthEnabled,
             userOverrodeSoundSeparationStrength = state.userOverrodeSoundSeparationStrength,
             lockedPeqBands = state.userLockedPeqBands,
             userPresets = state.userPresets,
@@ -3203,7 +3249,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             dolbySynergyActive = state.isDolbySynergyActive,
             outputKind = state.liveOutputKind,
             deviceCategory100M = state.matched100MCategory,
-            learnedTasteResidual = activeTasteResidual(state)
+            learnedTasteResidual = activeTasteResidual(state),
+            aiAccessEnabled = state.aiAccessEnabled
         )
         _uiState.update {
             it.copy(
@@ -3265,7 +3312,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             val genToken = cancelAiGeneration()
             btVideoTrackDebounceJob = viewModelScope.launch(Dispatchers.Default) {
                 delay(StudioAudioRuntime.BLUETOOTH_VIDEO_SWITCH_DEBOUNCE_MS)
-                if (!isActive || aiGenerationSeq.get() != genToken) return@launch
+                if (!isActive || aiGenerationSeq.get() != genToken || !_uiState.value.aiAccessEnabled) return@launch
                 btVideoTrackDebounceExecutedCount++
                 processTrackChangeForSongIq(track = track, titleKey = titleKey, debouncedToken = genToken)
             }
@@ -3348,8 +3395,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             if (cached != null && !isStaleVocalCache) {
                 if (!isActive || aiGenerationSeq.get() != genToken) return@launch
                 if (!_uiState.value.aiAccessEnabled) return@launch
+                var committedCacheHit = false
                 _uiState.update { s ->
-                    if (!s.aiAccessEnabled) return@update s
+                    if (!s.aiAccessEnabled || aiGenerationSeq.get() != genToken) return@update s
                     val p = s.profile
                     val canMaster = s.aiAccessEnabled && s.aiMasterDspEnabled && !s.userOverrodeMasterDsp
                     val canBeta = s.aiAccessEnabled && s.aiBetaDspEnabled && !s.userOverrodeBetaDsp
@@ -3526,6 +3574,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                     } else {
                         s.masterOrbitRadius
                     }
+                    committedCacheHit = true
                     s.copy(
                         profile = merged,
                         soundSeparationStrength = merged.soundSeparationStrength,
@@ -3540,12 +3589,13 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         aiStatusText = "Song IQ Cache Hit [${cached.dspSource.label}] • ${cached.label}"
                     )
                 }
+                if (!committedCacheHit) return@launch
                 pushMaster360Runtime()
                 evaluateCurrentTrackChoreography()
                 pushProfileToHardware()
                 persistDeviceMemoryAsync()
             } else {
-                if (!isActive || aiGenerationSeq.get() != genToken) return@launch
+                if (!isActive || aiGenerationSeq.get() != genToken || !_uiState.value.aiAccessEnabled) return@launch
                 generateSongIqEq(silentSnackbar = true)
             }
         }
@@ -3807,20 +3857,20 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             userOverrodeLrBalance = state.userOverrodeLrBalance,
             userOverrodeFlowMap = state.userOverrodeFlowMap,
             lockedFlowNodes = state.lockedFlowNodes,
-            aiAllowsPresets = state.aiPresetsEnabled,
-            aiAllowsMaster = state.aiMasterDspEnabled,
-            aiAllowsIndustryRack = state.aiIndustryRackEnabled,
-            aiAllowsMsImager = state.aiMsImagerEnabled,
-            aiAllowsSubExciter = state.aiSubExciterEnabled,
-            aiAllowsMultibandGlue = state.aiMultibandGlueEnabled,
-            aiAllowsTruePeakLimiter = state.aiTruePeakLimiterEnabled,
-            aiAllowsLrBalance = state.aiLrBalanceEnabled,
-            aiAllowsBeta = state.aiBetaDspEnabled,
-            aiAllowsSpatial = state.aiSpatial3dEnabled,
-            aiAllowsFlowMap = allowFlowAi,
-            aiAllowsPeq = state.aiPeqEnabled,
-            aiAllowsSoundSeparation = state.aiSoundSeparationEnabled,
-            aiAllowsSoundSeparationStrength = state.aiSoundSeparationStrengthEnabled,
+            aiAllowsPresets = state.aiAccessEnabled && state.aiPresetsEnabled,
+            aiAllowsMaster = state.aiAccessEnabled && state.aiMasterDspEnabled,
+            aiAllowsIndustryRack = state.aiAccessEnabled && state.aiIndustryRackEnabled,
+            aiAllowsMsImager = state.aiAccessEnabled && state.aiMsImagerEnabled,
+            aiAllowsSubExciter = state.aiAccessEnabled && state.aiSubExciterEnabled,
+            aiAllowsMultibandGlue = state.aiAccessEnabled && state.aiMultibandGlueEnabled,
+            aiAllowsTruePeakLimiter = state.aiAccessEnabled && state.aiTruePeakLimiterEnabled,
+            aiAllowsLrBalance = state.aiAccessEnabled && state.aiLrBalanceEnabled,
+            aiAllowsBeta = state.aiAccessEnabled && state.aiBetaDspEnabled,
+            aiAllowsSpatial = state.aiAccessEnabled && state.aiSpatial3dEnabled,
+            aiAllowsFlowMap = state.aiAccessEnabled && allowFlowAi,
+            aiAllowsPeq = state.aiAccessEnabled && state.aiPeqEnabled,
+            aiAllowsSoundSeparation = state.aiAccessEnabled && state.aiSoundSeparationEnabled,
+            aiAllowsSoundSeparationStrength = state.aiAccessEnabled && state.aiSoundSeparationStrengthEnabled,
             userOverrodeSoundSeparationStrength = state.userOverrodeSoundSeparationStrength,
             lockedPeqBands = state.userLockedPeqBands,
             userPresets = state.userPresets,
@@ -3868,20 +3918,20 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         userOverrodeLrBalance = state.userOverrodeLrBalance,
                         userOverrodeFlowMap = state.userOverrodeFlowMap,
                         lockedFlowNodes = state.lockedFlowNodes,
-                        aiAllowsPresets = state.aiPresetsEnabled,
-                        aiAllowsMaster = state.aiMasterDspEnabled,
-                        aiAllowsIndustryRack = state.aiIndustryRackEnabled,
-                        aiAllowsMsImager = state.aiMsImagerEnabled,
-                        aiAllowsSubExciter = state.aiSubExciterEnabled,
-                        aiAllowsMultibandGlue = state.aiMultibandGlueEnabled,
-                        aiAllowsTruePeakLimiter = state.aiTruePeakLimiterEnabled,
-                        aiAllowsLrBalance = state.aiLrBalanceEnabled,
-                        aiAllowsBeta = state.aiBetaDspEnabled,
-                        aiAllowsSpatial = state.aiSpatial3dEnabled,
-                        aiAllowsFlowMap = allowFlowAi,
-                        aiAllowsPeq = state.aiPeqEnabled,
-                        aiAllowsSoundSeparation = state.aiSoundSeparationEnabled,
-                        aiAllowsSoundSeparationStrength = state.aiSoundSeparationStrengthEnabled,
+                        aiAllowsPresets = state.aiAccessEnabled && state.aiPresetsEnabled,
+                        aiAllowsMaster = state.aiAccessEnabled && state.aiMasterDspEnabled,
+                        aiAllowsIndustryRack = state.aiAccessEnabled && state.aiIndustryRackEnabled,
+                        aiAllowsMsImager = state.aiAccessEnabled && state.aiMsImagerEnabled,
+                        aiAllowsSubExciter = state.aiAccessEnabled && state.aiSubExciterEnabled,
+                        aiAllowsMultibandGlue = state.aiAccessEnabled && state.aiMultibandGlueEnabled,
+                        aiAllowsTruePeakLimiter = state.aiAccessEnabled && state.aiTruePeakLimiterEnabled,
+                        aiAllowsLrBalance = state.aiAccessEnabled && state.aiLrBalanceEnabled,
+                        aiAllowsBeta = state.aiAccessEnabled && state.aiBetaDspEnabled,
+                        aiAllowsSpatial = state.aiAccessEnabled && state.aiSpatial3dEnabled,
+                        aiAllowsFlowMap = state.aiAccessEnabled && allowFlowAi,
+                        aiAllowsPeq = state.aiAccessEnabled && state.aiPeqEnabled,
+                        aiAllowsSoundSeparation = state.aiAccessEnabled && state.aiSoundSeparationEnabled,
+                        aiAllowsSoundSeparationStrength = state.aiAccessEnabled && state.aiSoundSeparationStrengthEnabled,
                         userOverrodeSoundSeparationStrength = state.userOverrodeSoundSeparationStrength,
                         lockedPeqBands = state.userLockedPeqBands,
                         userPresets = state.userPresets,
@@ -3893,8 +3943,10 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         dolbySynergyActive = state.isDolbySynergyActive,
                         outputKind = state.liveOutputKind,
                         deviceCategory100M = state.matched100MCategory,
-                        learnedTasteResidual = activeTasteResidual(state)
+                        learnedTasteResidual = activeTasteResidual(state),
+                        aiAccessEnabled = state.aiAccessEnabled
                     )
+                    if (!_uiState.value.aiAccessEnabled) return@synchronized
                     lastSmartAutoRescoreMs = nowMs
                     val peqShifted = state.aiPeqEnabled &&
                         state.profile.eqMode == EqMode.PARAMETRIC &&
@@ -3953,6 +4005,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             return@synchronized
         }
 
+        if (!_uiState.value.aiAccessEnabled) return@synchronized
         lastSmartAutoRescoreMs = nowMs
         val target = effectiveTarget(state)
         val formattedResult = if (canLiveSmartAuto && result.matchedPresetTitle != null) {
@@ -3987,16 +4040,18 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         result: SongIqEngine.AdaptationResult,
         showToast: Boolean,
         keepSmartAuto: Boolean,
-        choreoNowMs: Long
+        choreoNowMs: Long,
+        expectedGenToken: Long? = null
     ) {
         if (!_uiState.value.aiAccessEnabled) return
+        if (expectedGenToken != null && aiGenerationSeq.get() != expectedGenToken) return
         val previousBands10 = _uiState.value.profile.bands
         val baselineKey = activeTasteDeviceKey(_uiState.value)
-        if (result.bands.size == 10) {
-            putBoundedDeviceMap(lastAiBaselineBands10, baselineKey, result.bands)
-        }
-        putBoundedDeviceMap(lastAiBaselineSpatialWidth, baselineKey, result.spatialWidth)
+        var committed = false
         _uiState.update { state ->
+            if (!state.aiAccessEnabled || (expectedGenToken != null && aiGenerationSeq.get() != expectedGenToken)) {
+                return@update state
+            }
             val p = state.profile
             val canMaster = state.aiAccessEnabled && state.aiMasterDspEnabled && !state.userOverrodeMasterDsp
             val canBeta = state.aiAccessEnabled && state.aiBetaDspEnabled && !state.userOverrodeBetaDsp
@@ -4188,8 +4243,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 lastBankSearchMs = result.searchTimeMs,
                 snackbarMessage = if (showToast) result.statusMessage else state.snackbarMessage
             )
+            committed = true
             next.copy(autoRouteMode = recomputeAutoRouteMode(next))
         }
+        if (!committed) return
+        if (result.bands.size == 10) {
+            putBoundedDeviceMap(lastAiBaselineBands10, baselineKey, result.bands)
+        }
+        putBoundedDeviceMap(lastAiBaselineSpatialWidth, baselineKey, result.spatialWidth)
         val pipeSnap = com.example.audio.StudioEqPipeline.snapshot.value
         _uiState.update { state ->
             state.copy(
@@ -4313,20 +4374,20 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 userOverrodeLrBalance = state.userOverrodeLrBalance,
                 userOverrodeFlowMap = state.userOverrodeFlowMap,
                 lockedFlowNodes = state.lockedFlowNodes,
-                aiAllowsPresets = state.aiPresetsEnabled,
-                aiAllowsMaster = state.aiMasterDspEnabled,
-                aiAllowsIndustryRack = state.aiIndustryRackEnabled,
-                aiAllowsMsImager = state.aiMsImagerEnabled,
-                aiAllowsSubExciter = state.aiSubExciterEnabled,
-                aiAllowsMultibandGlue = state.aiMultibandGlueEnabled,
-                aiAllowsTruePeakLimiter = state.aiTruePeakLimiterEnabled,
-                aiAllowsLrBalance = state.aiLrBalanceEnabled,
-                aiAllowsBeta = state.aiBetaDspEnabled,
-                aiAllowsSpatial = state.aiSpatial3dEnabled,
-                aiAllowsFlowMap = allowFlowAi,
-                aiAllowsPeq = state.aiPeqEnabled,
-                aiAllowsSoundSeparation = state.aiSoundSeparationEnabled,
-                aiAllowsSoundSeparationStrength = state.aiSoundSeparationStrengthEnabled,
+                aiAllowsPresets = state.aiAccessEnabled && state.aiPresetsEnabled,
+                aiAllowsMaster = state.aiAccessEnabled && state.aiMasterDspEnabled,
+                aiAllowsIndustryRack = state.aiAccessEnabled && state.aiIndustryRackEnabled,
+                aiAllowsMsImager = state.aiAccessEnabled && state.aiMsImagerEnabled,
+                aiAllowsSubExciter = state.aiAccessEnabled && state.aiSubExciterEnabled,
+                aiAllowsMultibandGlue = state.aiAccessEnabled && state.aiMultibandGlueEnabled,
+                aiAllowsTruePeakLimiter = state.aiAccessEnabled && state.aiTruePeakLimiterEnabled,
+                aiAllowsLrBalance = state.aiAccessEnabled && state.aiLrBalanceEnabled,
+                aiAllowsBeta = state.aiAccessEnabled && state.aiBetaDspEnabled,
+                aiAllowsSpatial = state.aiAccessEnabled && state.aiSpatial3dEnabled,
+                aiAllowsFlowMap = state.aiAccessEnabled && allowFlowAi,
+                aiAllowsPeq = state.aiAccessEnabled && state.aiPeqEnabled,
+                aiAllowsSoundSeparation = state.aiAccessEnabled && state.aiSoundSeparationEnabled,
+                aiAllowsSoundSeparationStrength = state.aiAccessEnabled && state.aiSoundSeparationStrengthEnabled,
                 userOverrodeSoundSeparationStrength = state.userOverrodeSoundSeparationStrength,
                 lockedPeqBands = state.userLockedPeqBands,
                 userPresets = state.userPresets,
@@ -4338,7 +4399,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 dolbySynergyActive = state.isDolbySynergyActive,
                 outputKind = state.liveOutputKind,
                 deviceCategory100M = state.matched100MCategory,
-                learnedTasteResidual = activeTasteResidual(state)
+                learnedTasteResidual = activeTasteResidual(state),
+                aiAccessEnabled = state.aiAccessEnabled
             )
             _uiState.update {
                 it.copy(
