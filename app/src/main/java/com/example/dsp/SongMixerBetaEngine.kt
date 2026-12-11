@@ -141,9 +141,10 @@ class SongMixerBetaEngine(
      * Zero-allocation, real-time 512-point Overlap-Add STFT Spectral Stem Separator
      * (50% COLA half-sine/sqrt-Hann analysis + synthesis window, 256-sample hop).
      *
-     * Computes mutually exclusive soft Wiener spectral masks (`maskDrm + maskHrm + maskVoc = 1.0`)
-     * per frequency bin using stereo center coherence `C(k)`, vocal formant weighting
-     * (`180 Hz - 7.5 kHz`), sub-bass drum weighting (`< 160 Hz`), and spectral flux/steadiness.
+     * Combines stereo center coherence `|M|^2 / (|M|^2 + |S|^2)`, 9-frame temporal / 7-bin
+     * frequency HPSS median filtering, broadband percussive burst duration gating (`< 25 ms`),
+     * steep `p = 4` Wiener masking + hard vocal subtraction (`gainVoc < 0.05f`), and Mid-channel
+     * suppression in HRM (`220 Hz - 5.5 kHz`) to eliminate vocal & reverb bleed in DRM and HRM.
      *
      * Strictly 0-byte heap allocation during [processSampleZeroAlloc].
      */
@@ -157,7 +158,9 @@ class SongMixerBetaEngine(
         private val window = FloatArray(STFT_SIZE)
 
         // Pre-computed frequency-domain weights per bin 0..256
+        private val binHzArr = FloatArray(STFT_HALF_BINS)
         private val binSubWeight = FloatArray(STFT_HALF_BINS)
+        private val binHighDrumWeight = FloatArray(STFT_HALF_BINS)
         private val binVocalBandWeight = FloatArray(STFT_HALF_BINS)
 
         // Input shift buffers (first 256 = previous hop, last 256 = current hop being filled)
@@ -170,8 +173,17 @@ class SongMixerBetaEngine(
         private val fftReR = FloatArray(STFT_SIZE)
         private val fftImR = FloatArray(STFT_SIZE)
 
-        // Per-bin Wiener mask & previous magnitude buffers
-        private val prevMag = FloatArray(STFT_HALF_BINS)
+        // Pre-allocated HPSS ring buffer & median scratch arrays (0 heap alloc)
+        private val magHistory = FloatArray(HPSS_FRAMES * STFT_HALF_BINS)
+        private val magCurrent = FloatArray(STFT_HALF_BINS)
+        private val harmHpss = FloatArray(STFT_HALF_BINS)
+        private val percHpss = FloatArray(STFT_HALF_BINS)
+        private val tempTimeSort = FloatArray(HPSS_FRAMES)
+        private val tempFreqSort = FloatArray(FREQ_MED_LEN)
+        private var magHistRow: Int = 0
+        private var broadbandBurstAge: Int = 0
+
+        // Per-bin Wiener mask buffers
         private val maskDrmArr = FloatArray(STFT_HALF_BINS)
         private val maskHrmArr = FloatArray(STFT_HALF_BINS)
         private val maskVocArr = FloatArray(STFT_HALF_BINS)
@@ -193,6 +205,9 @@ class SongMixerBetaEngine(
         private val echoOutHopR = FloatArray(STFT_HOP)
 
         private var hopIdx: Int = 0
+        private var midDrumLowBin: Int = 3
+        private var midDrumHighBin: Int = 58
+
         var outSampleL: Float = 0f
             private set
         var outSampleR: Float = 0f
@@ -230,20 +245,30 @@ class SongMixerBetaEngine(
 
             // Pre-compute static bin frequency weights
             val df = sampleRate.toFloat() / STFT_SIZE.toFloat()
+            midDrumLowBin = ((200f / df).roundToInt()).coerceIn(2, STFT_HALF_BINS - 2)
+            midDrumHighBin = ((5500f / df).roundToInt()).coerceIn(midDrumLowBin + 1, STFT_HALF_BINS - 1)
+
             for (k in 0 until STFT_HALF_BINS) {
                 val binHz = k.toFloat() * df
-                // Sub-bass drums weight (< 160 Hz full, tapered cleanly to 180 Hz)
+                binHzArr[k] = binHz
+                // Sub-bass drums weight (< 160 Hz full, zero by 180 Hz)
                 binSubWeight[k] = when {
                     binHz <= 160f -> 1.0f
                     binHz < 180f -> (180f - binHz) / 20f
                     else -> 0.0f
                 }
-                // Vocal band weight (180 Hz .. 7.5 kHz, strongest in 250 Hz .. 4.5 kHz formant core)
+                // High-end hi-hats / cymbals weight (> 6.5 kHz)
+                binHighDrumWeight[k] = when {
+                    binHz >= 6800f -> 1.0f
+                    binHz > 6300f -> (binHz - 6300f) / 500f
+                    else -> 0.0f
+                }
+                // Vocal formant & consonant band (180 Hz - 6.5 kHz)
                 binVocalBandWeight[k] = when {
-                    binHz < 180f -> 0.0f
-                    binHz < 250f -> (binHz - 180f) / 70f
-                    binHz <= 4500f -> 1.0f
-                    binHz <= 7500f -> 1.0f - 0.70f * ((binHz - 4500f) / 3000f)
+                    binHz < 165f -> 0.0f
+                    binHz < 185f -> (binHz - 165f) / 20f
+                    binHz <= 5500f -> 1.0f
+                    binHz <= 6500f -> 1.0f - 0.65f * ((binHz - 5500f) / 1000f)
                     else -> 0.0f
                 }
             }
@@ -251,6 +276,8 @@ class SongMixerBetaEngine(
 
         fun reset() {
             hopIdx = 0
+            magHistRow = 0
+            broadbandBurstAge = 0
             outSampleL = 0f
             outSampleR = 0f
             outEchoSampleL = 0f
@@ -273,8 +300,13 @@ class SongMixerBetaEngine(
                 echoOutHopL[i] = 0f
                 echoOutHopR[i] = 0f
             }
+            for (i in 0 until magHistory.size) {
+                magHistory[i] = 0f
+            }
             for (k in 0 until STFT_HALF_BINS) {
-                prevMag[k] = 0f
+                magCurrent[k] = 0f
+                harmHpss[k] = 0f
+                percHpss[k] = 0f
                 maskDrmArr[k] = 0f
                 maskHrmArr[k] = 0f
                 maskVocArr[k] = 0f
@@ -317,6 +349,23 @@ class SongMixerBetaEngine(
             }
         }
 
+        private fun sortSmallArray(arr: FloatArray, len: Int) {
+            for (i in 1 until len) {
+                val key = arr[i]
+                var j = i - 1
+                while (j >= 0 && arr[j] > key) {
+                    arr[j + 1] = arr[j]
+                    j--
+                }
+                arr[j + 1] = key
+            }
+        }
+
+        private fun smoothstep(x: Float): Float {
+            val t = x.coerceIn(0f, 1f)
+            return t * t * (3.0f - 2.0f * t)
+        }
+
         private fun processHopZeroAlloc(
             gainDrums: Float,
             gainHarmonics: Float,
@@ -329,6 +378,7 @@ class SongMixerBetaEngine(
             val gD = if (gainDrums.isFinite()) gainDrums.coerceIn(0f, MAX_STEM_GAIN) else 1f
             val gH = if (gainHarmonics.isFinite()) gainHarmonics.coerceIn(0f, MAX_STEM_GAIN) else 1f
             val gV = if (gainVocals.isFinite()) gainVocals.coerceIn(0f, MAX_STEM_GAIN) else 1f
+            val vocHardMuted = gV < 0.05f
 
             // 1. Apply analysis window into FFT scratch buffers
             for (n in 0 until STFT_SIZE) {
@@ -343,12 +393,65 @@ class SongMixerBetaEngine(
             fftInPlace(fftReL, fftImL)
             fftInPlace(fftReR, fftImR)
 
+            // 3. Collect per-bin magnitudes into HPSS history & compute 9-frame temporal median H[k]
+            val writeBase = magHistRow * STFT_HALF_BINS
+            for (k in 0 until STFT_HALF_BINS) {
+                val reL = fftReL[k]
+                val imL = fftImL[k]
+                val reR = fftReR[k]
+                val imR = fftImR[k]
+                val eL = reL * reL + imL * imL
+                val eR = reR * reR + imR * imR
+                val mag = sqrt(0.5f * (eL + eR))
+                val safeMag = if (mag.isFinite() && mag > 1e-18f) mag else 0f
+                magCurrent[k] = safeMag
+                magHistory[writeBase + k] = safeMag
+
+                for (r in 0 until HPSS_FRAMES) {
+                    tempTimeSort[r] = magHistory[r * STFT_HALF_BINS + k]
+                }
+                sortSmallArray(tempTimeSort, HPSS_FRAMES)
+                harmHpss[k] = tempTimeSort[HPSS_MEDIAN_IDX]
+            }
+            magHistRow = (magHistRow + 1) % HPSS_FRAMES
+
+            // 4. Compute 7-bin frequency median P[k] & broadband mid-band percussive burst gate (< 25 ms)
+            var peakMidMag = 0f
+            for (k in midDrumLowBin..midDrumHighBin) {
+                val m = magCurrent[k]
+                if (m > peakMidMag) peakMidMag = m
+            }
+
+            var broadbandSpikeBins = 0
+            val midBinSpan = (midDrumHighBin - midDrumLowBin + 1).coerceAtLeast(1)
+            for (k in 0 until STFT_HALF_BINS) {
+                for (d in 0 until FREQ_MED_LEN) {
+                    val idx = (k + d - FREQ_MED_RADIUS).coerceIn(0, STFT_HALF_BINS - 1)
+                    tempFreqSort[d] = magCurrent[idx]
+                }
+                sortSmallArray(tempFreqSort, FREQ_MED_LEN)
+                val pVal = tempFreqSort[FREQ_MED_IDX]
+                percHpss[k] = pVal
+
+                if (k in midDrumLowBin..midDrumHighBin) {
+                    val hVal = harmHpss[k]
+                    if (pVal > hVal * 1.25f && pVal > peakMidMag * 0.06f && pVal > 1e-4f) {
+                        broadbandSpikeBins++
+                    }
+                }
+            }
+
+            val broadbandFrac = broadbandSpikeBins.toFloat() / midBinSpan.toFloat()
+            broadbandBurstAge = if (broadbandFrac >= 0.35f) broadbandBurstAge + 1 else 0
+            // Ultra-short broadband percussive spikes (< 25 ms ~= <= 5 hops of 5.33 ms)
+            val midDrumGate = if (broadbandBurstAge in 1..5 && broadbandFrac >= 0.35f) 1.0f else 0.0f
+
             val needEchoSend = muteFxEnabled && (dropDrums > 0.02f || dropHarmonics > 0.02f || dropVocals > 0.02f)
             val sD = if (needEchoSend && dropDrums > 0.02f) dropDrums.coerceAtMost(0.6f) else 0f
             val sH = if (needEchoSend && dropHarmonics > 0.02f) dropHarmonics.coerceAtMost(0.6f) else 0f
             val sV = if (needEchoSend && dropVocals > 0.02f) dropVocals.coerceAtMost(0.6f) else 0f
 
-            // 3. Compute mutually exclusive Wiener spectral masks & apply stem gains per bin
+            // 5. Compute mutually exclusive p=4 Wiener masks, hard vocal gate & Mid/Side stem mixing
             for (k in 0 until STFT_HALF_BINS) {
                 val reL = fftReL[k]
                 val imL = fftImL[k]
@@ -364,67 +467,84 @@ class SongMixerBetaEngine(
                 val magSideSq = sRe * sRe + sIm * sIm
                 val totE = magMidSq + magSideSq + 1e-12f
 
-                // Stereo center coherence C(k) in [-1, +1]
-                val coherence = ((magMidSq - magSideSq) / totE).coerceIn(-1f, 1f)
-                val centerPos = if (coherence > 0f) coherence else 0f
+                val midFrac = (magMidSq / totE).coerceIn(0f, 1f)
                 val sideFrac = (magSideSq / totE).coerceIn(0f, 1f)
 
-                val mag = sqrt(0.5f * (magMidSq + magSideSq))
-                val prev = prevMag[k]
-                prevMag[k] = if (mag > 1e-18f && mag.isFinite()) mag else 0f
+                val hVal = harmHpss[k]
+                val pVal = percHpss[k]
+                val hpssHarmRatio = hVal / (hVal + pVal + 1e-6f)
+                val hpssPercRatio = pVal / (pVal + hVal + 1e-6f)
 
-                val denomFlux = mag + prev + 1e-6f
-                val diff = mag - prev
-                val fluxPos = if (diff > 0f) (diff / denomFlux).coerceIn(0f, 1f) else 0f
-                val fluxAbs = (abs(diff) / denomFlux).coerceIn(0f, 1f)
-
-                // Harmonic steadiness drops smoothly on sharp transients while tolerating gentle vibrato
-                val steadiness = (1.0f - fluxAbs * 2.0f).coerceIn(0f, 1f)
+                val binHz = binHzArr[k]
                 val subW = binSubWeight[k]
+                val highDrmW = binHighDrumWeight[k]
                 val vocBandW = binVocalBandWeight[k]
 
-                // Drum mask: sub-bass (< 160 Hz) + frame-to-frame positive transient flux (> 8% jump)
-                val transientScore = if (fluxPos > 0.08f) ((fluxPos - 0.08f) * 2.5f).coerceIn(0f, 1f) else 0f
-                val rawDrm = if (subW > transientScore) subW else transientScore
+                // Sharp center-coherence + HPSS harmonic gate for vocals (180 Hz - 6.5 kHz)
+                val midGate = smoothstep((midFrac - 0.54f) / 0.22f)
+                val rawVoc = vocBandW * midGate * (0.20f + 0.80f * hpssHarmRatio)
 
-                // Vocal mask: centered coherence in vocal formant band (180 Hz - 7.5 kHz) + harmonic steadiness
-                val rawVoc = vocBandW * centerPos * (0.15f + 0.85f * steadiness)
+                // Formant-protected drum score: full <160 Hz and >6.5 kHz; mid 200-5.5 kHz ONLY <25 ms broadband spikes
+                val midBandPerc = if (binHz in 185f..6500f) midDrumGate * hpssPercRatio else 0.0f
+                val highBandPerc = highDrmW * (0.45f + 0.55f * hpssPercRatio)
+                val rawDrm = max(subW, max(midBandPerc, highBandPerc)).coerceIn(0f, 1.5f)
 
-                // Harmonic mask: stereo/side energy + non-vocal steady harmonic content
-                val nonVocalCenter = (1.0f - vocBandW * centerPos) * (1.0f - subW) * steadiness
-                val rawHrm = (sideFrac * (1.0f - 0.75f * subW) + nonVocalCenter).coerceIn(0f, 1.5f)
+                // Harmonic instrument score: stereo side (> 16% sideFrac) + non-vocal steady content
+                val sideGate = smoothstep((sideFrac - 0.16f) / 0.22f)
+                val nonVocalSteady = (1.0f - vocBandW) * (1.0f - subW) * (1.0f - highDrmW * 0.65f) * hpssHarmRatio
+                val rawHrm = (sideGate * (1.0f - subW) * (1.0f - midDrumGate * 0.65f) + nonVocalSteady).coerceIn(0f, 1.5f)
 
-                // Soft Wiener normalization (exponent p = 2.0) -> maskDrm + maskHrm + maskVoc = 1.0
-                val wD = rawDrm * rawDrm
-                val wH = rawHrm * rawHrm
-                val wV = rawVoc * rawVoc
+                // High-exponent Wiener normalization (p = 4.0)
+                val wD = rawDrm * rawDrm * rawDrm * rawDrm
+                val wH = rawHrm * rawHrm * rawHrm * rawHrm
+                val wV = rawVoc * rawVoc * rawVoc * rawVoc
                 val wSum = wD + wH + wV
 
                 var maskD: Float
                 var maskH: Float
                 var maskV: Float
-                if (wSum > 1e-12f && wSum.isFinite()) {
+                if (wSum > 1e-18f && wSum.isFinite()) {
                     val invSum = 1.0f / wSum
                     maskD = wD * invSum
                     maskH = wH * invSum
                     maskV = wV * invSum
                 } else {
-                    maskD = if (subW >= 0.5f) 1.0f else 0.0f
+                    maskD = if (subW >= 0.5f || highDrmW >= 0.5f) 1.0f else 0.0f
                     maskH = 1.0f - maskD
                     maskV = 0.0f
+                }
+
+                // Hard-gated vocal subtraction when VOC is muted and bin is vocal-dominated
+                if (vocHardMuted && rawVoc > 0.72f && midDrumGate < 0.5f && maskV < 0.96f) {
+                    val rem = maskD + maskH
+                    val targetRem = 0.04f
+                    if (rem > 1e-6f) {
+                        val scale = targetRem / rem
+                        maskD *= scale
+                        maskH *= scale
+                    } else {
+                        maskD = 0f
+                        maskH = targetRem
+                    }
+                    maskV = 0.96f
                 }
 
                 maskDrmArr[k] = maskD
                 maskHrmArr[k] = maskH
                 maskVocArr[k] = maskV
 
-                val gRaw = maskD * gD + maskH * gH + maskV * gV
-                val g = if (gRaw.isFinite()) gRaw.coerceIn(0f, MAX_STEM_GAIN) else 0f
+                // Mid-channel vocal suppression in HRM inside 220 Hz - 5.5 kHz when VOC is muted
+                val hrmMidScale = if (vocHardMuted && binHz in 220f..5500f) 0.0f else 1.0f
 
-                val outReL = reL * g
-                val outImL = if (k == 0 || k == STFT_HOP) 0f else imL * g
-                val outReR = reR * g
-                val outImR = if (k == 0 || k == STFT_HOP) 0f else imR * g
+                val gMidRaw = maskD * gD + maskH * gH * hrmMidScale + maskV * gV
+                val gSideRaw = maskD * gD + maskH * gH + maskV * gV
+                val gMid = if (gMidRaw.isFinite()) gMidRaw.coerceIn(0f, MAX_STEM_GAIN) else 0f
+                val gSide = if (gSideRaw.isFinite()) gSideRaw.coerceIn(0f, MAX_STEM_GAIN) else 0f
+
+                val outReL = 0.5f * (gMid * mRe + gSide * sRe)
+                val outImL = if (k == 0 || k == STFT_HOP) 0f else 0.5f * (gMid * mIm + gSide * sIm)
+                val outReR = 0.5f * (gMid * mRe - gSide * sRe)
+                val outImR = if (k == 0 || k == STFT_HOP) 0f else 0.5f * (gMid * mIm - gSide * sIm)
 
                 fftReL[k] = outReL
                 fftImL[k] = outImL
@@ -459,7 +579,7 @@ class SongMixerBetaEngine(
                 }
             }
 
-            // 4. Inverse 512-pt FFT + synthesis window + 50% Overlap-Add
+            // 6. Inverse 512-pt FFT + synthesis window + 50% Overlap-Add
             ifftInPlace(fftReL, fftImL)
             ifftInPlace(fftReR, fftImR)
 
@@ -507,7 +627,7 @@ class SongMixerBetaEngine(
                 }
             }
 
-            // 5. Shift second half of input buffer into first half (0-allocation arraycopy)
+            // 7. Shift second half of input buffer into first half (0-allocation arraycopy)
             System.arraycopy(inBufL, STFT_HOP, inBufL, 0, STFT_HOP)
             System.arraycopy(inBufR, STFT_HOP, inBufR, 0, STFT_HOP)
         }
@@ -571,6 +691,11 @@ class SongMixerBetaEngine(
             const val STFT_HALF_BINS = STFT_HOP + 1
             private const val STFT_LOG2 = 9
             private const val INV_STFT_SIZE = 1.0f / STFT_SIZE.toFloat()
+            private const val HPSS_FRAMES = 9
+            private const val HPSS_MEDIAN_IDX = HPSS_FRAMES / 2
+            private const val FREQ_MED_RADIUS = 3
+            private const val FREQ_MED_LEN = FREQ_MED_RADIUS * 2 + 1
+            private const val FREQ_MED_IDX = FREQ_MED_LEN / 2
         }
     }
 

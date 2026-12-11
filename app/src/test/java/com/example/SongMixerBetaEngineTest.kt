@@ -860,5 +860,233 @@ class SongMixerBetaEngineTest {
         }
         engine.release()
     }
+
+    private fun synthRealisticVocalSignalPcm(
+        durationSeconds: Float = 1.0f,
+        sampleRate: Int = SongMixerBetaEngine.OUTPUT_SAMPLE_RATE
+    ): ShortArray {
+        val frames = (durationSeconds * sampleRate).toInt()
+        val pcm = ShortArray(frames * 2)
+        for (i in 0 until frames) {
+            val t = i.toDouble() / sampleRate.toDouble()
+            // 4 Hz amplitude-modulated vocal syllables
+            val syllableEnv = 0.25 + 0.75 * (0.5 * (1.0 - kotlin.math.cos(2.0 * PI * 4.0 * t)))
+            val formants = (
+                0.35 * sin(2.0 * PI * 300.0 * t) +
+                    0.30 * sin(2.0 * PI * 900.0 * t) +
+                    0.22 * sin(2.0 * PI * 2200.0 * t) +
+                    0.13 * sin(2.0 * PI * 3600.0 * t)
+                ) * syllableEnv
+            // Sharp centered consonant bursts (4.5 kHz, 12 ms bursts at 4 Hz)
+            val cyclePos = t % 0.25
+            val consonant = if (cyclePos in 0.020..0.032) {
+                val u = (cyclePos - 0.020) / 0.012
+                val win = sin(PI * u)
+                0.22 * win * sin(2.0 * PI * 4500.0 * t)
+            } else {
+                0.0
+            }
+            val midVocal = (formants + consonant) * 0.55
+            // ~15% stereo chorus/reverb side energy (|S|^2 / (|M|^2 + |S|^2) ~= 0.15 -> |S| ~= 0.42 * |M|)
+            val chorusSide = (
+                0.35 * sin(2.0 * PI * 303.0 * t + 0.7) +
+                    0.30 * sin(2.0 * PI * 907.0 * t + 1.3) +
+                    0.22 * sin(2.0 * PI * 2211.0 * t + 2.1) +
+                    0.13 * sin(2.0 * PI * 3615.0 * t + 0.4)
+                ) * syllableEnv * 0.21
+            val l = ((midVocal + chorusSide) * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+            val r = ((midVocal - chorusSide) * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+            pcm[i * 2] = l
+            pcm[i * 2 + 1] = r
+        }
+        return pcm
+    }
+
+    private fun synthRealisticDrumSignalPcm(
+        durationSeconds: Float = 1.0f,
+        sampleRate: Int = SongMixerBetaEngine.OUTPUT_SAMPLE_RATE
+    ): ShortArray {
+        val frames = (durationSeconds * sampleRate).toInt()
+        val pcm = ShortArray(frames * 2)
+        val rng = java.util.Random(42L)
+        for (i in 0 until frames) {
+            val t = i.toDouble() / sampleRate.toDouble()
+            // 60 Hz sub-bass kick hits at 0.0s, 0.5s
+            val kickCycle = t % 0.50
+            val kick = if (kickCycle < 0.18) {
+                0.65 * kotlin.math.exp(-kickCycle / 0.070) * sin(2.0 * PI * 60.0 * kickCycle)
+            } else {
+                0.0
+            }
+            // Wideband noise snare transients (< 20 ms) at 0.25s, 0.75s
+            val snare = if ((t in 0.250..0.268) || (t in 0.750..0.768)) {
+                (rng.nextDouble() * 2.0 - 1.0) * 0.55
+            } else {
+                0.0
+            }
+            val sample = ((kick + snare) * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+            pcm[i * 2] = sample
+            pcm[i * 2 + 1] = sample
+        }
+        return pcm
+    }
+
+    private fun synthRealisticHarmonicPadPcm(
+        durationSeconds: Float = 1.0f,
+        sampleRate: Int = SongMixerBetaEngine.OUTPUT_SAMPLE_RATE
+    ): ShortArray {
+        val frames = (durationSeconds * sampleRate).toInt()
+        val pcm = ShortArray(frames * 2)
+        for (i in 0 until frames) {
+            val t = i.toDouble() / sampleRate.toDouble()
+            val sigL = 0.28 * sin(2.0 * PI * 220.0 * t) +
+                0.22 * sin(2.0 * PI * 440.0 * t) +
+                0.16 * sin(2.0 * PI * 660.0 * t)
+            val sigR = 0.28 * sin(2.0 * PI * 220.0 * t + PI * 0.5) +
+                0.22 * sin(2.0 * PI * 440.0 * t + (2.0 * PI / 3.0)) +
+                0.16 * sin(2.0 * PI * 660.0 * t + PI * 0.5)
+            pcm[i * 2] = (sigL * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+            pcm[i * 2 + 1] = (sigR * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+        }
+        return pcm
+    }
+
+    private fun measureDeckRmsAcrossBlocks(
+        pcm: ShortArray,
+        drumsGain: Float,
+        harmGain: Float,
+        vocalsGain: Float,
+        warmupBlocks: Int = 10,
+        measureBlocks: Int = 80
+    ): Float {
+        val engine = SongMixerBetaEngine()
+        engine.loadTestPcm(MixerDeckId.DECK_A, pcm, "Bleed Measure", bpm = 120f)
+        engine.setCrossfader(-1.0f)
+        engine.setDeckControlMode(MixerDeckId.DECK_A, DeckControlMode.STEMS)
+        engine.setMuteFxEchoEnabled(MixerDeckId.DECK_A, false)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, drumsGain)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.HARMONICS, harmGain)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, vocalsGain)
+        // Pre-snap smoothed gains via initial silent/muted setup? Wait: let warmupBlocks run settle
+        engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+
+        val outBlock = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+        for (b in 0 until warmupBlocks) {
+            engine.mixBlockZeroAlloc(outBlock)
+        }
+        var sumSq = 0.0
+        var totalSamples = 0L
+        for (b in 0 until measureBlocks) {
+            engine.mixBlockZeroAlloc(outBlock)
+            for (s in outBlock.indices) {
+                val v = outBlock[s].toDouble() / 32768.0
+                sumSq += v * v
+                totalSamples++
+            }
+        }
+        engine.release()
+        return sqrt(sumSq / totalSamples.coerceAtLeast(1L)).toFloat()
+    }
+
+    @Test
+    fun realisticVocalBleedElimination_meetsStrictDbTargetsAcrossVocMutedHrmSoloAndDrmSolo() {
+        val vocalPcm = synthRealisticVocalSignalPcm(durationSeconds = 1.0f)
+        val drumPcm = synthRealisticDrumSignalPcm(durationSeconds = 1.0f)
+        val harmPcm = synthRealisticHarmonicPadPcm(durationSeconds = 1.0f)
+
+        val vocalUnityRms = measureDeckRmsAcrossBlocks(vocalPcm, drumsGain = 1.0f, harmGain = 1.0f, vocalsGain = 1.0f)
+        val drumUnityRms = measureDeckRmsAcrossBlocks(drumPcm, drumsGain = 1.0f, harmGain = 1.0f, vocalsGain = 1.0f)
+        val harmUnityRms = measureDeckRmsAcrossBlocks(harmPcm, drumsGain = 1.0f, harmGain = 1.0f, vocalsGain = 1.0f)
+
+        // 1. VOC Muted (DRM=1, HRM=1, VOC=0): Vocal attenuated >= -24 dB (<= 6.3% RMS)
+        val vocalMutedRms = measureDeckRmsAcrossBlocks(vocalPcm, drumsGain = 1.0f, harmGain = 1.0f, vocalsGain = 0.0f)
+        val vocMutedDb = 20f * log10((vocalMutedRms / vocalUnityRms.coerceAtLeast(1e-7f)).coerceAtLeast(1e-7f))
+        println("STFT_BLEED_METRICS: VOC_MUTED=${vocMutedDb}dB (ratio=${vocalMutedRms / vocalUnityRms})")
+        assertTrue(
+            "VOC Muted (DRM=1,HRM=1,VOC=0) must attenuate Vocal Signal >= 24 dB (measured=$vocMutedDb dB)",
+            vocMutedDb <= -24.0f
+        )
+
+        // 2. HRM Solo (DRM=0, HRM=1, VOC=0): Vocal attenuated >= -24 dB, Harmonic Pad retains >= 55% RMS
+        val vocalInHrmSoloRms = measureDeckRmsAcrossBlocks(vocalPcm, drumsGain = 0.0f, harmGain = 1.0f, vocalsGain = 0.0f)
+        val hrmSoloVocDb = 20f * log10((vocalInHrmSoloRms / vocalUnityRms.coerceAtLeast(1e-7f)).coerceAtLeast(1e-7f))
+        val harmInHrmSoloRms = measureDeckRmsAcrossBlocks(harmPcm, drumsGain = 0.0f, harmGain = 1.0f, vocalsGain = 0.0f)
+        val harmRetention = harmInHrmSoloRms / harmUnityRms.coerceAtLeast(1e-7f)
+        println("STFT_BLEED_METRICS: HRM_SOLO_VOC=${hrmSoloVocDb}dB, HARM_RETENTION=${harmRetention * 100f}%")
+        assertTrue(
+            "HRM Solo (DRM=0,HRM=1,VOC=0) must attenuate Vocal Signal >= 24 dB (measured=$hrmSoloVocDb dB)",
+            hrmSoloVocDb <= -24.0f
+        )
+        assertTrue(
+            "HRM Solo (DRM=0,HRM=1,VOC=0) must retain >= 55% Harmonic Instrument RMS (measured=${harmRetention * 100f}%)",
+            harmRetention >= 0.55f
+        )
+
+        // 3. DRM Solo (DRM=1, HRM=0, VOC=0): Vocal attenuated >= -22 dB, Drum Signal retains >= 55% RMS
+        val vocalInDrmSoloRms = measureDeckRmsAcrossBlocks(vocalPcm, drumsGain = 1.0f, harmGain = 0.0f, vocalsGain = 0.0f)
+        val drmSoloVocDb = 20f * log10((vocalInDrmSoloRms / vocalUnityRms.coerceAtLeast(1e-7f)).coerceAtLeast(1e-7f))
+        val drumInDrmSoloRms = measureDeckRmsAcrossBlocks(drumPcm, drumsGain = 1.0f, harmGain = 0.0f, vocalsGain = 0.0f)
+        val drumRetention = drumInDrmSoloRms / drumUnityRms.coerceAtLeast(1e-7f)
+        println("STFT_BLEED_METRICS: DRM_SOLO_VOC=${drmSoloVocDb}dB, DRUM_RETENTION=${drumRetention * 100f}%")
+        assertTrue(
+            "DRM Solo (DRM=1,HRM=0,VOC=0) must attenuate Vocal Signal >= 22 dB (measured=$drmSoloVocDb dB)",
+            drmSoloVocDb <= -22.0f
+        )
+        assertTrue(
+            "DRM Solo (DRM=1,HRM=0,VOC=0) must retain >= 55% Drum Signal RMS (measured=${drumRetention * 100f}%)",
+            drumRetention >= 0.55f
+        )
+    }
+
+    @Test
+    fun realisticVocalBleedElimination_stftHotPath0ByteAllocation() {
+        val engine = SongMixerBetaEngine()
+        val vocalPcm = synthRealisticVocalSignalPcm(durationSeconds = 2.0f)
+        val drumPcm = synthRealisticDrumSignalPcm(durationSeconds = 2.0f)
+        engine.loadTestPcm(MixerDeckId.DECK_A, vocalPcm, "Vocal HotPath", bpm = 120f)
+        engine.loadTestPcm(MixerDeckId.DECK_B, drumPcm, "Drum HotPath", bpm = 120f)
+        engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+        engine.setPlayingForTest(MixerDeckId.DECK_B, true)
+        engine.setDeckControlMode(MixerDeckId.DECK_A, DeckControlMode.STEMS)
+        engine.setDeckControlMode(MixerDeckId.DECK_B, DeckControlMode.STEMS)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 0.0f)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.HARMONICS, 1.0f)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 0.0f)
+        engine.setStemGain(MixerDeckId.DECK_B, SongMixerBetaEngine.StemSlot.DRUMS, 1.0f)
+        engine.setStemGain(MixerDeckId.DECK_B, SongMixerBetaEngine.StemSlot.HARMONICS, 0.0f)
+        engine.setStemGain(MixerDeckId.DECK_B, SongMixerBetaEngine.StemSlot.VOCALS, 0.0f)
+
+        val outPcm = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+        for (i in 0 until 600) {
+            engine.mixBlockZeroAlloc(outPcm)
+        }
+
+        val threadMx = ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean
+        if (threadMx != null && threadMx.isThreadAllocatedMemorySupported) {
+            if (!threadMx.isThreadAllocatedMemoryEnabled) {
+                threadMx.isThreadAllocatedMemoryEnabled = true
+            }
+            threadMx.currentThreadAllocatedBytes
+            var minAllocated = Long.MAX_VALUE
+            var pass = 0
+            while (pass < 4) {
+                val before = threadMx.currentThreadAllocatedBytes
+                for (block in 0 until 500) {
+                    engine.mixBlockZeroAlloc(outPcm)
+                }
+                val after = threadMx.currentThreadAllocatedBytes
+                val delta = (after - before).coerceAtLeast(0L)
+                if (delta < minAllocated) minAllocated = delta
+                if (minAllocated == 0L) break
+                pass++
+            }
+            assertEquals(
+                "STFT HPSS + Mid-suppressed hot path must allocate 0 heap bytes across 500 blocks, but measured $minAllocated bytes",
+                0L,
+                minAllocated
+            )
+        }
+        engine.release()
+    }
 }
 
