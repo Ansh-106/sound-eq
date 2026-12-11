@@ -4,6 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
+import android.app.ActivityManager
 import android.content.Context
 import com.example.data.YouTubeAudioSearchClient
 import com.example.model.MixerDeckId
@@ -105,6 +106,25 @@ class NeuralStemSeparator(private val context: Context) {
 
     fun hasActiveNativeSession(): Boolean = synchronized(sessionLock) {
         ortSession != null || ortEnv != null
+    }
+
+    /**
+     * Checks device available RAM via [ActivityManager.getMemoryInfo] before loading ONNX Runtime
+     * so low-RAM devices gracefully fall back to STFT stems instead of triggering Android LMKD.
+     */
+    fun getMemoryAvailability(): Pair<Long, Boolean> {
+        val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            ?: return Long.MAX_VALUE to false
+        val info = ActivityManager.MemoryInfo()
+        return runCatching {
+            am.getMemoryInfo(info)
+            info.availMem to info.lowMemory
+        }.getOrElse { Long.MAX_VALUE to false }
+    }
+
+    fun hasSufficientRamForNeuralStems(): Boolean {
+        val (availBytes, lowMem) = getMemoryAvailability()
+        return !lowMem && availBytes >= MIN_REQUIRED_AVAIL_RAM_BYTES
     }
 
     /**
@@ -272,7 +292,25 @@ class NeuralStemSeparator(private val context: Context) {
         val tmpHrm = File(outputCacheDir, "${prefix}_hrm.pcm.tmp.${System.nanoTime()}")
 
         try {
-            val session = ensureSessionLocked(modelFile)
+            val (availMemBytes, isLowMem) = getMemoryAvailability()
+            if (isLowMem || availMemBytes < MIN_REQUIRED_AVAIL_RAM_BYTES) {
+                closeNativeHandles()
+                val availMb = (availMemBytes / (1024L * 1024L)).coerceAtLeast(0L)
+                return@withContext Result.failure(
+                    IllegalStateException("Low device RAM ($availMb MB free) — using STFT stems")
+                )
+            }
+
+            val session = try {
+                ensureSessionLocked(modelFile)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                closeNativeHandles()
+                return@withContext Result.failure(
+                    IllegalStateException("ONNX init failed (${t::class.java.simpleName}) — using STFT stems", t)
+                )
+            }
             val env = synchronized(sessionLock) { ortEnv }
                 ?: return@withContext Result.failure(IllegalStateException("OrtEnvironment unavailable"))
 
@@ -389,62 +427,67 @@ class NeuralStemSeparator(private val context: Context) {
 
                                 // 2. Run ONNX MDX-Net inference on this chunk & close native tensors immediately
                                 inputDirectBuffer.rewind()
-                                var outFloatBuf: FloatBuffer? = null
-                                OnnxTensor.createTensor(env, inputDirectBuffer, inputShape).use { inTensor ->
-                                    val inputs = mapOf(cachedInputName to inTensor)
-                                    session.run(inputs).use { result ->
-                                        val outTensor = result[0] as? OnnxTensor
-                                            ?: throw IllegalStateException("Unexpected ONNX output tensor type")
-                                        outFloatBuf = outTensor.floatBuffer
+                                try {
+                                    OnnxTensor.createTensor(env, inputDirectBuffer, inputShape).use { inTensor ->
+                                        val inputs = mapOf(cachedInputName to inTensor)
+                                        session.run(inputs).use { result ->
+                                            val outTensor = result[0] as? OnnxTensor
+                                                ?: throw IllegalStateException("Unexpected ONNX output tensor type")
+                                            val fb = outTensor.floatBuffer
 
-                                        // 3. Inverse STFT + COLA synthesis normalization into vocL / vocR
-                                        val fb = outFloatBuf!!
-                                        for (i in 0 until chunkSamples) {
-                                            vocL[i] = 0f
-                                            vocR[i] = 0f
-                                            olaNorm[i] = 0f
-                                        }
-
-                                        for (t in 0 until dimT) {
-                                            for (k in 0 until nFft) {
-                                                fftReL[k] = 0f
-                                                fftImL[k] = 0f
-                                                fftReR[k] = 0f
-                                                fftImR[k] = 0f
+                                            // 3. Inverse STFT + COLA synthesis normalization into vocL / vocR
+                                            for (i in 0 until chunkSamples) {
+                                                vocL[i] = 0f
+                                                vocR[i] = 0f
+                                                olaNorm[i] = 0f
                                             }
-                                            for (f in 0 until dimF) {
-                                                val idx0 = f * dimT + t
-                                                val lr = sanitizeFinite(fb.get(idx0))
-                                                val li = sanitizeFinite(fb.get(planeStride + idx0))
-                                                val rr = sanitizeFinite(fb.get(2 * planeStride + idx0))
-                                                val ri = sanitizeFinite(fb.get(3 * planeStride + idx0))
-                                                fftReL[f] = lr
-                                                fftImL[f] = li
-                                                fftReR[f] = rr
-                                                fftImR[f] = ri
-                                                if (f in 1 until MDX_HALF_BINS - 1) {
-                                                    val conj = nFft - f
-                                                    fftReL[conj] = lr
-                                                    fftImL[conj] = -li
-                                                    fftReR[conj] = rr
-                                                    fftImR[conj] = -ri
+
+                                            for (t in 0 until dimT) {
+                                                for (k in 0 until nFft) {
+                                                    fftReL[k] = 0f
+                                                    fftImL[k] = 0f
+                                                    fftReR[k] = 0f
+                                                    fftImR[k] = 0f
                                                 }
-                                            }
-                                            fft.inverseInPlace(fftReL, fftImL)
-                                            fft.inverseInPlace(fftReR, fftImR)
+                                                for (f in 0 until dimF) {
+                                                    val idx0 = f * dimT + t
+                                                    val lr = sanitizeFinite(fb.get(idx0))
+                                                    val li = sanitizeFinite(fb.get(planeStride + idx0))
+                                                    val rr = sanitizeFinite(fb.get(2 * planeStride + idx0))
+                                                    val ri = sanitizeFinite(fb.get(3 * planeStride + idx0))
+                                                    fftReL[f] = lr
+                                                    fftImL[f] = li
+                                                    fftReR[f] = rr
+                                                    fftImR[f] = ri
+                                                    if (f in 1 until MDX_HALF_BINS - 1) {
+                                                        val conj = nFft - f
+                                                        fftReL[conj] = lr
+                                                        fftImL[conj] = -li
+                                                        fftReR[conj] = rr
+                                                        fftImR[conj] = -ri
+                                                    }
+                                                }
+                                                fft.inverseInPlace(fftReL, fftImL)
+                                                fft.inverseInPlace(fftReR, fftImR)
 
-                                            val outStart = t * hop - pad
-                                            for (n in 0 until nFft) {
-                                                val dst = outStart + n
-                                                if (dst in 0 until framesToRead) {
-                                                    val w = mdxWindow[n]
-                                                    vocL[dst] += fftReL[n] * w
-                                                    vocR[dst] += fftReR[n] * w
-                                                    olaNorm[dst] += windowSq[n]
+                                                val outStart = t * hop - pad
+                                                for (n in 0 until nFft) {
+                                                    val dst = outStart + n
+                                                    if (dst in 0 until framesToRead) {
+                                                        val w = mdxWindow[n]
+                                                        vocL[dst] += fftReL[n] * w
+                                                        vocR[dst] += fftReR[n] * w
+                                                        olaNorm[dst] += windowSq[n]
+                                                    }
                                                 }
                                             }
                                         }
                                     }
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    closeNativeHandles()
+                                    throw IllegalStateException("ONNX inference failed (${t::class.java.simpleName})", t)
                                 }
 
                                 // 4. Normalize vocal stem & compute residual instrumental = mix - vocals
@@ -532,6 +575,7 @@ class NeuralStemSeparator(private val context: Context) {
             runCatching { tmpHrm.delete() }
             throw ce
         } catch (t: Throwable) {
+            closeNativeHandles()
             runCatching { tmpVoc.delete() }
             runCatching { tmpDrm.delete() }
             runCatching { tmpHrm.delete() }
@@ -542,26 +586,42 @@ class NeuralStemSeparator(private val context: Context) {
     private fun ensureSessionLocked(modelFile: File): OrtSession {
         synchronized(sessionLock) {
             ortSession?.let { return it }
-            val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(2)
-                setInterOpNumThreads(1)
-                setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
-                setMemoryPatternOptimization(true)
+            val (availMemBytes, isLowMem) = getMemoryAvailability()
+            if (isLowMem || availMemBytes < MIN_REQUIRED_AVAIL_RAM_BYTES) {
+                val availMb = (availMemBytes / (1024L * 1024L)).coerceAtLeast(0L)
+                throw IllegalStateException("Low device RAM ($availMb MB free) — skipping ONNX")
             }
-            val session = opts.use { env.createSession(modelFile.absolutePath, it) }
-            val inputName = session.inputNames.firstOrNull() ?: "input"
-            cachedInputName = inputName
-            val info = (session.inputInfo[inputName]?.info as? TensorInfo)
-            val shape = info?.shape
-            if (shape != null && shape.size >= 4) {
-                val f = shape[2].toInt()
-                val t = shape[3].toInt()
-                if (f in 1024..MDX_HALF_BINS) cachedDimF = f
-                if (t in 64..512) cachedDimT = t
+            var session: OrtSession? = null
+            try {
+                val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
+                val opts = OrtSession.SessionOptions().apply {
+                    setIntraOpNumThreads(2)
+                    setInterOpNumThreads(1)
+                    setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+                    setMemoryPatternOptimization(false)
+                    setCPUArenaAllocator(false)
+                    addConfigEntry("session.disable_prepacking", "1")
+                }
+                session = opts.use { env.createSession(modelFile.absolutePath, it) }
+                val inputName = session.inputNames.firstOrNull() ?: "input"
+                cachedInputName = inputName
+                val info = (session.inputInfo[inputName]?.info as? TensorInfo)
+                val shape = info?.shape
+                if (shape != null && shape.size >= 4) {
+                    val f = shape[2].toInt()
+                    val t = shape[3].toInt()
+                    if (f in 1024..MDX_HALF_BINS) cachedDimF = f
+                    if (t in 64..512) cachedDimT = t
+                }
+                ortSession = session
+                return session
+            } catch (t: Throwable) {
+                runCatching { session?.close() }
+                ortSession = null
+                runCatching { ortEnv?.close() }
+                ortEnv = null
+                throw t
             }
-            ortSession = session
-            return session
         }
     }
 
@@ -918,6 +978,7 @@ class NeuralStemSeparator(private val context: Context) {
             "https://huggingface.co/seanghay/uvr_models/resolve/main/Kim_Vocal_2.onnx"
         const val MIN_VALID_MODEL_BYTES = 10L * 1024L * 1024L // 10 MB sanity floor
         const val MAX_VALID_MODEL_BYTES = 150L * 1024L * 1024L // 150 MB safety cap
+        const val MIN_REQUIRED_AVAIL_RAM_BYTES = 900L * 1024L * 1024L // 900 MB free RAM guard against LMKD
         private const val MODEL_DOWNLOAD_USER_AGENT = "StudioEQ-Android/1.0"
 
         const val MDX_N_FFT = 7680

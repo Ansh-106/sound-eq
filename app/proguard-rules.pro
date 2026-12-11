@@ -24,3 +24,6 @@
 -keep class org.schabi.newpipe.extractor.timeago.patterns.** { *; }
 -keep class org.schabi.newpipe.extractor.localization.** { *; }
 
+# Keep ONNX Runtime Java/JNI classes and native entrypoints intact in R8 release builds
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**

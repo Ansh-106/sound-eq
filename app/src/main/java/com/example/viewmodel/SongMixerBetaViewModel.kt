@@ -339,6 +339,17 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
         val job = viewModelScope.launch {
             try {
+                val (availMemBytes, isLowMem) = neuralSeparator.getMemoryAvailability()
+                if (isLowMem || availMemBytes < NeuralStemSeparator.MIN_REQUIRED_AVAIL_RAM_BYTES) {
+                    val availMb = (availMemBytes / (1024L * 1024L)).coerceAtLeast(0L)
+                    updateDeckSepState(deck, DeckSeparationProgress())
+                    engine.setStatusMessage(
+                        "Low RAM ($availMb MB free) — built-in STFT stems active on ${deck.label}"
+                    )
+                    syncSnapshot()
+                    return@launch
+                }
+
                 if (!neuralSeparator.isModelDownloaded()) {
                     if (!YouTubeAudioSearchClient.isNetworkAvailable(app)) {
                         isOffline = true
@@ -443,8 +454,12 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     val err = sepResult.exceptionOrNull()?.message?.take(64) ?: "fallback to STFT"
                     engine.setStatusMessage("Using real-time STFT stems ($err)")
                 }
-            } catch (_: CancellationException) {
-                // Cancelled cleanly on exit or track reload
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                neuralSeparator.closeNativeHandles()
+                val reason = t.message?.take(48) ?: t::class.java.simpleName
+                engine.setStatusMessage("Neural AI fallback ($reason) — STFT stems active")
             } finally {
                 isDownloadingNeuralModel = false
                 updateDeckSepState(deck, DeckSeparationProgress())
