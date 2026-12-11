@@ -260,12 +260,24 @@ fun StudioEqAppShell(
         }
     }
 
+    val exitSongMixerAndWipeMemory: () -> Unit = {
+        if (showSongMixerBeta) {
+            showSongMixerBeta = false
+            mixerViewModel?.exitAndWipeAllMemory()
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar(
+                    "Mixer memory wiped — RAM restored. (Neural Stems use up to 1 GB while active)"
+                )
+            }
+        }
+    }
+
     // Predictive Back handling (API 33+ OnBackInvokedCallback & below API 33 fallback):
-    // Closes slide bar drawer first if open, then closes Song Mixer (Beta), otherwise returns to EQ Console.
+    // Closes slide bar drawer first if open, then closes & wipes Song Mixer (Beta), otherwise returns to EQ Console.
     BackHandler(enabled = drawerState.isOpen || showSongMixerBeta || state.selectedTab != AppTab.EQ) {
         when {
             drawerState.isOpen -> coroutineScope.launch { drawerState.close() }
-            showSongMixerBeta -> showSongMixerBeta = false
+            showSongMixerBeta -> exitSongMixerAndWipeMemory()
             else -> viewModel.selectTab(AppTab.EQ)
         }
     }
@@ -418,11 +430,17 @@ fun StudioEqAppShell(
                 activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
             onDispose {
-                if (!StudioAudioRuntime.isServiceRunning.value) {
-                    mixerViewModel.pauseDualDeckPlaybackCleanly()
-                }
-                runCatching {
-                    activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                val isConfigChange = activity?.isChangingConfigurations == true
+                if (!isConfigChange) {
+                    if (!StudioAudioRuntime.isServiceRunning.value) {
+                        mixerViewModel.pauseDualDeckPlaybackCleanly()
+                    }
+                    if (activity?.isFinishing == true) {
+                        mixerViewModel.exitAndWipeAllMemory()
+                    }
+                    runCatching {
+                        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    }
                 }
             }
         }
@@ -467,7 +485,7 @@ fun StudioEqAppShell(
                     onSetCrossfaderCurve = mixerViewModel::setCrossfaderCurve,
                     onSetAutomixEnabled = mixerViewModel::setAutomixEnabled,
                     onTriggerMixNow = mixerViewModel::triggerMixNow,
-                    onBackToStudio = { showSongMixerBeta = false },
+                    onBackToStudio = exitSongMixerAndWipeMemory,
                     isLandscape = windowIsLandscape,
                     onSetHybridMode = mixerViewModel::setHybridMode,
                     onSetLiveFilterSweep = mixerViewModel::setLiveFilterSweep,
@@ -484,6 +502,8 @@ fun StudioEqAppShell(
                     onSearchYouTube = mixerViewModel::searchYouTube,
                     onClearYouTubeSearch = mixerViewModel::clearYouTubeSearch,
                     onLoadYouTubeTrack = mixerViewModel::loadYouTubeTrack,
+                    onSetNeuralStemsEnabled = mixerViewModel::setNeuralStemsEnabled,
+                    onClearNeuralAiModel = mixerViewModel::clearDownloadedAiModel,
                     modifier = Modifier.fillMaxSize()
                 )
             }

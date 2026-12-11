@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SurroundSound
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -615,67 +616,99 @@ fun DspStudioScreen(
                     .heightIn(min = 48.dp)
                     .testTag("open_song_mixer_beta_button")
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.SurroundSound,
-                            contentDescription = "Open Song Mixer Beta",
-                            tint = studioColors.betaViolet,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "Song Mixer (Beta)",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Surface(
-                                    color = studioColors.betaVioletContainer,
-                                    shape = RoundedCornerShape(5.dp),
-                                    border = BorderStroke(0.5.dp, studioColors.betaViolet)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SurroundSound,
+                                contentDescription = "Open Song Mixer Beta",
+                                tint = studioColors.betaViolet,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(
-                                        text = "BETA",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = studioColors.betaViolet,
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        text = "Song Mixer (Beta)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
                                     )
+                                    Surface(
+                                        color = studioColors.betaVioletContainer,
+                                        shape = RoundedCornerShape(5.dp),
+                                        border = BorderStroke(0.5.dp, studioColors.betaViolet)
+                                    ) {
+                                        Text(
+                                            text = "BETA",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = studioColors.betaViolet,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                    }
                                 }
+                                Text(
+                                    text = "Dual Decks • 3-Stem Neural EQ • Automix AI",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
+                        }
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(0.5.dp, primaryColor)
+                        ) {
                             Text(
-                                text = "Dual Decks • 3-Stem Neural EQ • Automix AI",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                text = "Open",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = primaryColor,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                             )
                         }
                     }
+
                     Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
+                        color = studioColors.bypassAmberContainer,
                         shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(0.5.dp, primaryColor)
+                        border = BorderStroke(0.5.dp, studioColors.bypassAmber.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("mixer_high_ram_warning_banner")
                     ) {
-                        Text(
-                            text = "Open",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = primaryColor,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Warning,
+                                contentDescription = "High RAM mode warning",
+                                tint = studioColors.bypassAmber,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = "High RAM Mode (up to 1 GB): Neural AI stem separation uses extra RAM while Mixer is open and wipes all mixer memory automatically on exit.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
                 }
             }

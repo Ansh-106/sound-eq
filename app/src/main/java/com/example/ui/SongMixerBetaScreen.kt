@@ -136,7 +136,9 @@ fun SongMixerBetaScreen(
     onUpdateYouTubeQuery: (String) -> Unit = {},
     onSearchYouTube: (String) -> Unit = {},
     onClearYouTubeSearch: () -> Unit = {},
-    onLoadYouTubeTrack: (MixerDeckId, YouTubeAudioTrack, () -> Unit) -> Unit = { _, _, _ -> }
+    onLoadYouTubeTrack: (MixerDeckId, YouTubeAudioTrack, () -> Unit) -> Unit = { _, _, _ -> },
+    onSetNeuralStemsEnabled: (Boolean) -> Unit = {},
+    onClearNeuralAiModel: () -> Unit = {}
 ) {
     // Preserve hybrid mode, deck mode & curve toggles across configuration changes via rememberSaveable
     var savedHybridModeId by rememberSaveable { mutableStateOf(state.mode.id) }
@@ -195,15 +197,29 @@ fun SongMixerBetaScreen(
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // 1. Slim Fullscreen Top Strip (Exit | LIVE FX / DUAL DECK Switcher | YouTube Audio Search)
+            // 1. Slim Fullscreen Top Strip (Exit | LIVE FX / DUAL DECK | AI & Clear Model | YouTube Audio Search)
             SlimConsoleTopStrip(
                 state = state,
                 isCompactWidth = isCompactWidth,
                 isUltraNarrow = isUltraNarrow,
                 onSelectMode = handleModeChange,
+                onToggleNeuralStems = { onSetNeuralStemsEnabled(!state.neuralStemsEnabled) },
+                onClearNeuralAiModel = onClearNeuralAiModel,
                 onOpenYouTubeSearch = { showYouTubeOverlay = true },
                 onBackToStudio = onBackToStudio
             )
+
+            if (state.isDownloadingNeuralModel) {
+                LinearProgressIndicator(
+                    progress = { state.neuralModelDownloadProgress.coerceIn(0f, 1f) },
+                    color = studioColors.bypassAmber,
+                    trackColor = studioColors.meterTrack,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .testTag("neural_model_download_progress")
+                )
+            }
 
             // 2. Main Console Body
             if (state.mode == HybridMixerMode.LIVE_FX) {
@@ -410,6 +426,8 @@ private fun SlimConsoleTopStrip(
     isCompactWidth: Boolean,
     isUltraNarrow: Boolean,
     onSelectMode: (HybridMixerMode) -> Unit,
+    onToggleNeuralStems: () -> Unit,
+    onClearNeuralAiModel: () -> Unit,
     onOpenYouTubeSearch: () -> Unit,
     onBackToStudio: () -> Unit
 ) {
@@ -419,7 +437,7 @@ private fun SlimConsoleTopStrip(
             .fillMaxWidth()
             .height(40.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 6.dp else 8.dp)
+        horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 4.dp else 8.dp)
     ) {
         // Top-left Exit / Back button
         OutlinedButton(
@@ -492,13 +510,71 @@ private fun SlimConsoleTopStrip(
             }
         }
 
+        // Matte Neural AI toggle + optional Clear AI Model chip
+        if (state.mode == HybridMixerMode.DUAL_DECK) {
+            Surface(
+                color = if (state.neuralStemsEnabled) studioColors.liveEmerald.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(0.6.dp, if (state.neuralStemsEnabled) studioColors.liveEmerald else studioColors.cardBorder),
+                modifier = Modifier
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onToggleNeuralStems)
+                    .testTag("neural_ai_stems_toggle")
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (state.neuralStemsEnabled) "AI ON" else "AI OFF",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = if (state.neuralStemsEnabled) studioColors.liveEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+            }
+            if (state.isNeuralModelDownloaded && !isUltraNarrow) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(0.6.dp, studioColors.bypassAmber.copy(alpha = 0.7f)),
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onClearNeuralAiModel)
+                        .testTag("clear_ai_model_button")
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (isCompactWidth) "Clr AI" else "Clear AI Model",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            color = studioColors.bypassAmber,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
         // Compact status readout (hidden on compact widths so Exit/Mode/Search never clip)
         if (!isCompactWidth) {
             Text(
                 text = state.statusMessage ?: if (state.mode == HybridMixerMode.LIVE_FX) {
                     if (state.liveDjFx.isActive) "LIVE FX ACTIVE" else "READY • SPOTIFY / YT"
                 } else {
-                    "48kHz STEREO • 0-ALLOC"
+                    "48kHz STEREO • <=1GB"
                 },
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                 color = if (state.liveDjFx.isActive && state.mode == HybridMixerMode.LIVE_FX) {
@@ -722,6 +798,38 @@ private fun DeckHalfConsole(
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp))
             }
 
+            if (deck.isSeparatingStems) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("${tagPrefix}_stem_progress"),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = deck.stemSeparationLabel ?: String.format(
+                            Locale.US,
+                            "Separating Stems with Neural AI... %d%%",
+                            (deck.stemSeparationProgress * 100f).toInt().coerceIn(0, 100)
+                        ),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.sp
+                        ),
+                        color = studioColors.bypassAmber,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    LinearProgressIndicator(
+                        progress = { deck.stemSeparationProgress.coerceIn(0f, 1f) },
+                        color = studioColors.bypassAmber,
+                        trackColor = studioColors.meterTrack,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                    )
+                }
+            }
+
             // Main Deck Row: Mirrored [Disc | Controls] for Deck 1 and [Controls | Disc] for Deck 2
             val deckRowModifier = if (compactStacked) {
                 Modifier.fillMaxWidth().wrapContentHeight()
@@ -798,6 +906,41 @@ private fun DeckHalfConsole(
                                 onClick = { onSetMuteFxEcho(!deck.muteFxEchoEnabled) },
                                 modifier = Modifier.testTag("${tagPrefix}_mute_fx_toggle")
                             )
+                            Surface(
+                                color = if (deck.neuralStemsReady) {
+                                    studioColors.liveEmerald.copy(alpha = 0.18f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                shape = RoundedCornerShape(5.dp),
+                                border = BorderStroke(
+                                    0.5.dp,
+                                    if (deck.neuralStemsReady) studioColors.liveEmerald else studioColors.cardBorder
+                                ),
+                                modifier = Modifier
+                                    .height(22.dp)
+                                    .testTag("${tagPrefix}_stem_engine_badge")
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 5.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = if (deck.neuralStemsReady) "NEURAL" else "STFT",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = if (deck.neuralStemsReady) {
+                                            studioColors.liveEmerald
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
                     }
 

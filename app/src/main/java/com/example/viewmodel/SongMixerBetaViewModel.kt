@@ -17,6 +17,7 @@ import com.example.audio.StudioAudioService
 import com.example.audio.StudioEqPipeline
 import com.example.data.YouTubeAudioSearchClient
 import com.example.data.YouTubeAudioTrack
+import com.example.dsp.NeuralStemSeparator
 import com.example.dsp.SongMixerBetaEngine
 import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
@@ -26,6 +27,7 @@ import com.example.model.LiveStemFocus
 import com.example.model.MediaTrackInfo
 import com.example.model.MixerDeckId
 import com.example.model.SongMixerBetaState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -34,6 +36,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -41,10 +45,17 @@ import java.io.File
  * ViewModel for the Hybrid "Song Mixer (Beta)" console:
  * - **Mode 1 (`LIVE_FX`):** Non-destructive Live DJ FX routed through [StudioAudioRuntime]
  *   and `DynamicsProcessing` for Spotify, YouTube, YouTube Music, or any playing app.
- * - **Mode 2 (`DUAL_DECK`):** Parallel 2-deck PCM mixer ([SongMixerBetaEngine]) supporting both
- *   local `OpenDocument` files and YouTube Audio search/streaming via `NewPipeExtractor`, with platter touch hooks.
+ * - **Mode 2 (`DUAL_DECK`):** Parallel 2-deck PCM mixer ([SongMixerBetaEngine]) with
+ *   on-demand ONNX Neural 3-Stem AI separation ([NeuralStemSeparator]), <= 1 GB active RAM budget,
+ *   local `OpenDocument` / YouTube Audio loading, and complete memory wipe on exit.
  */
 class SongMixerBetaViewModel(application: Application) : AndroidViewModel(application) {
+
+    private data class DeckSeparationProgress(
+        val isSeparating: Boolean = false,
+        val progress: Float = 0f,
+        val label: String? = null
+    )
 
     private val engine = SongMixerBetaEngine(
         cacheDir = File(application.cacheDir, "song_mixer_beta"),
@@ -52,6 +63,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             StudioAudioRuntime.bindAudioSession(sessionId)
         }
     )
+    private val neuralSeparator = NeuralStemSeparator(application)
+    private val neuralMutex = Mutex()
 
     @Volatile private var hybridMode: HybridMixerMode = HybridMixerMode.DUAL_DECK
     @Volatile private var youtubeQuery: String = ""
@@ -61,12 +74,23 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     @Volatile private var youtubeError: String? = null
     @Volatile private var isOffline: Boolean = false
 
+    @Volatile private var neuralStemsEnabled: Boolean = true
+    @Volatile private var isNeuralModelDownloaded: Boolean = neuralSeparator.isModelDownloaded()
+    @Volatile private var isDownloadingNeuralModel: Boolean = false
+    @Volatile private var neuralModelDownloadProgress: Float = 0f
+    @Volatile private var deckASepState: DeckSeparationProgress = DeckSeparationProgress()
+    @Volatile private var deckBSepState: DeckSeparationProgress = DeckSeparationProgress()
+    @Volatile private var isExitingAndWiping: Boolean = false
+
     private val _state = MutableStateFlow(buildMergedState())
     val state: StateFlow<SongMixerBetaState> = _state.asStateFlow()
 
     private var uiTickerJob: Job? = null
     private var youtubeSearchJob: Job? = null
     private var youtubeLoadJob: Job? = null
+    private var deckASepJob: Job? = null
+    private var deckBSepJob: Job? = null
+    private var modelDownloadJob: Job? = null
 
     private val audioManager: AudioManager? =
         application.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -85,7 +109,6 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 resumeDeckAOnFocusGain = snap.deckA.isPlaying
                 resumeDeckBOnFocusGain = snap.deckB.isPlaying
                 engine.pauseAllDecks()
-                // Keep mediaPlayback FGS active during short transient interruptions per Android 17 guidelines
                 StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
                 syncSnapshot()
                 updateTickerState()
@@ -128,11 +151,15 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     init {
         StudioAudioRuntime.onMixerMemoryTrimCallback = { level ->
-            if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            if (!isExitingAndWiping && level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
                 val uiForeground = StudioAudioRuntime.isUiForeground.value
                 engine.onMemoryPressure(isPlayingAllowed = uiForeground)
                 if (!uiForeground) {
+                    neuralSeparator.closeNativeHandles()
                     deleteDeckYouTubeCacheFiles(deck = null)
+                    if (!engine.hasAnyDeckPlaying()) {
+                        NeuralStemSeparator.wipeAllMixerTempCacheFiles(getApplication<Application>().cacheDir)
+                    }
                 }
                 syncSnapshot()
             }
@@ -226,6 +253,211 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         syncSnapshot()
     }
 
+    // --- Neural AI Stem Controls & Model Storage Management ---
+
+    fun setNeuralStemsEnabled(enabled: Boolean) {
+        if (neuralStemsEnabled == enabled) return
+        neuralStemsEnabled = enabled
+        if (!enabled) {
+            cancelAllSeparationJobs()
+            modelDownloadJob?.cancel()
+            modelDownloadJob = null
+            isDownloadingNeuralModel = false
+            neuralModelDownloadProgress = 0f
+            engine.setStatusMessage("Neural AI Stems paused — built-in STFT stems active")
+            syncSnapshot()
+            return
+        }
+        val snap = engine.snapshotState()
+        if (snap.deckA.isLoaded && !snap.deckA.neuralStemsReady) {
+            launchStemSeparationForDeck(MixerDeckId.DECK_A)
+        }
+        if (snap.deckB.isLoaded && !snap.deckB.neuralStemsReady) {
+            launchStemSeparationForDeck(MixerDeckId.DECK_B)
+        }
+        syncSnapshot()
+    }
+
+    fun clearDownloadedAiModel() {
+        cancelAllSeparationJobs()
+        modelDownloadJob?.cancel()
+        modelDownloadJob = null
+        isDownloadingNeuralModel = false
+        neuralModelDownloadProgress = 0f
+        viewModelScope.launch {
+            val freed = withContext(Dispatchers.IO) {
+                neuralMutex.withLock {
+                    neuralSeparator.clearDownloadedModels()
+                }
+            }
+            isNeuralModelDownloaded = neuralSeparator.isModelDownloaded()
+            val mb = freed / (1024f * 1024f)
+            engine.setStatusMessage(
+                if (freed > 0L) {
+                    String.format(java.util.Locale.US, "Cleared Neural AI model (%.1f MB freed)", mb)
+                } else {
+                    "Neural AI model cache cleared"
+                }
+            )
+            syncSnapshot()
+        }
+    }
+
+    private fun cancelSeparationJob(deck: MixerDeckId) {
+        if (deck == MixerDeckId.DECK_A) {
+            deckASepJob?.cancel()
+            deckASepJob = null
+            deckASepState = DeckSeparationProgress()
+        } else {
+            deckBSepJob?.cancel()
+            deckBSepJob = null
+            deckBSepState = DeckSeparationProgress()
+        }
+    }
+
+    private fun cancelAllSeparationJobs() {
+        cancelSeparationJob(MixerDeckId.DECK_A)
+        cancelSeparationJob(MixerDeckId.DECK_B)
+    }
+
+    private fun updateDeckSepState(deck: MixerDeckId, next: DeckSeparationProgress) {
+        if (deck == MixerDeckId.DECK_A) {
+            deckASepState = next
+        } else {
+            deckBSepState = next
+        }
+        syncSnapshot()
+    }
+
+    private fun launchStemSeparationForDeck(deck: MixerDeckId) {
+        if (!neuralStemsEnabled) return
+        val (sourceFile, totalFrames, expectedGen) = engine.getDeckSourcePcmSnapshot(deck)
+        if (sourceFile == null || !sourceFile.exists() || totalFrames <= 0) return
+
+        cancelSeparationJob(deck)
+        val app = getApplication<Application>()
+
+        val job = viewModelScope.launch {
+            try {
+                if (!neuralSeparator.isModelDownloaded()) {
+                    if (!YouTubeAudioSearchClient.isNetworkAvailable(app)) {
+                        isOffline = true
+                        updateDeckSepState(deck, DeckSeparationProgress())
+                        engine.setStatusMessage("Offline — real-time STFT stems active on ${deck.label}")
+                        syncSnapshot()
+                        return@launch
+                    }
+                    isDownloadingNeuralModel = true
+                    neuralModelDownloadProgress = 0f
+                    updateDeckSepState(
+                        deck,
+                        DeckSeparationProgress(
+                            isSeparating = true,
+                            progress = 0f,
+                            label = "Downloading Neural AI Model... 0%"
+                        )
+                    )
+                    var lastDlPct = -1
+                    val dlResult = neuralMutex.withLock {
+                        neuralSeparator.ensureModelDownloaded { frac ->
+                            val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                            if (pct != lastDlPct && (pct == 100 || pct - lastDlPct >= 2)) {
+                                lastDlPct = pct
+                                neuralModelDownloadProgress = frac
+                                updateDeckSepState(
+                                    deck,
+                                    DeckSeparationProgress(
+                                        isSeparating = true,
+                                        progress = frac,
+                                        label = "Downloading Neural AI Model... $pct%"
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    isDownloadingNeuralModel = false
+                    isNeuralModelDownloaded = neuralSeparator.isModelDownloaded()
+                    if (dlResult.isFailure) {
+                        val reason = dlResult.exceptionOrNull()?.message?.take(64) ?: "download failed"
+                        updateDeckSepState(deck, DeckSeparationProgress())
+                        engine.setStatusMessage("Neural AI unavailable ($reason) — STFT stems active")
+                        syncSnapshot()
+                        return@launch
+                    }
+                }
+
+                isNeuralModelDownloaded = true
+                var lastSepPct = -1
+                updateDeckSepState(
+                    deck,
+                    DeckSeparationProgress(
+                        isSeparating = true,
+                        progress = 0.02f,
+                        label = "Separating Stems with Neural AI... 2%"
+                    )
+                )
+
+                val sepResult = neuralMutex.withLock {
+                    neuralSeparator.separatePcmFileToStems(
+                        deck = deck,
+                        sourcePcmFile = sourceFile,
+                        totalFrames = totalFrames,
+                        outputCacheDir = app.cacheDir,
+                        onProgress = { frac ->
+                            val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                            if (pct != lastSepPct && (pct == 100 || pct - lastSepPct >= 2)) {
+                                lastSepPct = pct
+                                updateDeckSepState(
+                                    deck,
+                                    DeckSeparationProgress(
+                                        isSeparating = true,
+                                        progress = frac,
+                                        label = "Separating Stems with Neural AI... $pct%"
+                                    )
+                                )
+                            }
+                        }
+                    )
+                }
+
+                val stems = sepResult.getOrNull()
+                if (stems != null) {
+                    val attached = withContext(Dispatchers.IO) {
+                        engine.attachNeuralThreeStems(
+                            deck = deck,
+                            vocFile = stems.vocalsFile,
+                            drmFile = stems.drumsFile,
+                            hrmFile = stems.harmonicsFile,
+                            frames = stems.totalFrames,
+                            expectedGeneration = expectedGen
+                        )
+                    }
+                    if (attached) {
+                        engine.setStatusMessage("Neural 3-Stem AI active on ${deck.label}")
+                    } else {
+                        runCatching { stems.vocalsFile.delete() }
+                        runCatching { stems.drumsFile.delete() }
+                        runCatching { stems.harmonicsFile.delete() }
+                    }
+                } else {
+                    val err = sepResult.exceptionOrNull()?.message?.take(64) ?: "fallback to STFT"
+                    engine.setStatusMessage("Using real-time STFT stems ($err)")
+                }
+            } catch (_: CancellationException) {
+                // Cancelled cleanly on exit or track reload
+            } finally {
+                isDownloadingNeuralModel = false
+                updateDeckSepState(deck, DeckSeparationProgress())
+            }
+        }
+
+        if (deck == MixerDeckId.DECK_A) {
+            deckASepJob = job
+        } else {
+            deckBSepJob = job
+        }
+    }
+
     // --- YouTube Audio Search & Direct Audio Stream Loading (NewPipeExtractor) ---
 
     fun updateYouTubeQuery(query: String) {
@@ -300,6 +532,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             syncSnapshot()
             return
         }
+        cancelSeparationJob(deck)
         youtubeLoadJob?.cancel()
         isOffline = false
         youtubeError = null
@@ -366,14 +599,15 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     )
                     syncSnapshot()
                     onLoaded()
+                    if (neuralStemsEnabled) {
+                        launchStemSeparationForDeck(deck)
+                    }
                 } else {
                     youtubeError = engine.snapshotState().statusMessage
                         ?: "Could not decode YouTube audio stream for \"${track.title}\""
                     syncSnapshot()
                 }
             } finally {
-                // Once decoded into the deck's mmap PCM file (or on failure/cancellation),
-                // remove the temporary compressed .m4a/.webm download so cache stays bounded.
                 if (downloadedFile != null) {
                     runCatching { downloadedFile.delete() }
                 }
@@ -392,6 +626,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     fun loadTrackFromUri(deck: MixerDeckId, uri: Uri) {
         val app = getApplication<Application>()
+        cancelSeparationJob(deck)
         engine.markDeckLoading(deck, true)
         syncSnapshot()
         viewModelScope.launch {
@@ -409,8 +644,13 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     artist = parsedArtist,
                     isPlaying = engine.hasAnyDeckPlaying()
                 )
+                syncSnapshot()
+                if (neuralStemsEnabled) {
+                    launchStemSeparationForDeck(deck)
+                }
+            } else {
+                syncSnapshot()
             }
-            syncSnapshot()
         }
     }
 
@@ -571,27 +811,60 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         updateTickerState()
     }
 
-    fun stopAll() {
-        youtubeLoadJob?.cancel()
-        youtubeLoadJob = null
-        resolvingYouTubeTrackId = null
-        resumeDeckAOnFocusGain = false
-        resumeDeckBOnFocusGain = false
-        engine.setDuckGain(1.0f)
-        engine.release()
-        deleteDeckYouTubeCacheFiles(deck = null)
-        abandonAudioFocus()
-        StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
-        syncSnapshot()
-        updateTickerState()
+    /**
+     * Full memory & cache wipe when leaving Song Mixer (Beta) via corner Exit, system Back,
+     * navigation switch, or disposal:
+     * - Cancels active YouTube/separation/download coroutines.
+     * - Stops & releases both decks (`MediaExtractor`, `MediaCodec`, `AudioTrack`, `MappedByteBuffer`s).
+     * - Closes & nullifies ONNX Runtime `OrtSession` + `OrtEnvironment` native handles immediately.
+     * - Deletes all temporary `deck_a_*.pcm`, `deck_b_*.pcm`, `mixer_deck_*`, `mixer_*.pcm` cache files
+     *   while preserving downloaded `.onnx` model in `filesDir/ai_models/`.
+     * - Triggers `StudioAudioRuntime.onMixerMemoryTrimCallback` so Studio EQ returns to `< 25 MB` RAM.
+     */
+    fun exitAndWipeAllMemory() {
+        if (isExitingAndWiping) return
+        isExitingAndWiping = true
+        try {
+            val app = getApplication<Application>()
+            youtubeSearchJob?.cancel()
+            youtubeSearchJob = null
+            youtubeLoadJob?.cancel()
+            youtubeLoadJob = null
+            modelDownloadJob?.cancel()
+            modelDownloadJob = null
+            cancelAllSeparationJobs()
+            uiTickerJob?.cancel()
+            uiTickerJob = null
+
+            youtubeQuery = ""
+            youtubeResults = emptyList()
+            isSearchingYouTube = false
+            resolvingYouTubeTrackId = null
+            youtubeError = null
+            isDownloadingNeuralModel = false
+            neuralModelDownloadProgress = 0f
+            resumeDeckAOnFocusGain = false
+            resumeDeckBOnFocusGain = false
+
+            neuralSeparator.closeNativeHandles()
+            engine.releaseAndWipeAllMemory(extraCacheRoot = app.cacheDir)
+            deleteDeckYouTubeCacheFiles(deck = null)
+            NeuralStemSeparator.wipeAllMixerTempCacheFiles(app.cacheDir)
+
+            abandonAudioFocus()
+            StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
+            StudioAudioRuntime.onMixerMemoryTrimCallback?.invoke(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+            System.gc()
+            syncSnapshot()
+        } finally {
+            isExitingAndWiping = false
+        }
     }
 
-    /**
-     * Android 17 (API 37) Background Audio Hardening:
-     * Ensures `StudioAudioService` (`foregroundServiceType="mediaPlayback"`) is running with an
-     * active ongoing notification (started WIU while foreground) before requesting audio focus and
-     * starting `AudioTrack` output.
-     */
+    fun stopAll() {
+        exitAndWipeAllMemory()
+    }
+
     private fun prepareForegroundPlaybackAndFocus(): Boolean {
         val app = getApplication<Application>()
         if (!StudioAudioRuntime.isUiForeground.value && !StudioAudioRuntime.isServiceRunning.value) {
@@ -675,16 +948,35 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    private fun buildMergedState(): SongMixerBetaState = engine.snapshotState().copy(
-        mode = hybridMode,
-        liveDjFx = StudioAudioRuntime.liveDjFxState.value,
-        youtubeQuery = youtubeQuery,
-        youtubeResults = youtubeResults,
-        isSearchingYouTube = isSearchingYouTube,
-        resolvingYouTubeTrackId = resolvingYouTubeTrackId,
-        youtubeError = youtubeError,
-        isOffline = isOffline
-    )
+    private fun buildMergedState(): SongMixerBetaState {
+        val base = engine.snapshotState()
+        val sepA = deckASepState
+        val sepB = deckBSepState
+        return base.copy(
+            mode = hybridMode,
+            liveDjFx = StudioAudioRuntime.liveDjFxState.value,
+            deckA = base.deckA.copy(
+                isSeparatingStems = sepA.isSeparating,
+                stemSeparationProgress = sepA.progress,
+                stemSeparationLabel = sepA.label
+            ),
+            deckB = base.deckB.copy(
+                isSeparatingStems = sepB.isSeparating,
+                stemSeparationProgress = sepB.progress,
+                stemSeparationLabel = sepB.label
+            ),
+            youtubeQuery = youtubeQuery,
+            youtubeResults = youtubeResults,
+            isSearchingYouTube = isSearchingYouTube,
+            resolvingYouTubeTrackId = resolvingYouTubeTrackId,
+            youtubeError = youtubeError,
+            isOffline = isOffline,
+            neuralStemsEnabled = neuralStemsEnabled,
+            isNeuralModelDownloaded = isNeuralModelDownloaded,
+            isDownloadingNeuralModel = isDownloadingNeuralModel,
+            neuralModelDownloadProgress = neuralModelDownloadProgress
+        )
+    }
 
     private fun syncSnapshot() {
         _state.value = buildMergedState()
@@ -784,19 +1076,10 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     override fun onCleared() {
-        youtubeSearchJob?.cancel()
-        youtubeSearchJob = null
-        youtubeLoadJob?.cancel()
-        youtubeLoadJob = null
-        uiTickerJob?.cancel()
-        uiTickerJob = null
+        exitAndWipeAllMemory()
         StudioAudioRuntime.onMixerMemoryTrimCallback = null
         StudioAudioRuntime.onBecomingNoisyCallback = null
         StudioAudioRuntime.onServiceStopRequestedCallback = null
-        StudioAudioRuntime.updateMixerPlaybackState(playing = false, summary = null)
-        abandonAudioFocus()
-        engine.release()
-        deleteDeckYouTubeCacheFiles(deck = null)
         super.onCleared()
     }
 

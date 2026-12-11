@@ -3,6 +3,7 @@ package com.example
 import com.example.data.AudioStreamCandidate
 import com.example.data.YouTubeAudioSearchClient
 import com.example.dsp.HardwareDspController
+import com.example.dsp.NeuralStemSeparator
 import com.example.dsp.SongMixerBetaEngine
 import com.example.model.AudioTarget
 import com.example.model.CrossfaderCurve
@@ -1088,5 +1089,227 @@ class SongMixerBetaEngineTest {
         }
         engine.release()
     }
+
+    @Test
+    fun threeStemLockstepPlayback_isolatesVocDrmHrmCleanly_andAllocatesZeroHeapBytes() {
+        val durationSec = 2.0f
+        val voc = synthToneStereoPcm(freqHz = 1100f, durationSeconds = durationSec, amplitude = 0.30f)
+        val drm = synthRealisticDrumSignalPcm(durationSeconds = durationSec)
+        val hrm = synthRealisticHarmonicPadPcm(durationSeconds = durationSec)
+
+        // 1. Measure baseline vocal RMS vs muted-VOC, DRM-solo, and HRM-solo on 3-stem lockstep engine
+        val engine = SongMixerBetaEngine()
+        engine.loadTestThreeStemsPcm(
+            deck = MixerDeckId.DECK_A,
+            vocInterleaved = voc,
+            drmInterleaved = drm,
+            hrmInterleaved = hrm,
+            title = "Neural 3-Stem A",
+            bpm = 124f
+        )
+        engine.setCrossfader(-1.0f)
+        engine.setDeckControlMode(MixerDeckId.DECK_A, DeckControlMode.STEMS)
+        engine.setMuteFxEchoEnabled(MixerDeckId.DECK_A, false)
+        engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+        assertTrue(engine.snapshotState().deckA.neuralStemsReady)
+
+        val outBlock = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+
+        // Isolate VOC only -> verify strong vocal output, then mute VOC on VOC-only stems -> >= 40 dB cut
+        val zeroStem = ShortArray(voc.size)
+        val vocOnlyEngine = SongMixerBetaEngine()
+        vocOnlyEngine.loadTestThreeStemsPcm(MixerDeckId.DECK_A, voc, zeroStem, zeroStem, "VOC Isolation", 124f)
+        vocOnlyEngine.setCrossfader(-1.0f)
+        vocOnlyEngine.setDeckControlMode(MixerDeckId.DECK_A, DeckControlMode.STEMS)
+        vocOnlyEngine.setMuteFxEchoEnabled(MixerDeckId.DECK_A, false)
+        vocOnlyEngine.setPlayingForTest(MixerDeckId.DECK_A, true)
+
+        repeat(6) { vocOnlyEngine.mixBlockZeroAlloc(outBlock) }
+        val vocSoloRms = rmsOfInterleaved(outBlock)
+        assertTrue("3-stem VOC solo must output strong vocal signal", vocSoloRms > 0.10f)
+
+        vocOnlyEngine.toggleStemMute(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS)
+        repeat(16) { vocOnlyEngine.mixBlockZeroAlloc(outBlock) }
+        val vocMutedOnVocStemRms = rmsOfInterleaved(outBlock)
+        val vocAttenDb = 20f * log10((vocMutedOnVocStemRms / vocSoloRms.coerceAtLeast(1e-7f)).coerceAtLeast(1e-7f))
+        assertTrue(
+            "3-stem lockstep VOC mute must eliminate vocal >= 40 dB (measured=$vocAttenDb dB)",
+            vocAttenDb <= -40.0f
+        )
+        vocOnlyEngine.release()
+
+        // Verify DRM solo retains DRM and drops VOC/HRM completely on 3-stem path
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 1.0f)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.HARMONICS, 0.0f)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 0.0f)
+        repeat(16) { engine.mixBlockZeroAlloc(outBlock) }
+        val drmOnlyRms = rmsOfInterleaved(outBlock)
+        assertTrue("3-stem DRM solo must output drum energy cleanly ($drmOnlyRms)", drmOnlyRms > 0.01f)
+
+        // Verify HRM solo retains HRM cleanly
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 0.0f)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.HARMONICS, 1.0f)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 0.0f)
+        repeat(16) { engine.mixBlockZeroAlloc(outBlock) }
+        val hrmOnlyRms = rmsOfInterleaved(outBlock)
+        assertTrue("3-stem HRM solo must match harmonic pad RMS ($hrmOnlyRms)", abs(hrmOnlyRms - rmsOfInterleaved(hrm)) < 0.03f)
+
+        // 2. Verify strictly 0-byte heap allocation across 500 blocks with 3-stem lockstep + MuteFX + tempo pitch shift
+        engine.loadTestThreeStemsPcm(MixerDeckId.DECK_B, voc, drm, hrm, "Neural 3-Stem B", 122f)
+        engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+        engine.setPlayingForTest(MixerDeckId.DECK_B, true)
+        engine.setDeckControlMode(MixerDeckId.DECK_B, DeckControlMode.STEMS)
+        engine.setMuteFxEchoEnabled(MixerDeckId.DECK_A, true)
+        engine.setMuteFxEchoEnabled(MixerDeckId.DECK_B, true)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 1.0f)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.HARMONICS, 1.0f)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 0.0f)
+        engine.setTempoPercent(MixerDeckId.DECK_B, 4.0f)
+        engine.setCrossfader(0.0f)
+        engine.setCrossfaderCurve(CrossfaderCurve.BASS_SWAP)
+
+        for (i in 0 until 600) {
+            engine.mixBlockZeroAlloc(outBlock)
+        }
+
+        val threadMx = ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean
+        if (threadMx != null && threadMx.isThreadAllocatedMemorySupported) {
+            if (!threadMx.isThreadAllocatedMemoryEnabled) {
+                threadMx.isThreadAllocatedMemoryEnabled = true
+            }
+            threadMx.currentThreadAllocatedBytes
+            var minAllocated = Long.MAX_VALUE
+            var pass = 0
+            while (pass < 4) {
+                val before = threadMx.currentThreadAllocatedBytes
+                for (block in 0 until 500) {
+                    engine.mixBlockZeroAlloc(outBlock)
+                }
+                val after = threadMx.currentThreadAllocatedBytes
+                val delta = (after - before).coerceAtLeast(0L)
+                if (delta < minAllocated) minAllocated = delta
+                if (minAllocated == 0L) break
+                pass++
+            }
+            assertEquals(
+                "3-stem lockstep hot path must allocate 0 heap bytes across 500 blocks, but measured $minAllocated bytes",
+                0L,
+                minAllocated
+            )
+        }
+        engine.release()
+    }
+
+    @Test
+    fun releaseAndWipeAllMemory_deletesAllDeckStemAndMixerTempFiles_andResetsState() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("mixer_wipe_test").toFile()
+        val subDir = java.io.File(tempRoot, "song_mixer_beta").apply { mkdirs() }
+        try {
+            val tempFiles = listOf(
+                java.io.File(tempRoot, "deck_a_voc.pcm"),
+                java.io.File(tempRoot, "deck_a_drm.pcm"),
+                java.io.File(tempRoot, "deck_a_hrm.pcm"),
+                java.io.File(tempRoot, "deck_b_voc.pcm"),
+                java.io.File(tempRoot, "mixer_deck_a_999.pcm"),
+                java.io.File(subDir, "mixer_deck_b.m4a"),
+                java.io.File(subDir, "deck_b_hrm.pcm")
+            )
+            tempFiles.forEach { it.writeBytes(ByteArray(256)) }
+            val keepFile = java.io.File(tempRoot, "keep_user_file.txt").apply { writeText("preserve") }
+
+            val engine = SongMixerBetaEngine(cacheDir = subDir)
+            engine.loadTestPcm(MixerDeckId.DECK_A, synthToneStereoPcm(440f, 1.0f), "Wipe Track", bpm = 128f)
+            engine.setCrossfader(0.65f)
+            engine.setAutomixEnabled(true)
+            engine.setDuckGain(0.35f)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+
+            engine.releaseAndWipeAllMemory(extraCacheRoot = tempRoot)
+
+            for (f in tempFiles) {
+                assertFalse("Temporary mixer/stem file must be deleted on exit wipe: ${f.name}", f.exists())
+            }
+            assertTrue("Unrelated non-mixer file must stay intact", keepFile.exists())
+            assertFalse(engine.snapshotState().deckA.isLoaded)
+            assertFalse(engine.snapshotState().deckB.isLoaded)
+            assertFalse(engine.hasAnyDeckPlaying())
+            assertEquals(0.0f, engine.crossfader, 0.0001f)
+            assertFalse(engine.automixEnabled)
+            assertEquals(1.0f, engine.duckGain, 0.0001f)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun neuralStemSeparator_mixedRadix7680FftAndInstrumentalSplitter_andHeaderValidation() {
+        // 1. MixedRadix7680Fft exact forward + inverse roundtrip
+        val n = NeuralStemSeparator.MDX_N_FFT
+        val fft = NeuralStemSeparator.MixedRadix7680Fft()
+        val origRe = FloatArray(n) { i ->
+            (0.45 * sin(2.0 * PI * 440.0 * i / 48000.0) + 0.30 * kotlin.math.cos(2.0 * PI * 3120.0 * i / 48000.0)).toFloat()
+        }
+        val re = origRe.copyOf()
+        val im = FloatArray(n)
+        fft.forwardInPlace(re, im)
+        fft.inverseInPlace(re, im)
+        var maxErr = 0f
+        for (i in 0 until n) {
+            val err = abs(re[i] - origRe[i])
+            if (err > maxErr) maxErr = err
+            assertTrue("Inverse FFT imaginary residual must stay near 0 (err=${abs(im[i])})", abs(im[i]) < 1e-3f)
+        }
+        assertTrue("MixedRadix7680Fft forward->inverse maxError must be < 1e-3f (measured=$maxErr)", maxErr < 1e-3f)
+
+        // 2. InstrumentalSplitter conservation: drm + hrm == inst on synthetic drum + harmonic signal
+        val frames = 8192
+        val drumPcm = synthRealisticDrumSignalPcm(durationSeconds = frames.toFloat() / 48000f)
+        val harmPcm = synthRealisticHarmonicPadPcm(durationSeconds = frames.toFloat() / 48000f)
+        val instL = FloatArray(frames)
+        val instR = FloatArray(frames)
+        for (i in 0 until frames) {
+            instL[i] = ((drumPcm[i * 2].toInt() + harmPcm[i * 2].toInt()) / 32768.0f).coerceIn(-1f, 1f)
+            instR[i] = ((drumPcm[i * 2 + 1].toInt() + harmPcm[i * 2 + 1].toInt()) / 32768.0f).coerceIn(-1f, 1f)
+        }
+        val drmL = FloatArray(frames)
+        val drmR = FloatArray(frames)
+        val hrmL = FloatArray(frames)
+        val hrmR = FloatArray(frames)
+        val splitter = NeuralStemSeparator.InstrumentalSplitter(48_000)
+        splitter.splitChunk(instL, instR, frames, drmL, drmR, hrmL, hrmR)
+
+        var maxReconErr = 0f
+        for (i in 512 until frames - 512) {
+            val errL = abs((drmL[i] + hrmL[i]) - instL[i])
+            val errR = abs((drmR[i] + hrmR[i]) - instR[i])
+            if (errL > maxReconErr) maxReconErr = errL
+            if (errR > maxReconErr) maxReconErr = errR
+        }
+        assertTrue("InstrumentalSplitter drm + hrm must reconstruct inst cleanly (maxErr=$maxReconErr)", maxReconErr < 1e-3f)
+
+        // 3. ONNX header validation rejects HTML/JSON error pages and accepts valid binary ModelProto prefix
+        val tempDir = java.nio.file.Files.createTempDirectory("onnx_header_test").toFile()
+        try {
+            val htmlFile = java.io.File(tempDir, "err.onnx").apply {
+                writeBytes(("<html><body>404 Not Found</body></html>" + " ".repeat(64)).toByteArray())
+            }
+            val jsonFile = java.io.File(tempDir, "json.onnx").apply {
+                writeBytes(("{\"error\":\"rate limited\"}" + " ".repeat(64)).toByteArray())
+            }
+            val validFile = java.io.File(tempDir, "valid.onnx").apply {
+                val bytes = ByteArray(128)
+                bytes[0] = 0x08
+                bytes[1] = 0x08
+                bytes[2] = 0x12
+                writeBytes(bytes)
+            }
+            assertFalse(NeuralStemSeparator.hasValidOnnxHeader(htmlFile))
+            assertFalse(NeuralStemSeparator.hasValidOnnxHeader(jsonFile))
+            assertTrue(NeuralStemSeparator.hasValidOnnxHeader(validFile))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }
+
 

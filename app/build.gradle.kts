@@ -11,7 +11,7 @@ android {
 
   defaultConfig {
     applicationId = "com.aistudio.studioeq.vxkrmq"
-    minSdk = 23
+    minSdk = 24
     targetSdk = 37
     versionCode = 1
     versionName = "1.0"
@@ -67,7 +67,7 @@ android {
     buildConfig = true
   }
   androidResources {
-    noCompress += listOf("bin", "npz")
+    noCompress += listOf("bin", "npz", "onnx")
   }
   packaging {
     jniLibs {
@@ -128,6 +128,7 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   coreLibraryDesugaring(libs.desugar.jdk.libs)
   implementation(libs.newpipe.extractor)
+  implementation(libs.onnxruntime.android)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)

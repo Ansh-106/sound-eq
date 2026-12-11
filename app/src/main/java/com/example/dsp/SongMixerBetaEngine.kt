@@ -759,6 +759,26 @@ class SongMixerBetaEngine(
         private var mappedChannel: FileChannel? = null
         private var cacheFile: File? = null
 
+        // Lockstep 3-stem PCM backing (Neural AI output files: VOC, DRM, HRM)
+        @Volatile var hasNeuralThreeStems: Boolean = false
+        @Volatile var stemFrames: Int = 0
+        @Volatile var stemVocBuffer: ShortBuffer? = null
+        @Volatile var stemDrmBuffer: ShortBuffer? = null
+        @Volatile var stemHrmBuffer: ShortBuffer? = null
+        @Volatile var testVocArray: ShortArray? = null
+        @Volatile var testDrmArray: ShortArray? = null
+        @Volatile var testHrmArray: ShortArray? = null
+        private var stemVocRaf: RandomAccessFile? = null
+        private var stemDrmRaf: RandomAccessFile? = null
+        private var stemHrmRaf: RandomAccessFile? = null
+        private var stemVocChannel: FileChannel? = null
+        private var stemDrmChannel: FileChannel? = null
+        private var stemHrmChannel: FileChannel? = null
+        private var stemVocFile: File? = null
+        private var stemDrmFile: File? = null
+        private var stemHrmFile: File? = null
+        @Volatile var trackGeneration: Long = 0L
+
         // Pre-allocated zero-alloc DSP filter & scratch state
         val lowSplitFilter = StereoBiquad().apply { setLowPass(CROSSOVER_LOW_HZ, 0.7071f) }
         val highSplitFilter = StereoBiquad().apply { setHighPass(CROSSOVER_HIGH_HZ, 0.7071f) }
@@ -862,16 +882,22 @@ class SongMixerBetaEngine(
             bpm: Float,
             onlineSource: Boolean = false
         ) {
+            val raf = RandomAccessFile(file, "r")
+            val ch = raf.channel
+            val byteCount = frames.toLong() * 4L
+            val mapped = ch.map(FileChannel.MapMode.READ_ONLY, 0L, byteCount)
+            mapped.order(ByteOrder.LITTLE_ENDIAN)
+            val shortBuf = mapped.asShortBuffer()
+
+            var oldFilesToDelete: List<File?> = emptyList()
+            var oldChannelsToClose: List<java.io.Closeable?> = emptyList()
             synchronized(ioLock) {
-                releaseBackingLocked(deleteFile = true)
-                val raf = RandomAccessFile(file, "r")
-                val ch = raf.channel
-                val byteCount = frames.toLong() * 4L
-                val mapped = ch.map(FileChannel.MapMode.READ_ONLY, 0L, byteCount)
-                mapped.order(ByteOrder.LITTLE_ENDIAN)
+                val (files, closeables) = detachBackingLocked()
+                oldFilesToDelete = files
+                oldChannelsToClose = closeables
                 mappedRaf = raf
                 mappedChannel = ch
-                mappedShortBuffer = mapped.asShortBuffer()
+                mappedShortBuffer = shortBuf
                 testPcmArray = null
                 cacheFile = file
                 totalFrames = frames
@@ -891,8 +917,84 @@ class SongMixerBetaEngine(
                 isPlaying = false
                 isLoading = false
                 isLoaded = frames > 0
+                trackGeneration++
                 resetDspState()
             }
+            closeQuietlyAndDelete(oldChannelsToClose, oldFilesToDelete)
+        }
+
+        fun attachThreeStemFiles(
+            vocFile: File,
+            drmFile: File,
+            hrmFile: File,
+            frames: Int,
+            expectedGeneration: Long
+        ): Boolean {
+            if (frames <= 0 || !vocFile.exists() || !drmFile.exists() || !hrmFile.exists()) return false
+            val byteCount = frames.toLong() * 4L
+            var vRaf: RandomAccessFile? = null
+            var dRaf: RandomAccessFile? = null
+            var hRaf: RandomAccessFile? = null
+            var vCh: FileChannel? = null
+            var dCh: FileChannel? = null
+            var hCh: FileChannel? = null
+            return try {
+                vRaf = RandomAccessFile(vocFile, "r")
+                dRaf = RandomAccessFile(drmFile, "r")
+                hRaf = RandomAccessFile(hrmFile, "r")
+                vCh = vRaf.channel
+                dCh = dRaf.channel
+                hCh = hRaf.channel
+                val vBuf = vCh.map(FileChannel.MapMode.READ_ONLY, 0L, byteCount).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                val dBuf = dCh.map(FileChannel.MapMode.READ_ONLY, 0L, byteCount).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                val hBuf = hCh.map(FileChannel.MapMode.READ_ONLY, 0L, byteCount).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+
+                var oldCloseables: List<java.io.Closeable?> = emptyList()
+                var oldFiles: List<File?> = emptyList()
+                var attached = false
+                synchronized(ioLock) {
+                    if (isLoaded && trackGeneration == expectedGeneration) {
+                        val (files, closeables) = detachThreeStemBackingLocked(
+                            keepVocFile = vocFile,
+                            keepDrmFile = drmFile,
+                            keepHrmFile = hrmFile
+                        )
+                        oldFiles = files
+                        oldCloseables = closeables
+                        stemVocRaf = vRaf
+                        stemDrmRaf = dRaf
+                        stemHrmRaf = hRaf
+                        stemVocChannel = vCh
+                        stemDrmChannel = dCh
+                        stemHrmChannel = hCh
+                        stemVocBuffer = vBuf
+                        stemDrmBuffer = dBuf
+                        stemHrmBuffer = hBuf
+                        stemVocFile = vocFile
+                        stemDrmFile = drmFile
+                        stemHrmFile = hrmFile
+                        testVocArray = null
+                        testDrmArray = null
+                        testHrmArray = null
+                        stemFrames = min(frames, totalFrames)
+                        hasNeuralThreeStems = stemFrames > 1
+                        attached = hasNeuralThreeStems
+                    }
+                }
+                if (attached) {
+                    closeQuietlyAndDelete(oldCloseables, oldFiles)
+                } else {
+                    closeQuietlyAndDelete(listOf(vCh, vRaf, dCh, dRaf, hCh, hRaf), emptyList())
+                }
+                attached
+            } catch (_: Throwable) {
+                closeQuietlyAndDelete(listOf(vCh, vRaf, dCh, dRaf, hCh, hRaf), emptyList())
+                false
+            }
+        }
+
+        fun getSourcePcmSnapshot(): Triple<File?, Int, Long> = synchronized(ioLock) {
+            Triple(cacheFile, totalFrames, trackGeneration)
         }
 
         fun attachTestPcmArray(
@@ -900,8 +1002,12 @@ class SongMixerBetaEngine(
             title: String,
             bpm: Float
         ) {
+            var oldFilesToDelete: List<File?> = emptyList()
+            var oldChannelsToClose: List<java.io.Closeable?> = emptyList()
             synchronized(ioLock) {
-                releaseBackingLocked(deleteFile = true)
+                val (files, closeables) = detachBackingLocked()
+                oldFilesToDelete = files
+                oldChannelsToClose = closeables
                 testPcmArray = interleavedStereo
                 mappedShortBuffer = null
                 totalFrames = interleavedStereo.size / 2
@@ -917,34 +1023,164 @@ class SongMixerBetaEngine(
                 isPlaying = false
                 isLoading = false
                 isLoaded = totalFrames > 0
+                trackGeneration++
                 resetDspState()
             }
+            closeQuietlyAndDelete(oldChannelsToClose, oldFilesToDelete)
+        }
+
+        fun attachTestThreeStemArrays(
+            vocInterleaved: ShortArray,
+            drmInterleaved: ShortArray,
+            hrmInterleaved: ShortArray,
+            title: String,
+            bpm: Float
+        ) {
+            val frames = min(vocInterleaved.size, min(drmInterleaved.size, hrmInterleaved.size)) / 2
+            val mixInterleaved = ShortArray(frames * 2) { idx ->
+                val sum = vocInterleaved[idx].toInt() + drmInterleaved[idx].toInt() + hrmInterleaved[idx].toInt()
+                sum.coerceIn(-32768, 32767).toShort()
+            }
+            var oldFilesToDelete: List<File?> = emptyList()
+            var oldChannelsToClose: List<java.io.Closeable?> = emptyList()
+            synchronized(ioLock) {
+                val (files, closeables) = detachBackingLocked()
+                oldFilesToDelete = files
+                oldChannelsToClose = closeables
+                testPcmArray = mixInterleaved
+                testVocArray = vocInterleaved
+                testDrmArray = drmInterleaved
+                testHrmArray = hrmInterleaved
+                mappedShortBuffer = null
+                totalFrames = frames
+                stemFrames = frames
+                hasNeuralThreeStems = frames > 1
+                playheadFrame = 0.0
+                trackTitle = title
+                detectedBpm = sanitizeFinite(bpm, 120f).coerceIn(65f, 185f)
+                tempoPercent = 0f
+                isSynced = false
+                activeLoopBeats = 0
+                loopStartFrame = 0.0
+                loopEndFrame = 0.0
+                for (i in 0 until 4) hotCuesMs[i] = -1L
+                isPlaying = false
+                isLoading = false
+                isLoaded = frames > 0
+                trackGeneration++
+                resetDspState()
+            }
+            closeQuietlyAndDelete(oldChannelsToClose, oldFilesToDelete)
         }
 
         fun releaseBacking(deleteFile: Boolean = true) {
+            var oldFilesToDelete: List<File?> = emptyList()
+            var oldChannelsToClose: List<java.io.Closeable?> = emptyList()
             synchronized(ioLock) {
-                releaseBackingLocked(deleteFile)
+                val (files, closeables) = detachBackingLocked()
+                oldFilesToDelete = if (deleteFile) files else emptyList()
+                oldChannelsToClose = closeables
                 isPlaying = false
                 isLoaded = false
                 isLoading = false
+                isOnlineSource = false
                 totalFrames = 0
                 playheadFrame = 0.0
                 peakLevel = 0f
                 trackTitle = ""
+                detectedBpm = 120.0f
+                tempoPercent = 0.0f
+                pitchBendPercent = 0.0f
+                vinylBrakeActive = false
+                brakeSpeedFactor = 1.0f
+                isSynced = false
+                activeLoopBeats = 0
+                loopStartFrame = 0.0
+                loopEndFrame = 0.0
+                for (i in 0 until 4) hotCuesMs[i] = -1L
+                drumsGain = 1.0f
+                harmonicsGain = 1.0f
+                vocalsGain = 1.0f
+                drumsMuted = false
+                harmonicsMuted = false
+                vocalsMuted = false
+                drumsSolo = false
+                harmonicsSolo = false
+                vocalsSolo = false
+                eqLowGain = 1.0f
+                eqMidGain = 1.0f
+                eqHighGain = 1.0f
+                filterPosition = 0.0f
+                trackGeneration++
+                resetDspState()
             }
+            closeQuietlyAndDelete(oldChannelsToClose, oldFilesToDelete)
         }
 
-        private fun releaseBackingLocked(deleteFile: Boolean) {
+        private fun detachBackingLocked(): Pair<List<File?>, List<java.io.Closeable?>> {
+            val (stemFiles, stemCloseables) = detachThreeStemBackingLocked()
+            val files = ArrayList<File?>(4).apply {
+                add(cacheFile)
+                addAll(stemFiles)
+            }
+            val closeables = ArrayList<java.io.Closeable?>(8).apply {
+                add(mappedChannel)
+                add(mappedRaf)
+                addAll(stemCloseables)
+            }
             mappedShortBuffer = null
             testPcmArray = null
-            runCatching { mappedChannel?.close() }
-            runCatching { mappedRaf?.close() }
             mappedChannel = null
             mappedRaf = null
-            if (deleteFile) {
-                runCatching { cacheFile?.delete() }
-            }
             cacheFile = null
+            return files to closeables
+        }
+
+        private fun detachThreeStemBackingLocked(
+            keepVocFile: File? = null,
+            keepDrmFile: File? = null,
+            keepHrmFile: File? = null
+        ): Pair<List<File?>, List<java.io.Closeable?>> {
+            hasNeuralThreeStems = false
+            stemFrames = 0
+            stemVocBuffer = null
+            stemDrmBuffer = null
+            stemHrmBuffer = null
+            testVocArray = null
+            testDrmArray = null
+            testHrmArray = null
+            val closeables = listOf<java.io.Closeable?>(
+                stemVocChannel, stemVocRaf,
+                stemDrmChannel, stemDrmRaf,
+                stemHrmChannel, stemHrmRaf
+            )
+            val files = listOf<File?>(
+                stemVocFile?.takeIf { it != keepVocFile },
+                stemDrmFile?.takeIf { it != keepDrmFile },
+                stemHrmFile?.takeIf { it != keepHrmFile }
+            )
+            stemVocChannel = null
+            stemDrmChannel = null
+            stemHrmChannel = null
+            stemVocRaf = null
+            stemDrmRaf = null
+            stemHrmRaf = null
+            stemVocFile = null
+            stemDrmFile = null
+            stemHrmFile = null
+            return files to closeables
+        }
+
+        private fun closeQuietlyAndDelete(
+            closeables: List<java.io.Closeable?>,
+            files: List<File?>
+        ) {
+            for (c in closeables) {
+                if (c != null) runCatching { c.close() }
+            }
+            for (f in files) {
+                if (f != null) runCatching { f.delete() }
+            }
         }
 
         /**
@@ -964,6 +1200,62 @@ class SongMixerBetaEngine(
             if (arr != null) return arr[idx] * INV_SHORT_MAX
             val buf = mappedShortBuffer ?: return 0f
             return buf.get(idx) * INV_SHORT_MAX
+        }
+
+        fun readStemSampleL(slot: StemSlot, frameIndex: Int, maxFrames: Int): Float {
+            val idx = frameIndex.coerceIn(0, maxFrames - 1) shl 1
+            val arr = when (slot) {
+                StemSlot.VOCALS -> testVocArray
+                StemSlot.DRUMS -> testDrmArray
+                StemSlot.HARMONICS -> testHrmArray
+            }
+            if (arr != null) return arr[idx] * INV_SHORT_MAX
+            val buf = when (slot) {
+                StemSlot.VOCALS -> stemVocBuffer
+                StemSlot.DRUMS -> stemDrmBuffer
+                StemSlot.HARMONICS -> stemHrmBuffer
+            } ?: return 0f
+            return buf.get(idx) * INV_SHORT_MAX
+        }
+
+        fun readStemSampleR(slot: StemSlot, frameIndex: Int, maxFrames: Int): Float {
+            val idx = (frameIndex.coerceIn(0, maxFrames - 1) shl 1) + 1
+            val arr = when (slot) {
+                StemSlot.VOCALS -> testVocArray
+                StemSlot.DRUMS -> testDrmArray
+                StemSlot.HARMONICS -> testHrmArray
+            }
+            if (arr != null) return arr[idx] * INV_SHORT_MAX
+            val buf = when (slot) {
+                StemSlot.VOCALS -> stemVocBuffer
+                StemSlot.DRUMS -> stemDrmBuffer
+                StemSlot.HARMONICS -> stemHrmBuffer
+            } ?: return 0f
+            return buf.get(idx) * INV_SHORT_MAX
+        }
+
+        fun readInterpolatedStemL(slot: StemSlot, i0: Int, frac: Float, maxFrames: Int): Float {
+            val s0 = readStemSampleL(slot, i0, maxFrames)
+            val s1 = readStemSampleL(slot, i0 + 1, maxFrames)
+            return if (i0 > 0 && i0 + 2 < maxFrames) {
+                val sm1 = readStemSampleL(slot, i0 - 1, maxFrames)
+                val s2 = readStemSampleL(slot, i0 + 2, maxFrames)
+                cubicHermite(sm1, s0, s1, s2, frac)
+            } else {
+                s0 + (s1 - s0) * frac
+            }
+        }
+
+        fun readInterpolatedStemR(slot: StemSlot, i0: Int, frac: Float, maxFrames: Int): Float {
+            val s0 = readStemSampleR(slot, i0, maxFrames)
+            val s1 = readStemSampleR(slot, i0 + 1, maxFrames)
+            return if (i0 > 0 && i0 + 2 < maxFrames) {
+                val sm1 = readStemSampleR(slot, i0 - 1, maxFrames)
+                val s2 = readStemSampleR(slot, i0 + 2, maxFrames)
+                cubicHermite(sm1, s0, s1, s2, frac)
+            } else {
+                s0 + (s1 - s0) * frac
+            }
         }
 
         fun toUiState(): DeckUiState = DeckUiState(
@@ -1002,7 +1294,8 @@ class SongMixerBetaEngine(
                 hotCuesMs[3].takeIf { it >= 0L }
             ),
             activeLoopBeats = activeLoopBeats.takeIf { it > 0 },
-            peakLevel = peakLevel
+            peakLevel = peakLevel,
+            neuralStemsReady = hasNeuralThreeStems
         )
     }
 
@@ -1040,11 +1333,12 @@ class SongMixerBetaEngine(
     }
 
     private fun pruneStaleCacheFiles() {
+        NeuralStemSeparator.wipeAllMixerTempCacheFiles(cacheDir?.parentFile ?: cacheDir)
         val dir = cacheDir ?: return
         if (!dir.exists() || !dir.isDirectory) return
         runCatching {
             dir.listFiles()?.forEach { file ->
-                if (file.isFile && file.name.startsWith("mixer_") && file.name.endsWith(".pcm")) {
+                if (file.isFile && (file.name.startsWith("mixer_") || file.name.startsWith("deck_")) && file.name.endsWith(".pcm")) {
                     runCatching { file.delete() }
                 }
             }
@@ -1410,6 +1704,44 @@ class SongMixerBetaEngine(
         val resolvedBpm = bpm ?: estimateBpmFromStereoPcm(interleavedStereo)
         channelFor(deck).attachTestPcmArray(interleavedStereo, title, resolvedBpm)
     }
+
+    /**
+     * Loads 3 lockstep in-memory stem PCM buffers (`VOC`, `DRM`, `HRM`) for deterministic unit tests.
+     */
+    fun loadTestThreeStemsPcm(
+        deck: MixerDeckId,
+        vocInterleaved: ShortArray,
+        drmInterleaved: ShortArray,
+        hrmInterleaved: ShortArray,
+        title: String = "Neural 3-Stem Track",
+        bpm: Float = 124.0f
+    ) {
+        channelFor(deck).attachTestThreeStemArrays(
+            vocInterleaved = vocInterleaved,
+            drmInterleaved = drmInterleaved,
+            hrmInterleaved = hrmInterleaved,
+            title = title,
+            bpm = bpm
+        )
+    }
+
+    internal fun getDeckSourcePcmSnapshot(deck: MixerDeckId): Triple<File?, Int, Long> =
+        channelFor(deck).getSourcePcmSnapshot()
+
+    fun attachNeuralThreeStems(
+        deck: MixerDeckId,
+        vocFile: File,
+        drmFile: File,
+        hrmFile: File,
+        frames: Int,
+        expectedGeneration: Long
+    ): Boolean = channelFor(deck).attachThreeStemFiles(
+        vocFile = vocFile,
+        drmFile = drmFile,
+        hrmFile = hrmFile,
+        frames = frames,
+        expectedGeneration = expectedGeneration
+    )
 
     // --- Transport, Cue, Loop, Stem, EQ, Filter & Crossfader Controls ---
 
@@ -1779,207 +2111,260 @@ class SongMixerBetaEngine(
         val dstRestL = ch.blockRestL
         val dstRestR = ch.blockRestR
 
-        val canPlay = ch.isLoaded && ch.isPlaying && ch.totalFrames > 1 &&
-            (ch.testPcmArray != null || ch.mappedShortBuffer != null)
+        synchronized(ch.ioLock) {
+            val canPlay = ch.isLoaded && ch.isPlaying && ch.totalFrames > 1 &&
+                (ch.testPcmArray != null || ch.mappedShortBuffer != null)
 
-        if (!canPlay) {
-            for (i in 0 until frames) {
-                dstLowL[i] = 0f
-                dstLowR[i] = 0f
-                dstRestL[i] = 0f
-                dstRestR[i] = 0f
-            }
-            ch.peakLevel = 0f
-            return
-        }
-
-        val total = ch.totalFrames
-        val blockDtSec = frames.toFloat() / OUTPUT_SAMPLE_RATE.toFloat()
-        val brakeFactor = stepVinylBrakeFactor(
-            currentFactor = ch.brakeSpeedFactor,
-            isBraking = ch.vinylBrakeActive,
-            isPlaying = ch.isPlaying,
-            dtSec = blockDtSec
-        )
-        ch.brakeSpeedFactor = brakeFactor
-        val totalPitchPct = sanitizeFinite(ch.tempoPercent, 0f).coerceIn(-MAX_TEMPO_PERCENT, MAX_TEMPO_PERCENT) +
-            sanitizeFinite(ch.pitchBendPercent, 0f).coerceIn(-MAX_PITCH_BEND_PERCENT, MAX_PITCH_BEND_PERCENT)
-        val rate = ((1.0 + totalPitchPct / 100.0) * brakeFactor.toDouble()).coerceIn(0.0, 1.35)
-        val loopActive = ch.activeLoopBeats > 0 && ch.loopEndFrame > ch.loopStartFrame + 256.0
-        val loopStart = ch.loopStartFrame
-        val loopEnd = ch.loopEndFrame
-        val loopSpan = loopEnd - loopStart
-
-        val stemMode = ch.controlMode == DeckControlMode.STEMS
-        val targetDrums = ch.effectiveStemGain(StemSlot.DRUMS)
-        val targetHarm = ch.effectiveStemGain(StemSlot.HARMONICS)
-        val targetVocals = ch.effectiveStemGain(StemSlot.VOCALS)
-        val muteFxOn = ch.muteFxEchoEnabled
-
-        val eqLow = sanitizeFinite(ch.eqLowGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
-        val eqMid = sanitizeFinite(ch.eqMidGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
-        val eqHigh = sanitizeFinite(ch.eqHighGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
-
-        val sweepActive = ch.updateSweepFilterIfNeeded()
-        val lowSplit = ch.lowSplitFilter
-        val highSplit = ch.highSplitFilter
-        val sweep = ch.sweepFilter
-        val stft = ch.stftSeparator
-        val echoL = ch.echoBufferL
-        val echoR = ch.echoBufferR
-
-        var pos = ch.playheadFrame
-        var fEnv = ch.fastEnv
-        var sEnv = ch.slowEnv
-        var smD = ch.smoothDrumsGain
-        var smH = ch.smoothHarmonicsGain
-        var smV = ch.smoothVocalsGain
-        var echoIdx = ch.echoWriteIdx
-        var echoEnergy = ch.echoTailEnergy
-        var deckPeak = 0f
-
-        for (i in 0 until frames) {
-            if (loopActive && pos >= loopEnd) {
-                pos = loopStart + ((pos - loopStart) % loopSpan)
-            }
-            if (pos >= total - 1) {
-                ch.isPlaying = false
-                for (rem in i until frames) {
-                    dstLowL[rem] = 0f
-                    dstLowR[rem] = 0f
-                    dstRestL[rem] = 0f
-                    dstRestR[rem] = 0f
+            if (!canPlay) {
+                for (i in 0 until frames) {
+                    dstLowL[i] = 0f
+                    dstLowR[i] = 0f
+                    dstRestL[i] = 0f
+                    dstRestR[i] = 0f
                 }
-                break
+                ch.peakLevel = 0f
+                return
             }
 
-            val i0 = pos.toInt()
-            val frac = (pos - i0).toFloat()
-            val s0L = ch.readSampleL(i0)
-            val s1L = ch.readSampleL(i0 + 1)
-            val s0R = ch.readSampleR(i0)
-            val s1R = ch.readSampleR(i0 + 1)
+            val total = ch.totalFrames
+            val blockDtSec = frames.toFloat() / OUTPUT_SAMPLE_RATE.toFloat()
+            val brakeFactor = stepVinylBrakeFactor(
+                currentFactor = ch.brakeSpeedFactor,
+                isBraking = ch.vinylBrakeActive,
+                isPlaying = ch.isPlaying,
+                dtSec = blockDtSec
+            )
+            ch.brakeSpeedFactor = brakeFactor
+            val totalPitchPct = sanitizeFinite(ch.tempoPercent, 0f).coerceIn(-MAX_TEMPO_PERCENT, MAX_TEMPO_PERCENT) +
+                sanitizeFinite(ch.pitchBendPercent, 0f).coerceIn(-MAX_PITCH_BEND_PERCENT, MAX_PITCH_BEND_PERCENT)
+            val rate = ((1.0 + totalPitchPct / 100.0) * brakeFactor.toDouble()).coerceIn(0.0, 1.35)
+            val loopActive = ch.activeLoopBeats > 0 && ch.loopEndFrame > ch.loopStartFrame + 256.0
+            val loopStart = ch.loopStartFrame
+            val loopEnd = ch.loopEndFrame
+            val loopSpan = loopEnd - loopStart
 
-            // Smooth 4-point cubic Hermite interpolation when interior frames are available
-            val inL: Float
-            val inR: Float
-            if (i0 > 0 && i0 + 2 < total) {
-                val sm1L = ch.readSampleL(i0 - 1)
-                val s2L = ch.readSampleL(i0 + 2)
-                val sm1R = ch.readSampleR(i0 - 1)
-                val s2R = ch.readSampleR(i0 + 2)
-                inL = cubicHermite(sm1L, s0L, s1L, s2L, frac)
-                inR = cubicHermite(sm1R, s0R, s1R, s2R, frac)
-            } else {
-                inL = s0L + (s1L - s0L) * frac
-                inR = s0R + (s1R - s0R) * frac
-            }
-            pos += rate
+            val stemMode = ch.controlMode == DeckControlMode.STEMS
+            val useLockstepThreeStems = stemMode && ch.hasNeuralThreeStems && ch.stemFrames > 1
+            val stemMaxFrames = ch.stemFrames
+            val targetDrums = ch.effectiveStemGain(StemSlot.DRUMS)
+            val targetHarm = ch.effectiveStemGain(StemSlot.HARMONICS)
+            val targetVocals = ch.effectiveStemGain(StemSlot.VOCALS)
+            val muteFxOn = ch.muteFxEchoEnabled
 
-            var outLowL: Float
-            var outLowR: Float
-            var outRestL: Float
-            var outRestR: Float
+            val eqLow = sanitizeFinite(ch.eqLowGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
+            val eqMid = sanitizeFinite(ch.eqMidGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
+            val eqHigh = sanitizeFinite(ch.eqHighGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
 
-            if (stemMode) {
-                // Smooth stem gain transitions (prevents clicks on mute/solo)
-                val prevD = smD
-                val prevH = smH
-                val prevV = smV
-                smD += (targetDrums - smD) * GAIN_SMOOTH_COEFF
-                smH += (targetHarm - smH) * GAIN_SMOOTH_COEFF
-                smV += (targetVocals - smV) * GAIN_SMOOTH_COEFF
+            val sweepActive = ch.updateSweepFilterIfNeeded()
+            val lowSplit = ch.lowSplitFilter
+            val highSplit = ch.highSplitFilter
+            val sweep = ch.sweepFilter
+            val stft = ch.stftSeparator
+            val echoL = ch.echoBufferL
+            val echoR = ch.echoBufferR
 
-                val dropD = (prevD - targetDrums).coerceAtLeast(0f)
-                val dropH = (prevH - targetHarm).coerceAtLeast(0f)
-                val dropV = (prevV - targetVocals).coerceAtLeast(0f)
+            var pos = ch.playheadFrame
+            val fEnv = ch.fastEnv
+            val sEnv = ch.slowEnv
+            var smD = ch.smoothDrumsGain
+            var smH = ch.smoothHarmonicsGain
+            var smV = ch.smoothVocalsGain
+            var echoIdx = ch.echoWriteIdx
+            var echoEnergy = ch.echoTailEnergy
+            var deckPeak = 0f
 
-                stft.processSampleZeroAlloc(
-                    inL = inL,
-                    inR = inR,
-                    gainDrums = smD,
-                    gainHarmonics = smH,
-                    gainVocals = smV,
-                    muteFxEnabled = muteFxOn,
-                    dropDrums = dropD,
-                    dropHarmonics = dropH,
-                    dropVocals = dropV
-                )
-                val stemOutL = stft.outSampleL
-                val stemOutR = stft.outSampleR
+            for (i in 0 until frames) {
+                if (loopActive && pos >= loopEnd) {
+                    pos = loopStart + ((pos - loopStart) % loopSpan)
+                }
+                if (pos >= total - 1) {
+                    ch.isPlaying = false
+                    for (rem in i until frames) {
+                        dstLowL[rem] = 0f
+                        dstLowR[rem] = 0f
+                        dstRestL[rem] = 0f
+                        dstRestR[rem] = 0f
+                    }
+                    break
+                }
 
-                // Split STFT stem mix at 240 Hz for Bass-Swap crossfader compatibility
-                outLowL = lowSplit.processLeft(stemOutL)
-                outLowR = lowSplit.processRight(stemOutR)
-                outRestL = stemOutL - outLowL
-                outRestR = stemOutR - outLowR
+                val i0 = pos.toInt()
+                val frac = (pos - i0).toFloat()
+                pos += rate
 
-                // Smooth Mute FX echo tail when a stem is actively muting downward
-                if (muteFxOn) {
-                    val muteSendL = stft.outEchoSampleL
-                    val muteSendR = stft.outEchoSampleR
-                    val delayedL = echoL[echoIdx]
-                    val delayedR = echoR[echoIdx]
-                    val nextEchoL = muteSendL + delayedL * MUTE_FX_FEEDBACK
-                    val nextEchoR = muteSendR + delayedR * MUTE_FX_FEEDBACK
-                    echoL[echoIdx] = if (abs(nextEchoL) < 1e-6f) 0f else nextEchoL
-                    echoR[echoIdx] = if (abs(nextEchoR) < 1e-6f) 0f else nextEchoR
-                    echoIdx++
-                    if (echoIdx >= ECHO_DELAY_FRAMES) echoIdx = 0
-                    if (abs(delayedL) > 1e-5f || abs(delayedR) > 1e-5f) {
-                        outRestL += delayedL * 0.48f
-                        outRestR += delayedR * 0.48f
-                        echoEnergy = max(echoEnergy * 0.999f, abs(delayedL) + abs(delayedR))
+                var outLowL: Float
+                var outLowR: Float
+                var outRestL: Float
+                var outRestR: Float
+
+                if (useLockstepThreeStems) {
+                    // Neural AI 3-Stem Lockstep Streaming (0-byte heap allocation)
+                    val prevD = smD
+                    val prevH = smH
+                    val prevV = smV
+                    smD += (targetDrums - smD) * GAIN_SMOOTH_COEFF
+                    smH += (targetHarm - smH) * GAIN_SMOOTH_COEFF
+                    smV += (targetVocals - smV) * GAIN_SMOOTH_COEFF
+
+                    val stemIdx = if (i0 < stemMaxFrames) i0 else stemMaxFrames - 1
+                    val vocL = ch.readInterpolatedStemL(StemSlot.VOCALS, stemIdx, frac, stemMaxFrames)
+                    val vocR = ch.readInterpolatedStemR(StemSlot.VOCALS, stemIdx, frac, stemMaxFrames)
+                    val drmL = ch.readInterpolatedStemL(StemSlot.DRUMS, stemIdx, frac, stemMaxFrames)
+                    val drmR = ch.readInterpolatedStemR(StemSlot.DRUMS, stemIdx, frac, stemMaxFrames)
+                    val hrmL = ch.readInterpolatedStemL(StemSlot.HARMONICS, stemIdx, frac, stemMaxFrames)
+                    val hrmR = ch.readInterpolatedStemR(StemSlot.HARMONICS, stemIdx, frac, stemMaxFrames)
+
+                    val stemOutL = drmL * smD + hrmL * smH + vocL * smV
+                    val stemOutR = drmR * smD + hrmR * smH + vocR * smV
+
+                    outLowL = lowSplit.processLeft(stemOutL)
+                    outLowR = lowSplit.processRight(stemOutR)
+                    outRestL = stemOutL - outLowL
+                    outRestR = stemOutR - outLowR
+
+                    if (muteFxOn) {
+                        val dropD = (prevD - targetDrums).coerceIn(0f, 0.6f)
+                        val dropH = (prevH - targetHarm).coerceIn(0f, 0.6f)
+                        val dropV = (prevV - targetVocals).coerceIn(0f, 0.6f)
+                        val muteSendL = drmL * dropD + hrmL * dropH + vocL * dropV
+                        val muteSendR = drmR * dropD + hrmR * dropH + vocR * dropV
+                        val delayedL = echoL[echoIdx]
+                        val delayedR = echoR[echoIdx]
+                        val nextEchoL = muteSendL + delayedL * MUTE_FX_FEEDBACK
+                        val nextEchoR = muteSendR + delayedR * MUTE_FX_FEEDBACK
+                        echoL[echoIdx] = if (abs(nextEchoL) < 1e-6f) 0f else nextEchoL
+                        echoR[echoIdx] = if (abs(nextEchoR) < 1e-6f) 0f else nextEchoR
+                        echoIdx++
+                        if (echoIdx >= ECHO_DELAY_FRAMES) echoIdx = 0
+                        if (abs(delayedL) > 1e-5f || abs(delayedR) > 1e-5f) {
+                            outRestL += delayedL * 0.48f
+                            outRestR += delayedR * 0.48f
+                            echoEnergy = max(echoEnergy * 0.999f, abs(delayedL) + abs(delayedR))
+                        } else {
+                            echoEnergy *= 0.995f
+                        }
+                    }
+                } else {
+                    val s0L = ch.readSampleL(i0)
+                    val s1L = ch.readSampleL(i0 + 1)
+                    val s0R = ch.readSampleR(i0)
+                    val s1R = ch.readSampleR(i0 + 1)
+
+                    // Smooth 4-point cubic Hermite interpolation when interior frames are available
+                    val inL: Float
+                    val inR: Float
+                    if (i0 > 0 && i0 + 2 < total) {
+                        val sm1L = ch.readSampleL(i0 - 1)
+                        val s2L = ch.readSampleL(i0 + 2)
+                        val sm1R = ch.readSampleR(i0 - 1)
+                        val s2R = ch.readSampleR(i0 + 2)
+                        inL = cubicHermite(sm1L, s0L, s1L, s2L, frac)
+                        inR = cubicHermite(sm1R, s0R, s1R, s2R, frac)
                     } else {
-                        echoEnergy *= 0.995f
+                        inL = s0L + (s1L - s0L) * frac
+                        inR = s0R + (s1R - s0R) * frac
+                    }
+
+                    if (stemMode) {
+                        // Built-in STFT Fallback (used offline before Neural AI model is downloaded)
+                        val prevD = smD
+                        val prevH = smH
+                        val prevV = smV
+                        smD += (targetDrums - smD) * GAIN_SMOOTH_COEFF
+                        smH += (targetHarm - smH) * GAIN_SMOOTH_COEFF
+                        smV += (targetVocals - smV) * GAIN_SMOOTH_COEFF
+
+                        val dropD = (prevD - targetDrums).coerceAtLeast(0f)
+                        val dropH = (prevH - targetHarm).coerceAtLeast(0f)
+                        val dropV = (prevV - targetVocals).coerceAtLeast(0f)
+
+                        stft.processSampleZeroAlloc(
+                            inL = inL,
+                            inR = inR,
+                            gainDrums = smD,
+                            gainHarmonics = smH,
+                            gainVocals = smV,
+                            muteFxEnabled = muteFxOn,
+                            dropDrums = dropD,
+                            dropHarmonics = dropH,
+                            dropVocals = dropV
+                        )
+                        val stemOutL = stft.outSampleL
+                        val stemOutR = stft.outSampleR
+
+                        // Split STFT stem mix at 240 Hz for Bass-Swap crossfader compatibility
+                        outLowL = lowSplit.processLeft(stemOutL)
+                        outLowR = lowSplit.processRight(stemOutR)
+                        outRestL = stemOutL - outLowL
+                        outRestR = stemOutR - outLowR
+
+                        if (muteFxOn) {
+                            val muteSendL = stft.outEchoSampleL
+                            val muteSendR = stft.outEchoSampleR
+                            val delayedL = echoL[echoIdx]
+                            val delayedR = echoR[echoIdx]
+                            val nextEchoL = muteSendL + delayedL * MUTE_FX_FEEDBACK
+                            val nextEchoR = muteSendR + delayedR * MUTE_FX_FEEDBACK
+                            echoL[echoIdx] = if (abs(nextEchoL) < 1e-6f) 0f else nextEchoL
+                            echoR[echoIdx] = if (abs(nextEchoR) < 1e-6f) 0f else nextEchoR
+                            echoIdx++
+                            if (echoIdx >= ECHO_DELAY_FRAMES) echoIdx = 0
+                            if (abs(delayedL) > 1e-5f || abs(delayedR) > 1e-5f) {
+                                outRestL += delayedL * 0.48f
+                                outRestR += delayedR * 0.48f
+                                echoEnergy = max(echoEnergy * 0.999f, abs(delayedL) + abs(delayedR))
+                            } else {
+                                echoEnergy *= 0.995f
+                            }
+                        }
+                    } else {
+                        // Classic 3-Band DJ EQ mode (Low / Mid / High kill & boost)
+                        val lowL = lowSplit.processLeft(inL)
+                        val lowR = lowSplit.processRight(inR)
+                        val highL = highSplit.processLeft(inL)
+                        val highR = highSplit.processRight(inR)
+                        val midL = inL - lowL - highL
+                        val midR = inR - lowR - highR
+
+                        outLowL = lowL * eqLow
+                        outLowR = lowR * eqLow
+                        outRestL = midL * eqMid + highL * eqHigh
+                        outRestR = midR * eqMid + highR * eqHigh
                     }
                 }
-            } else {
-                // Classic 3-Band DJ EQ mode (Low / Mid / High kill & boost)
-                val lowL = lowSplit.processLeft(inL)
-                val lowR = lowSplit.processRight(inR)
-                val highL = highSplit.processLeft(inL)
-                val highR = highSplit.processRight(inR)
-                val midL = inL - lowL - highL
-                val midR = inR - lowR - highR
 
-                outLowL = lowL * eqLow
-                outLowR = lowR * eqLow
-                outRestL = midL * eqMid + highL * eqHigh
-                outRestR = midR * eqMid + highR * eqHigh
+                if (sweepActive) {
+                    val combinedL = outLowL + outRestL
+                    val combinedR = outLowR + outRestR
+                    val filtL = sweep.processLeft(combinedL)
+                    val filtR = sweep.processRight(combinedR)
+                    // Preserve low/rest ratio safely when filter is active
+                    val lowShare = if (ch.filterPosition > 0.15f) 0.15f else 0.50f
+                    outLowL = filtL * lowShare
+                    outLowR = filtR * lowShare
+                    outRestL = filtL * (1f - lowShare)
+                    outRestR = filtR * (1f - lowShare)
+                }
+
+                dstLowL[i] = outLowL
+                dstLowR[i] = outLowR
+                dstRestL[i] = outRestL
+                dstRestR[i] = outRestR
+
+                val samplePeak = max(abs(outLowL + outRestL), abs(outLowR + outRestR))
+                if (samplePeak > deckPeak) deckPeak = samplePeak
             }
 
-            if (sweepActive) {
-                val combinedL = outLowL + outRestL
-                val combinedR = outLowR + outRestR
-                val filtL = sweep.processLeft(combinedL)
-                val filtR = sweep.processRight(combinedR)
-                // Preserve low/rest ratio safely when filter is active
-                val lowShare = if (ch.filterPosition > 0.15f) 0.15f else 0.50f
-                outLowL = filtL * lowShare
-                outLowR = filtR * lowShare
-                outRestL = filtL * (1f - lowShare)
-                outRestR = filtR * (1f - lowShare)
-            }
-
-            dstLowL[i] = outLowL
-            dstLowR[i] = outLowR
-            dstRestL[i] = outRestL
-            dstRestR[i] = outRestR
-
-            val samplePeak = max(abs(outLowL + outRestL), abs(outLowR + outRestR))
-            if (samplePeak > deckPeak) deckPeak = samplePeak
+            ch.playheadFrame = pos
+            ch.fastEnv = fEnv
+            ch.slowEnv = sEnv
+            ch.smoothDrumsGain = smD
+            ch.smoothHarmonicsGain = smH
+            ch.smoothVocalsGain = smV
+            ch.echoWriteIdx = echoIdx
+            ch.echoTailEnergy = echoEnergy
+            ch.peakLevel = deckPeak.coerceIn(0f, 1f)
         }
-
-        ch.playheadFrame = pos
-        ch.fastEnv = fEnv
-        ch.slowEnv = sEnv
-        ch.smoothDrumsGain = smD
-        ch.smoothHarmonicsGain = smH
-        ch.smoothVocalsGain = smV
-        ch.echoWriteIdx = echoIdx
-        ch.echoTailEnergy = echoEnergy
-        ch.peakLevel = deckPeak.coerceIn(0f, 1f)
     }
 
     // --- AudioTrack Playback Thread Management ---
@@ -2099,21 +2484,38 @@ class SongMixerBetaEngine(
         stopAudioPlaybackLoop()
         deckA.releaseBacking(deleteFile = true)
         deckB.releaseBacking(deleteFile = true)
-        cleanupStaleTempAudioCacheFiles()
+        cleanupStaleTempAudioCacheFiles(extraCacheRoot = null)
     }
 
-    private fun cleanupStaleTempAudioCacheFiles() {
-        val appCacheDir = cacheDir?.parentFile ?: return
-        runCatching {
-            appCacheDir.listFiles()?.forEach { file ->
-                if (!file.isFile) return@forEach
-                val name = file.name.lowercase(java.util.Locale.US)
-                if (name.startsWith("mixer_deck_") &&
-                    (name.endsWith(".m4a") || name.endsWith(".webm") || name.endsWith(".tmp"))
-                ) {
-                    runCatching { file.delete() }
-                }
-            }
+    /**
+     * Complete memory & cache wipe triggered when exiting Song Mixer (Beta):
+     * - Stops and releases `AudioTrack`, render thread, and both decks.
+     * - Unmaps and deletes all decoded deck PCM and 3-stem PCM files (`deck_a_*.pcm`,
+     *   `deck_b_*.pcm`, `mixer_deck_*`, `mixer_*.pcm`) from [cacheDir] and [extraCacheRoot].
+     * - Resets crossfader, automix, peak meters, and status state back to neutral.
+     */
+    fun releaseAndWipeAllMemory(extraCacheRoot: File? = null) {
+        deckA.isPlaying = false
+        deckB.isPlaying = false
+        automixEnabled = false
+        isAutomixing = false
+        automixTargetDeck = null
+        automixProgress = 0.0f
+        automixElapsedMs = 0.0f
+        crossfader = 0.0f
+        masterPeakLevel = 0.0f
+        duckGain = 1.0f
+        statusMessage = null
+        stopAudioPlaybackLoop()
+        deckA.releaseBacking(deleteFile = true)
+        deckB.releaseBacking(deleteFile = true)
+        cleanupStaleTempAudioCacheFiles(extraCacheRoot = extraCacheRoot)
+    }
+
+    private fun cleanupStaleTempAudioCacheFiles(extraCacheRoot: File? = null) {
+        NeuralStemSeparator.wipeAllMixerTempCacheFiles(cacheDir?.parentFile ?: cacheDir)
+        if (extraCacheRoot != null) {
+            NeuralStemSeparator.wipeAllMixerTempCacheFiles(extraCacheRoot)
         }
     }
 

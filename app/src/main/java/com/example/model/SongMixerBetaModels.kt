@@ -108,7 +108,11 @@ data class DeckUiState(
     val filterPosition: Float = 0.0f,
     val hotCuesMs: List<Long?> = listOf(null, null, null, null),
     val activeLoopBeats: Int? = null,
-    val peakLevel: Float = 0.0f
+    val peakLevel: Float = 0.0f,
+    val neuralStemsReady: Boolean = false,
+    val isSeparatingStems: Boolean = false,
+    val stemSeparationProgress: Float = 0.0f,
+    val stemSeparationLabel: String? = null
 ) {
     val effectiveBpm: Float
         get() = (detectedBpm * (1.0f + tempoPercent / 100.0f)).coerceIn(50f, 220f)
@@ -134,5 +138,9 @@ data class SongMixerBetaState(
     val isSearchingYouTube: Boolean = false,
     val resolvingYouTubeTrackId: String? = null,
     val youtubeError: String? = null,
-    val isOffline: Boolean = false
+    val isOffline: Boolean = false,
+    val neuralStemsEnabled: Boolean = true,
+    val isNeuralModelDownloaded: Boolean = false,
+    val isDownloadingNeuralModel: Boolean = false,
+    val neuralModelDownloadProgress: Float = 0.0f
 )
