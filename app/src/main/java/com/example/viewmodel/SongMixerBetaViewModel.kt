@@ -312,33 +312,27 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             var downloadedFile: File? = null
             var finished = false
             try {
-                val resolvedResult = YouTubeAudioSearchClient.resolveAudioStream(track.videoUrl)
-                val resolvedAudio = resolvedResult.getOrNull()
-                if (resolvedAudio == null) {
-                    val reason = resolvedResult.exceptionOrNull()?.message?.take(80) ?: "stream extraction failed"
-                    youtubeError = "Could not extract audio for \"${track.title}\": $reason"
-                    engine.setStatusMessage("YouTube extraction failed: $reason")
-                    return@launch
-                }
-
-                engine.setStatusMessage("Downloading \"${track.title}\" onto ${deck.label}...")
-                syncSnapshot()
-
-                val safeExt = if (resolvedAudio.extension == "webm") "webm" else "m4a"
-                val cacheTarget = withContext(Dispatchers.IO) {
+                val deckPrefix = "mixer_${deck.name.lowercase()}"
+                withContext(Dispatchers.IO) {
                     deleteDeckYouTubeCacheFiles(deck)
-                    File(app.cacheDir, "mixer_${deck.name.lowercase()}.$safeExt")
                 }
 
-                val downloadResult = YouTubeAudioSearchClient.downloadAudioToCacheFile(
-                    resolved = resolvedAudio,
-                    targetFile = cacheTarget
+                val downloadResult = YouTubeAudioSearchClient.resolveAndDownloadAudioToCacheFile(
+                    videoUrl = track.videoUrl,
+                    cacheDir = app.cacheDir,
+                    deckPrefix = deckPrefix,
+                    onPhaseChanged = { phase ->
+                        if (phase == "downloading") {
+                            engine.setStatusMessage("Downloading \"${track.title}\" onto ${deck.label}...")
+                            syncSnapshot()
+                        }
+                    }
                 )
                 downloadedFile = downloadResult.getOrNull()
                 if (downloadedFile == null) {
-                    val reason = downloadResult.exceptionOrNull()?.message?.take(80) ?: "download failed"
+                    val reason = downloadResult.exceptionOrNull()?.message?.take(96) ?: "download failed"
                     youtubeError = "Could not download audio for \"${track.title}\": $reason"
-                    engine.setStatusMessage("YouTube audio download failed: $reason")
+                    engine.setStatusMessage("YouTube audio load failed: $reason")
                     return@launch
                 }
 
