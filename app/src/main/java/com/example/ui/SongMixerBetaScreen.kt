@@ -78,9 +78,11 @@ import com.example.model.HybridMixerMode
 import com.example.model.LiveStemFocus
 import com.example.model.MixerDeckId
 import com.example.model.SongMixerBetaState
+import com.example.model.YouTubeSearchTab
 import com.example.ui.components.DeckTurntableDisc
 import com.example.ui.components.YouTubeSearchModalOverlay
 import com.example.ui.theme.LocalStudioColors
+import com.example.viewmodel.SongMixerBetaViewModel
 import java.util.Locale
 import kotlin.math.abs
 
@@ -141,7 +143,13 @@ fun SongMixerBetaScreen(
     onClearYouTubeSearch: () -> Unit = {},
     onLoadYouTubeTrack: (MixerDeckId, YouTubeAudioTrack, () -> Unit) -> Unit = { _, _, _ -> },
     onSetNeuralStemsEnabled: (Boolean) -> Unit = {},
-    onClearNeuralAiModel: () -> Unit = {}
+    onClearNeuralAiModel: () -> Unit = {},
+    onYouTubeSearchOpened: (() -> Unit)? = null,
+    onYouTubeSearchClosed: (() -> Unit)? = null,
+    onSelectYouTubeTab: ((YouTubeSearchTab) -> Unit)? = null,
+    onToggleSaveYouTubeTrack: ((YouTubeAudioTrack) -> Unit)? = null,
+    onTogglePreviewYouTubeTrack: ((YouTubeAudioTrack) -> Unit)? = null,
+    onToggleYouTubePreviewPlayPause: (() -> Unit)? = null
 ) {
     // Preserve hybrid mode, deck mode & curve toggles across configuration changes via rememberSaveable
     var savedHybridModeId by rememberSaveable { mutableStateOf(state.mode.id) }
@@ -456,6 +464,25 @@ fun SongMixerBetaScreen(
     }
 
     if (showYouTubeOverlay) {
+        val handleOverlayOpened: () -> Unit = onYouTubeSearchOpened ?: {
+            SongMixerBetaViewModel.activeInstance?.onYouTubeSearchOpened()
+        }
+        val handleOverlayClosed: () -> Unit = onYouTubeSearchClosed ?: {
+            SongMixerBetaViewModel.activeInstance?.onYouTubeSearchClosed()
+        }
+        val handleSelectTab: (YouTubeSearchTab) -> Unit = onSelectYouTubeTab ?: { tab ->
+            SongMixerBetaViewModel.activeInstance?.selectYouTubeTab(tab)
+        }
+        val handleToggleSave: (YouTubeAudioTrack) -> Unit = onToggleSaveYouTubeTrack ?: { track ->
+            SongMixerBetaViewModel.activeInstance?.toggleSaveYouTubeTrack(track)
+        }
+        val handleTogglePreview: (YouTubeAudioTrack) -> Unit = onTogglePreviewYouTubeTrack ?: { track ->
+            SongMixerBetaViewModel.activeInstance?.togglePreviewYouTubeTrack(track)
+        }
+        val handleTogglePreviewPlayPause: () -> Unit = onToggleYouTubePreviewPlayPause ?: {
+            SongMixerBetaViewModel.activeInstance?.toggleYouTubePreviewPlayPause()
+        }
+
         YouTubeSearchModalOverlay(
             query = staticState.youtubeQuery,
             results = staticState.youtubeResults,
@@ -467,7 +494,22 @@ fun SongMixerBetaScreen(
             onSearch = { onSearchYouTube(latestState.youtubeQuery) },
             onClear = onClearYouTubeSearch,
             onLoadToDeck = onLoadYouTubeTrack,
-            onDismiss = { showYouTubeOverlay = false }
+            onDismiss = {
+                handleOverlayClosed()
+                showYouTubeOverlay = false
+            },
+            activeTab = staticState.youtubeActiveTab,
+            savedTrackIds = staticState.youtubeSavedIds,
+            previewTrack = staticState.youtubePreviewTrack,
+            isPreviewLoading = staticState.isYouTubePreviewLoading,
+            isPreviewPlaying = staticState.isYouTubePreviewPlaying,
+            previewError = staticState.youtubePreviewError,
+            onOverlayOpened = handleOverlayOpened,
+            onOverlayClosed = handleOverlayClosed,
+            onSelectTab = handleSelectTab,
+            onToggleSaveTrack = handleToggleSave,
+            onTogglePreviewTrack = handleTogglePreview,
+            onTogglePreviewPlayPause = handleTogglePreviewPlayPause
         )
     }
 }

@@ -6,6 +6,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
@@ -27,6 +28,9 @@ import com.example.model.LiveStemFocus
 import com.example.model.MediaTrackInfo
 import com.example.model.MixerDeckId
 import com.example.model.SongMixerBetaState
+import com.example.model.YouTubeSearchTab
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -65,7 +69,16 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     @Volatile private var hybridMode: HybridMixerMode = HybridMixerMode.DUAL_DECK
     @Volatile private var youtubeQuery: String = ""
+    @Volatile private var youtubeActiveTab: YouTubeSearchTab = YouTubeSearchTab.FOR_YOU
     @Volatile private var youtubeResults: List<YouTubeAudioTrack> = emptyList()
+    @Volatile private var savedYouTubeTracks: List<YouTubeAudioTrack> = emptyList()
+    @Volatile private var recentYouTubeTracks: List<YouTubeAudioTrack> = emptyList()
+    @Volatile private var youtubeSavedIds: Set<String> = emptySet()
+    @Volatile private var localListsLoaded: Boolean = false
+    @Volatile private var youtubePreviewTrack: YouTubeAudioTrack? = null
+    @Volatile private var isYouTubePreviewLoading: Boolean = false
+    @Volatile private var isYouTubePreviewPlaying: Boolean = false
+    @Volatile private var youtubePreviewError: String? = null
     @Volatile private var isSearchingYouTube: Boolean = false
     @Volatile private var resolvingYouTubeTrackId: String? = null
     @Volatile private var youtubeError: String? = null
@@ -82,8 +95,13 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     private val _state = MutableStateFlow(SongMixerBetaState())
     val state: StateFlow<SongMixerBetaState> = _state.asStateFlow()
 
+    private val previewPlayerLock = Any()
+    @Volatile private var previewMediaPlayer: MediaPlayer? = null
+    @Volatile private var previewTempFile: File? = null
+
     private var uiTickerJob: Job? = null
     private var youtubeSearchJob: Job? = null
+    private var youtubePreviewJob: Job? = null
     private var youtubeLoadJob: Job? = null
     private var deckALoadJob: Job? = null
     private var deckBLoadJob: Job? = null
@@ -177,12 +195,30 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     internal fun getNeuralSeparatorForTest(): NeuralStemSeparator? = neuralSeparator
 
+    internal fun hasActivePreviewPlayerForTest(): Boolean =
+        synchronized(previewPlayerLock) { previewMediaPlayer != null }
+
+    internal fun attachTestPreviewPlayerForTest(player: MediaPlayer, track: YouTubeAudioTrack) {
+        synchronized(previewPlayerLock) {
+            previewMediaPlayer?.let { prev ->
+                runCatching { prev.stop() }
+                runCatching { prev.release() }
+            }
+            previewMediaPlayer = player
+        }
+        youtubePreviewTrack = track
+        isYouTubePreviewLoading = false
+        isYouTubePreviewPlaying = true
+        syncSnapshot()
+    }
+
     /**
      * Lazily allocates [SongMixerBetaEngine] and [NeuralStemSeparator] only when Song Mixer (Beta)
      * is actually opened, ensuring 0 MB mixer RAM allocation while closed.
      */
     fun onMixerOpened() {
         if (isExitingAndWiping) return
+        activeInstance = this
         val app = getApplication<Application>()
         if (engine == null) {
             engine = SongMixerBetaEngine(
@@ -251,8 +287,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     /**
-     * Pre-warms the ONNX `OrtSession` asynchronously on `Dispatchers.IO` when Song Mixer opens
-     * if the `.onnx` model is already downloaded and >= 900 MB free RAM is available.
+     * Optional manual ONNX `OrtSession` pre-warm on `Dispatchers.IO` if the `.onnx` model
+     * is already downloaded and >= 450 MB free RAM is available. Not called eagerly on mixer
+     * open so idle Song Mixer consumes 0 MB of ONNX native RAM until separation starts.
      */
     fun prewarmSessionAsync() {
         val activeSep = neuralSeparator ?: return
@@ -690,7 +727,362 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    // --- YouTube Audio Search & Direct Audio Stream Loading (NewPipeExtractor) ---
+    // --- YouTube Audio Search, Instagram Notes Recommendations, Saved/Recent & Tap-to-Preview ---
+
+    fun onYouTubeSearchOpened() {
+        if (isExitingAndWiping) return
+        viewModelScope.launch {
+            ensureLocalTrackListsLoaded()
+            if (youtubeQuery.isBlank()) {
+                loadActiveYouTubeTabTracks()
+            } else {
+                syncSnapshot()
+            }
+        }
+    }
+
+    fun onYouTubeSearchClosed() {
+        stopAndReleaseYouTubePreview()
+    }
+
+    fun selectYouTubeTab(tab: YouTubeSearchTab) {
+        if (isExitingAndWiping) return
+        youtubeActiveTab = tab
+        youtubeQuery = ""
+        youtubeSearchJob?.cancel()
+        youtubeError = null
+        viewModelScope.launch {
+            ensureLocalTrackListsLoaded()
+            loadActiveYouTubeTabTracks()
+        }
+    }
+
+    fun toggleSaveYouTubeTrack(track: YouTubeAudioTrack) {
+        if (isExitingAndWiping) return
+        viewModelScope.launch {
+            ensureLocalTrackListsLoaded()
+            val current = savedYouTubeTracks
+            val exists = current.any { it.id == track.id }
+            val updated = if (exists) {
+                current.filterNot { it.id == track.id }
+            } else {
+                (listOf(track) + current.filterNot { it.id == track.id }).take(MAX_LOCAL_TRACK_HISTORY)
+            }
+            savedYouTubeTracks = updated
+            youtubeSavedIds = updated.mapTo(HashSet(updated.size)) { it.id }
+            if (youtubeActiveTab == YouTubeSearchTab.SAVED && youtubeQuery.isBlank()) {
+                youtubeResults = updated
+                youtubeError = null
+            }
+            syncSnapshot()
+            withContext(Dispatchers.IO) {
+                writeTracksJsonFile(savedTracksFile(), updated)
+            }
+        }
+    }
+
+    private fun recordRecentYouTubeTrack(track: YouTubeAudioTrack) {
+        if (isExitingAndWiping) return
+        viewModelScope.launch {
+            ensureLocalTrackListsLoaded()
+            val updated = (listOf(track) + recentYouTubeTracks.filterNot { it.id == track.id })
+                .take(MAX_LOCAL_TRACK_HISTORY)
+            recentYouTubeTracks = updated
+            if (youtubeActiveTab == YouTubeSearchTab.RECENT && youtubeQuery.isBlank()) {
+                youtubeResults = updated
+            }
+            syncSnapshot()
+            withContext(Dispatchers.IO) {
+                writeTracksJsonFile(recentTracksFile(), updated)
+            }
+        }
+    }
+
+    private suspend fun ensureLocalTrackListsLoaded() {
+        if (localListsLoaded) return
+        val (saved, recent) = withContext(Dispatchers.IO) {
+            readTracksJsonFile(savedTracksFile()) to readTracksJsonFile(recentTracksFile())
+        }
+        savedYouTubeTracks = saved
+        recentYouTubeTracks = recent
+        youtubeSavedIds = saved.mapTo(HashSet(saved.size)) { it.id }
+        localListsLoaded = true
+    }
+
+    private fun loadActiveYouTubeTabTracks() {
+        val tab = youtubeActiveTab
+        youtubeSearchJob?.cancel()
+        when (tab) {
+            YouTubeSearchTab.SAVED -> {
+                isSearchingYouTube = false
+                youtubeResults = savedYouTubeTracks
+                youtubeError = null
+                syncSnapshot()
+                return
+            }
+            YouTubeSearchTab.RECENT -> {
+                isSearchingYouTube = false
+                youtubeResults = recentYouTubeTracks
+                youtubeError = null
+                syncSnapshot()
+                return
+            }
+            YouTubeSearchTab.FOR_YOU, YouTubeSearchTab.TRENDING -> {
+                val app = getApplication<Application>()
+                if (YouTubeAudioSearchClient.testRecommendationOverride == null &&
+                    !YouTubeAudioSearchClient.isNetworkAvailable(app)
+                ) {
+                    isOffline = true
+                    isSearchingYouTube = false
+                    youtubeResults = emptyList()
+                    youtubeError = "Offline — Saved & Recent lists or Local Dual-Deck remain ready"
+                    syncSnapshot()
+                    return
+                }
+                isOffline = false
+                isSearchingYouTube = true
+                youtubeError = null
+                syncSnapshot()
+                youtubeSearchJob = viewModelScope.launch {
+                    val result = YouTubeAudioSearchClient.fetchRecommendations(tab)
+                    if (youtubeActiveTab != tab || youtubeQuery.isNotBlank() || isExitingAndWiping) {
+                        return@launch
+                    }
+                    isSearchingYouTube = false
+                    result.onSuccess { tracks ->
+                        youtubeResults = tracks
+                        youtubeError = if (tracks.isEmpty()) "No ${tab.label} tracks available right now" else null
+                        isOffline = false
+                    }.onFailure { err ->
+                        isOffline = !YouTubeAudioSearchClient.isNetworkAvailable(app)
+                        youtubeError = if (isOffline) {
+                            "Offline — Local Dual-Deck & Live DJ FX remain ready"
+                        } else {
+                            "Could not load ${tab.label} (${err.message?.take(56) ?: "unreachable"})"
+                        }
+                    }
+                    syncSnapshot()
+                }
+            }
+        }
+    }
+
+    fun togglePreviewYouTubeTrack(track: YouTubeAudioTrack) {
+        if (isExitingAndWiping) return
+        if (youtubePreviewTrack?.id == track.id && !isYouTubePreviewLoading) {
+            toggleYouTubePreviewPlayPause()
+            return
+        }
+        stopAndReleaseYouTubePreview(sync = false)
+        val app = getApplication<Application>()
+        if (!YouTubeAudioSearchClient.isNetworkAvailable(app)) {
+            isOffline = true
+            youtubePreviewTrack = track
+            isYouTubePreviewLoading = false
+            isYouTubePreviewPlaying = false
+            youtubePreviewError = "Offline — connect to preview audio"
+            syncSnapshot()
+            return
+        }
+
+        recordRecentYouTubeTrack(track)
+        youtubePreviewTrack = track
+        isYouTubePreviewLoading = true
+        isYouTubePreviewPlaying = false
+        youtubePreviewError = null
+        syncSnapshot()
+
+        youtubePreviewJob = viewModelScope.launch {
+            try {
+                val resolved = YouTubeAudioSearchClient.resolveAudioStream(track.videoUrl).getOrNull()
+                if (isExitingAndWiping || youtubePreviewTrack?.id != track.id) return@launch
+
+                val startedDirect = if (resolved != null) {
+                    withContext(Dispatchers.IO) {
+                        prepareAndStartPreviewPlayer(
+                            app = app,
+                            track = track,
+                            streamUrl = resolved.url,
+                            userAgent = resolved.userAgent,
+                            localFile = null
+                        )
+                    }
+                } else {
+                    false
+                }
+                if (isExitingAndWiping || youtubePreviewTrack?.id != track.id) {
+                    if (startedDirect) stopAndReleaseYouTubePreview(sync = false)
+                    return@launch
+                }
+                if (startedDirect) {
+                    isYouTubePreviewLoading = false
+                    isYouTubePreviewPlaying = true
+                    youtubePreviewError = null
+                    syncSnapshot()
+                    return@launch
+                }
+
+                // Fallback: download into bounded temp preview file via hardened VideoPlayback POST protocol
+                val previewFile = YouTubeAudioSearchClient.resolveAndDownloadAudioToCacheFile(
+                    videoUrl = track.videoUrl,
+                    cacheDir = app.cacheDir,
+                    deckPrefix = "mixer_preview"
+                ).getOrNull()
+                if (isExitingAndWiping || youtubePreviewTrack?.id != track.id) {
+                    previewFile?.let { runCatching { it.delete() } }
+                    return@launch
+                }
+                if (previewFile == null) {
+                    isYouTubePreviewLoading = false
+                    isYouTubePreviewPlaying = false
+                    youtubePreviewError = "Preview unavailable — tap Load 1 or Load 2"
+                    syncSnapshot()
+                    return@launch
+                }
+                val startedLocal = withContext(Dispatchers.IO) {
+                    prepareAndStartPreviewPlayer(
+                        app = app,
+                        track = track,
+                        streamUrl = null,
+                        userAgent = null,
+                        localFile = previewFile
+                    )
+                }
+                if (isExitingAndWiping || youtubePreviewTrack?.id != track.id) {
+                    stopAndReleaseYouTubePreview(sync = false)
+                    return@launch
+                }
+                isYouTubePreviewLoading = false
+                isYouTubePreviewPlaying = startedLocal
+                youtubePreviewError = if (startedLocal) null else "Preview unavailable — tap Load 1 or Load 2"
+                syncSnapshot()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (!isExitingAndWiping && youtubePreviewTrack?.id == track.id) {
+                    isYouTubePreviewLoading = false
+                    isYouTubePreviewPlaying = false
+                    youtubePreviewError = "Preview unavailable — tap Load 1 or Load 2"
+                    syncSnapshot()
+                }
+            }
+        }
+    }
+
+    private fun prepareAndStartPreviewPlayer(
+        app: Application,
+        track: YouTubeAudioTrack,
+        streamUrl: String?,
+        userAgent: String?,
+        localFile: File?
+    ): Boolean {
+        var player: MediaPlayer? = null
+        return try {
+            player = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                if (localFile != null) {
+                    setDataSource(localFile.absolutePath)
+                } else if (streamUrl != null) {
+                    val headers = mapOf(
+                        "User-Agent" to (userAgent?.takeIf { it.isNotBlank() } ?: YouTubeAudioSearchClient.USER_AGENT)
+                    )
+                    setDataSource(app, Uri.parse(streamUrl), headers)
+                } else {
+                    return false
+                }
+                setOnCompletionListener {
+                    if (youtubePreviewTrack?.id == track.id) {
+                        isYouTubePreviewPlaying = false
+                        syncSnapshot()
+                    }
+                }
+                setOnErrorListener { _, _, _ ->
+                    if (youtubePreviewTrack?.id == track.id) {
+                        isYouTubePreviewPlaying = false
+                        isYouTubePreviewLoading = false
+                        syncSnapshot()
+                    }
+                    true
+                }
+                prepare()
+            }
+            if (isExitingAndWiping || youtubePreviewTrack?.id != track.id) {
+                runCatching { player.release() }
+                localFile?.let { runCatching { it.delete() } }
+                return false
+            }
+            synchronized(previewPlayerLock) {
+                previewMediaPlayer?.let { old ->
+                    runCatching { old.stop() }
+                    runCatching { old.release() }
+                }
+                previewTempFile?.let { oldFile ->
+                    if (oldFile != localFile) runCatching { oldFile.delete() }
+                }
+                previewMediaPlayer = player
+                previewTempFile = localFile
+            }
+            player.start()
+            true
+        } catch (_: Throwable) {
+            runCatching { player?.release() }
+            localFile?.let { runCatching { it.delete() } }
+            false
+        }
+    }
+
+    fun toggleYouTubePreviewPlayPause() {
+        val track = youtubePreviewTrack ?: return
+        if (isYouTubePreviewLoading) return
+        val player = synchronized(previewPlayerLock) { previewMediaPlayer }
+        if (player == null) {
+            togglePreviewYouTubeTrack(track)
+            return
+        }
+        runCatching {
+            if (player.isPlaying) {
+                player.pause()
+                isYouTubePreviewPlaying = false
+            } else {
+                player.start()
+                isYouTubePreviewPlaying = true
+            }
+        }.onFailure {
+            isYouTubePreviewPlaying = false
+        }
+        syncSnapshot()
+    }
+
+    fun stopAndReleaseYouTubePreview(sync: Boolean = true) {
+        youtubePreviewJob?.cancel()
+        youtubePreviewJob = null
+        val playerToRelease: MediaPlayer?
+        val fileToDelete: File?
+        synchronized(previewPlayerLock) {
+            playerToRelease = previewMediaPlayer
+            previewMediaPlayer = null
+            fileToDelete = previewTempFile
+            previewTempFile = null
+        }
+        if (playerToRelease != null) {
+            runCatching { if (playerToRelease.isPlaying) playerToRelease.stop() }
+            runCatching { playerToRelease.reset() }
+            runCatching { playerToRelease.release() }
+        }
+        if (fileToDelete != null) {
+            runCatching { fileToDelete.delete() }
+        }
+        youtubePreviewTrack = null
+        isYouTubePreviewLoading = false
+        isYouTubePreviewPlaying = false
+        youtubePreviewError = null
+        if (sync) syncSnapshot()
+    }
 
     fun updateYouTubeQuery(query: String) {
         youtubeQuery = query.take(120)
@@ -702,10 +1094,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         youtubeQuery = trimmed
         youtubeSearchJob?.cancel()
         if (trimmed.isEmpty()) {
-            youtubeResults = emptyList()
-            youtubeError = null
-            isSearchingYouTube = false
-            syncSnapshot()
+            loadActiveYouTubeTabTracks()
             return
         }
 
@@ -745,10 +1134,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     fun clearYouTubeSearch() {
         youtubeSearchJob?.cancel()
         youtubeQuery = ""
-        youtubeResults = emptyList()
         isSearchingYouTube = false
         youtubeError = null
-        syncSnapshot()
+        loadActiveYouTubeTabTracks()
     }
 
     fun loadYouTubeTrack(
@@ -756,6 +1144,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         track: YouTubeAudioTrack,
         onLoaded: () -> Unit = {}
     ) {
+        stopAndReleaseYouTubePreview(sync = false)
+        recordRecentYouTubeTrack(track)
         val activeEngine = engine ?: return
         val app = getApplication<Application>()
         if (!YouTubeAudioSearchClient.isNetworkAvailable(app)) {
@@ -1100,7 +1490,12 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         if (isExitingAndWiping) return
         isExitingAndWiping = true
         try {
+            if (activeInstance === this) {
+                activeInstance = null
+            }
             val app = getApplication<Application>()
+            stopAndReleaseYouTubePreview(sync = false)
+            YouTubeAudioSearchClient.evictThumbnailCache()
             youtubeSearchJob?.cancel()
             youtubeSearchJob = null
             youtubeLoadJob?.cancel()
@@ -1119,7 +1514,12 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
             hybridMode = HybridMixerMode.DUAL_DECK
             youtubeQuery = ""
+            youtubeActiveTab = YouTubeSearchTab.FOR_YOU
             youtubeResults = emptyList()
+            savedYouTubeTracks = emptyList()
+            recentYouTubeTracks = emptyList()
+            youtubeSavedIds = emptySet()
+            localListsLoaded = false
             isSearchingYouTube = false
             resolvingYouTubeTrackId = null
             youtubeError = null
@@ -1256,7 +1656,13 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 mode = hybridMode,
                 liveDjFx = StudioAudioRuntime.liveDjFxState.value,
                 youtubeQuery = youtubeQuery,
+                youtubeActiveTab = youtubeActiveTab,
                 youtubeResults = youtubeResults,
+                youtubeSavedIds = youtubeSavedIds,
+                youtubePreviewTrack = youtubePreviewTrack,
+                isYouTubePreviewLoading = isYouTubePreviewLoading,
+                isYouTubePreviewPlaying = isYouTubePreviewPlaying,
+                youtubePreviewError = youtubePreviewError,
                 isSearchingYouTube = isSearchingYouTube,
                 resolvingYouTubeTrackId = resolvingYouTubeTrackId,
                 youtubeError = youtubeError,
@@ -1284,7 +1690,13 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 stemSeparationLabel = sepB.label
             ),
             youtubeQuery = youtubeQuery,
+            youtubeActiveTab = youtubeActiveTab,
             youtubeResults = youtubeResults,
+            youtubeSavedIds = youtubeSavedIds,
+            youtubePreviewTrack = youtubePreviewTrack,
+            isYouTubePreviewLoading = isYouTubePreviewLoading,
+            isYouTubePreviewPlaying = isYouTubePreviewPlaying,
+            youtubePreviewError = youtubePreviewError,
             isSearchingYouTube = isSearchingYouTube,
             resolvingYouTubeTrackId = resolvingYouTubeTrackId,
             youtubeError = youtubeError,
@@ -1379,12 +1791,68 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment ?: "Local Track"
     }
 
+    private fun savedTracksFile(): File =
+        File(getApplication<Application>().filesDir, SAVED_TRACKS_FILE_NAME)
+
+    private fun recentTracksFile(): File =
+        File(getApplication<Application>().filesDir, RECENT_TRACKS_FILE_NAME)
+
+    private fun readTracksJsonFile(file: File): List<YouTubeAudioTrack> {
+        if (!file.exists() || !file.isFile) return emptyList()
+        return runCatching {
+            val raw = file.readText(Charsets.UTF_8)
+            val arr = JSONArray(raw)
+            val out = ArrayList<YouTubeAudioTrack>(arr.length().coerceAtMost(MAX_LOCAL_TRACK_HISTORY))
+            for (i in 0 until arr.length()) {
+                if (out.size >= MAX_LOCAL_TRACK_HISTORY) break
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").trim()
+                val title = obj.optString("title").trim()
+                val videoUrl = obj.optString("videoUrl").trim()
+                if (id.isEmpty() || title.isEmpty() || videoUrl.isEmpty()) continue
+                val artist = obj.optString("artist").trim().ifBlank { "YouTube" }
+                val durationSec = obj.optInt("durationSec", 0).coerceAtLeast(0)
+                val thumb = obj.optString("thumbnailUrl").trim().takeIf { it.isNotEmpty() }
+                out.add(
+                    YouTubeAudioTrack(
+                        id = id,
+                        title = title,
+                        artist = artist,
+                        durationSec = durationSec,
+                        thumbnailUrl = thumb,
+                        videoUrl = videoUrl
+                    )
+                )
+            }
+            out
+        }.getOrDefault(emptyList())
+    }
+
+    private fun writeTracksJsonFile(file: File, tracks: List<YouTubeAudioTrack>) {
+        runCatching {
+            val arr = JSONArray()
+            for (track in tracks.take(MAX_LOCAL_TRACK_HISTORY)) {
+                arr.put(
+                    JSONObject().apply {
+                        put("id", track.id)
+                        put("title", track.title)
+                        put("artist", track.artist)
+                        put("durationSec", track.durationSec)
+                        put("thumbnailUrl", track.thumbnailUrl.orEmpty())
+                        put("videoUrl", track.videoUrl)
+                    }
+                )
+            }
+            file.writeText(arr.toString(), Charsets.UTF_8)
+        }
+    }
+
     private fun deleteDeckYouTubeCacheFiles(deck: MixerDeckId?) {
         val cacheRoot = getApplication<Application>().cacheDir
         val prefixes = if (deck != null) {
             listOf("mixer_${deck.name.lowercase()}.")
         } else {
-            listOf("mixer_deck_a.", "mixer_deck_b.")
+            listOf("mixer_deck_a.", "mixer_deck_b.", "mixer_preview.")
         }
         runCatching {
             cacheRoot.listFiles()?.forEach { file ->
@@ -1427,5 +1895,14 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         fun abandonFocus(am: AudioManager, request: Any) {
             am.abandonAudioFocusRequest(request as AudioFocusRequest)
         }
+    }
+
+    companion object {
+        private const val MAX_LOCAL_TRACK_HISTORY = 50
+        private const val SAVED_TRACKS_FILE_NAME = "youtube_saved_tracks.json"
+        private const val RECENT_TRACKS_FILE_NAME = "youtube_recent_tracks.json"
+
+        @Volatile
+        internal var activeInstance: SongMixerBetaViewModel? = null
     }
 }

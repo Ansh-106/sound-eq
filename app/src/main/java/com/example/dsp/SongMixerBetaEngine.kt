@@ -825,6 +825,7 @@ class SongMixerBetaEngine(
         @Volatile var isPlaying: Boolean = false
         @Volatile var isOnlineSource: Boolean = false
         @Volatile var totalFrames: Int = 0
+        @Volatile var firstAudibleFrame: Int = 0
         @Volatile var playheadFrame: Double = 0.0
         @Volatile var detectedBpm: Float = 120.0f
         @Volatile var tempoPercent: Float = 0.0f
@@ -1058,7 +1059,8 @@ class SongMixerBetaEngine(
             title: String,
             bpm: Float,
             onlineSource: Boolean = false,
-            waveformBars: FloatArray = DeckUiState.EMPTY_WAVEFORM
+            waveformBars: FloatArray = DeckUiState.EMPTY_WAVEFORM,
+            firstAudibleFrame: Int = 0
         ) {
             val raf = RandomAccessFile(file, "r")
             val cappedWaveform = if (waveformBars.size <= DeckUiState.MAX_WAVEFORM_BARS) {
@@ -1066,6 +1068,7 @@ class SongMixerBetaEngine(
             } else {
                 waveformBars.copyOf(DeckUiState.MAX_WAVEFORM_BARS)
             }
+            val safeFirstAudible = firstAudibleFrame.coerceIn(0, (frames - 1).coerceAtLeast(0))
 
             var oldFilesToDelete: List<File?> = emptyList()
             var oldChannelsToClose: List<java.io.Closeable?> = emptyList()
@@ -1078,7 +1081,8 @@ class SongMixerBetaEngine(
                 cacheFile = file
                 waveformPreview = cappedWaveform
                 totalFrames = frames
-                playheadFrame = 0.0
+                this.firstAudibleFrame = safeFirstAudible
+                playheadFrame = safeFirstAudible.toDouble()
                 trackTitle = title
                 isOnlineSource = onlineSource
                 detectedBpm = sanitizeFinite(bpm, 120f).coerceIn(65f, 185f)
@@ -1230,6 +1234,7 @@ class SongMixerBetaEngine(
             title: String,
             bpm: Float
         ) {
+            val detectedFirstAudible = findFirstAudibleFrame(interleavedStereo)
             var oldFilesToDelete: List<File?> = emptyList()
             var oldChannelsToClose: List<java.io.Closeable?> = emptyList()
             synchronized(ioLock) {
@@ -1239,6 +1244,7 @@ class SongMixerBetaEngine(
                 testPcmArray = interleavedStereo
                 waveformPreview = DeckUiState.EMPTY_WAVEFORM
                 totalFrames = interleavedStereo.size / 2
+                firstAudibleFrame = detectedFirstAudible.coerceIn(0, (totalFrames - 1).coerceAtLeast(0))
                 playheadFrame = 0.0
                 trackTitle = title
                 detectedBpm = sanitizeFinite(bpm, 120f).coerceIn(65f, 185f)
@@ -1269,6 +1275,7 @@ class SongMixerBetaEngine(
                 val sum = vocInterleaved[idx].toInt() + drmInterleaved[idx].toInt() + hrmInterleaved[idx].toInt()
                 sum.coerceIn(-32768, 32767).toShort()
             }
+            val detectedFirstAudible = findFirstAudibleFrame(mixInterleaved)
             var oldFilesToDelete: List<File?> = emptyList()
             var oldChannelsToClose: List<java.io.Closeable?> = emptyList()
             synchronized(ioLock) {
@@ -1281,6 +1288,7 @@ class SongMixerBetaEngine(
                 testHrmArray = hrmInterleaved
                 waveformPreview = DeckUiState.EMPTY_WAVEFORM
                 totalFrames = frames
+                firstAudibleFrame = detectedFirstAudible.coerceIn(0, (frames - 1).coerceAtLeast(0))
                 stemFrames = frames
                 readyNeuralFrames.set(frames)
                 hasNeuralThreeStems = frames > 1
@@ -1316,6 +1324,7 @@ class SongMixerBetaEngine(
                 isLoading = false
                 isOnlineSource = false
                 totalFrames = 0
+                firstAudibleFrame = 0
                 playheadFrame = 0.0
                 peakLevel = 0f
                 trackTitle = ""
@@ -1799,6 +1808,7 @@ class SongMixerBetaEngine(
             var actualRate = srcRate
             var actualChannels = srcChannels
             var outFramesWritten = 0
+            var firstAudibleFrame = -1
             val maxFrames = OUTPUT_SAMPLE_RATE * MAX_TRACK_SECONDS
 
             // Streaming onset envelope collector for BPM estimation (100 Hz = 10ms hop, capped at 90s = 9000 floats)
@@ -1886,6 +1896,9 @@ class SongMixerBetaEngine(
                                             fos.write(writeBuf, 0, writePos)
                                             writePos = 0
                                         }
+                                        if (firstAudibleFrame < 0 && (abs(outL) > SILENCE_THRESHOLD || abs(outR) > SILENCE_THRESHOLD)) {
+                                            firstAudibleFrame = outFramesWritten
+                                        }
                                         outFramesWritten++
 
                                         // Accumulate mono energy for local BPM onset detection + capped waveform preview
@@ -1954,7 +1967,8 @@ class SongMixerBetaEngine(
                 title = cleanTitle,
                 bpm = bpm,
                 onlineSource = onlineSource,
-                waveformBars = waveformBars
+                waveformBars = waveformBars,
+                firstAudibleFrame = if (firstAudibleFrame >= 0) firstAudibleFrame else 0
             )
             statusMessage = "Loaded \"$cleanTitle\" (${String.format(java.util.Locale.US, "%.1f", bpm)} BPM)"
             return true
@@ -2049,6 +2063,8 @@ class SongMixerBetaEngine(
         return ch.playheadFrame.toInt().coerceIn(0, (ch.totalFrames - 1).coerceAtLeast(0))
     }
 
+    fun getFirstAudibleFrame(deck: MixerDeckId): Int = channelFor(deck).firstAudibleFrame
+
     fun clearNeuralThreeStems(
         deck: MixerDeckId,
         expectedGeneration: Long? = null
@@ -2078,8 +2094,11 @@ class SongMixerBetaEngine(
                 pauseAndParkAudioLoop()
             }
         } else {
-            if (ch.playheadFrame >= (ch.totalFrames - 1).coerceAtLeast(0)) {
-                ch.playheadFrame = 0.0
+            val cueFrame = ch.firstAudibleFrame.coerceIn(0, (ch.totalFrames - 1).coerceAtLeast(0))
+            if (ch.playheadFrame >= (ch.totalFrames - 1).coerceAtLeast(0) ||
+                (ch.playheadFrame == 0.0 && cueFrame > 0)
+            ) {
+                ch.playheadFrame = cueFrame.toDouble()
             }
             ch.pauseFadeRemaining = 0
             ch.playStartFadeRemaining = MICRO_FADE_FRAMES
@@ -2287,6 +2306,7 @@ class SongMixerBetaEngine(
 
     fun setCrossfaderCurve(curve: CrossfaderCurve) {
         crossfaderCurve = curve
+        activeAutomixCurve = curve
     }
 
     fun setAutomixEnabled(enabled: Boolean) {
@@ -2327,8 +2347,15 @@ class SongMixerBetaEngine(
         if (outgoing.isLoaded && incoming.detectedBpm > 0f) {
             syncDeckBpm(target)
         }
-        if (incoming.playheadFrame >= (incoming.totalFrames - OUTPUT_SAMPLE_RATE).coerceAtLeast(0)) {
-            incoming.playheadFrame = 0.0
+        val cueFrame = incoming.firstAudibleFrame.coerceIn(0, (incoming.totalFrames - 1).coerceAtLeast(0))
+        if (!incoming.isPlaying && (
+                incoming.playheadFrame < cueFrame ||
+                    incoming.playheadFrame >= (incoming.totalFrames - OUTPUT_SAMPLE_RATE).coerceAtLeast(0)
+                )
+        ) {
+            incoming.playheadFrame = cueFrame.toDouble()
+        } else if (incoming.playheadFrame >= (incoming.totalFrames - OUTPUT_SAMPLE_RATE).coerceAtLeast(0)) {
+            incoming.playheadFrame = cueFrame.toDouble()
         }
         incoming.isPlaying = true
         crossfaderCurve = activeAutomixCurve
@@ -2338,9 +2365,9 @@ class SongMixerBetaEngine(
         automixProgress = 0f
         isAutomixing = true
         statusMessage = if (target == MixerDeckId.DECK_B) {
-            "Automix AI transitioning to Deck B"
+            "Automix AI transitioning to Deck 2"
         } else {
-            "Automix AI transitioning to Deck A"
+            "Automix AI transitioning to Deck 1"
         }
         if (startAudioLoop) {
             ensureAudioPlaybackLoopStarted()
@@ -2375,12 +2402,16 @@ class SongMixerBetaEngine(
             return
         }
         automixElapsedMs += safeDelta
-        val durationMs = activeAutomixDurationMs.coerceIn(4_000f, 12_000f)
+        val durationMs = if (activeAutomixCurve == CrossfaderCurve.FAST_CUT) {
+            AUTOMIX_CUT_DURATION_MS
+        } else {
+            activeAutomixDurationMs.coerceIn(4_000f, 12_000f)
+        }
         val p = (automixElapsedMs / durationMs).coerceIn(0f, 1f)
         automixProgress = p
         val destCf = if (target == MixerDeckId.DECK_B) 1.0f else -1.0f
-        // Smooth S-curve crossfade progression
-        val eased = p * p * (3f - 2f * p)
+        // Smooth S-curve crossfade progression (or crisp 100ms hard cut when FAST_CUT is selected)
+        val eased = if (activeAutomixCurve == CrossfaderCurve.FAST_CUT) p else p * p * (3f - 2f * p)
         crossfader = (automixStartCrossfader + (destCf - automixStartCrossfader) * eased).coerceIn(-1f, 1f)
 
         if (p >= 1.0f) {
@@ -3150,7 +3181,7 @@ class SongMixerBetaEngine(
         const val DISC_BASE_DEG_PER_SEC = 200.0f // 33.333 RPM = 200 deg/sec
         const val VINYL_BRAKE_RAMP_SEC = 0.22f
         const val FILTER_DEADZONE = 0.02f
-        const val CROSSOVER_LOW_HZ = 240.0f
+        const val CROSSOVER_LOW_HZ = 200.0f
         const val CROSSOVER_HIGH_HZ = 3400.0f
         const val ECHO_DELAY_FRAMES = 12_000 // 250 ms at 48 kHz
         const val MUTE_FX_FEEDBACK = 0.42f
@@ -3161,7 +3192,28 @@ class SongMixerBetaEngine(
         const val ONSET_ENV_HZ = 100
         const val AUTOMIX_OUTRO_TRIGGER_MS = 12_000L
         const val AUTOMIX_DURATION_MS = 8_000.0f
+        const val AUTOMIX_CUT_DURATION_MS = 100.0f
+        const val SILENCE_THRESHOLD = 0.015f
         private const val INV_SHORT_MAX = 1.0f / 32768.0f
+
+        /**
+         * Scans interleaved 16-bit stereo PCM for the first frame whose amplitude exceeds [SILENCE_THRESHOLD].
+         * Zero heap allocation.
+         */
+        fun findFirstAudibleFrame(interleavedStereo: ShortArray): Int {
+            val totalFrames = interleavedStereo.size / 2
+            var i = 0
+            while (i < totalFrames) {
+                val base = i * 2
+                val l = abs(interleavedStereo[base].toInt()) * INV_SHORT_MAX
+                val r = abs(interleavedStereo[base + 1].toInt()) * INV_SHORT_MAX
+                if (l > SILENCE_THRESHOLD || r > SILENCE_THRESHOLD) {
+                    return i
+                }
+                i++
+            }
+            return 0
+        }
 
         /**
          * Downsamples per-second streaming decode peaks into a capped `<= 96`-bar preview array.
@@ -3269,8 +3321,17 @@ class SongMixerBetaEngine(
                     out4[3] = gB
                 }
                 CrossfaderCurve.FAST_CUT -> {
-                    val gA = if (t <= 0.85f) 1.0f else ((1.0f - t) / 0.15f).coerceIn(0f, 1f)
-                    val gB = if (t >= 0.15f) 1.0f else (t / 0.15f).coerceIn(0f, 1f)
+                    // Full gain across center with sharp DJ scratch cut at extreme ends (< 0.12 / > 0.88)
+                    val gA = when {
+                        t <= 0.88f -> 1.0f
+                        t >= 0.94f -> 0.0f
+                        else -> ((0.94f - t) / 0.06f).coerceIn(0f, 1f)
+                    }
+                    val gB = when {
+                        t >= 0.12f -> 1.0f
+                        t <= 0.06f -> 0.0f
+                        else -> ((t - 0.06f) / 0.06f).coerceIn(0f, 1f)
+                    }
                     out4[0] = gA
                     out4[1] = gB
                     out4[2] = gA
@@ -3281,20 +3342,20 @@ class SongMixerBetaEngine(
                     val angle = t.toDouble() * (PI * 0.5)
                     val midA = cos(angle).toFloat().coerceIn(0f, 1f)
                     val midB = sin(angle).toFloat().coerceIn(0f, 1f)
-                    // Low-end: clean swap around center so both basslines never clash
+                    // Low-end (< 200 Hz): crisp zero-clash swap across center 0.45..0.55
                     val lowA = when {
-                        t <= 0.42f -> 1.0f
-                        t >= 0.54f -> 0.0f
+                        t <= 0.45f -> 1.0f
+                        t >= 0.50f -> 0.0f
                         else -> {
-                            val u = (t - 0.42f) / 0.12f
+                            val u = (t - 0.45f) / 0.05f
                             (1.0f - (u * u * (3f - 2f * u))).coerceIn(0f, 1f)
                         }
                     }
                     val lowB = when {
-                        t <= 0.46f -> 0.0f
-                        t >= 0.58f -> 1.0f
+                        t <= 0.50f -> 0.0f
+                        t >= 0.55f -> 1.0f
                         else -> {
-                            val u = (t - 0.46f) / 0.12f
+                            val u = (t - 0.50f) / 0.05f
                             (u * u * (3f - 2f * u)).coerceIn(0f, 1f)
                         }
                     }

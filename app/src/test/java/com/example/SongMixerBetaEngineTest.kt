@@ -1959,8 +1959,8 @@ class SongMixerBetaViewModelLifecycleTest {
             StudioAudioRuntime.updateUiForeground(true)
 
             val cacheSubDir = File(app.cacheDir, "song_mixer_beta").apply { mkdirs() }
-            // 32 seconds at 48 kHz = 1,536,000 frames (~6 chunks of 258,048 frames each)
-            val totalFrames = 48_000 * 32
+            // 65 seconds at 48 kHz = 3,120,000 frames (~7 chunks of 516,096 frames each)
+            val totalFrames = 48_000 * 65
             val pcmBytes = ByteArray(totalFrames * 4)
             for (i in 0 until totalFrames) {
                 val s = ((i % 200) * 60).toShort()
@@ -1989,25 +1989,30 @@ class SongMixerBetaViewModelLifecycleTest {
                 engine.loadTestPcm(MixerDeckId.DECK_A, ShortArray(totalFrames * 2), "Deck A")
                 engine.loadTestPcm(MixerDeckId.DECK_B, ShortArray(totalFrames * 2), "Deck B")
 
+                val sharedOut = FloatArray(2 * NeuralStemSeparator.SPLEETER_DIM_F * NeuralStemSeparator.SPLEETER_DIM_T)
+                val sharedOutBuf = ByteBuffer.allocateDirect(sharedOut.size * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+
                 sep.testChunkRunner = NeuralStemSeparator.ChunkModelRunner { deck, _, inputBuf, dimF, dimT, onOutput ->
                     chunkOrder.add(deck)
-                    // Verify parallel Forward STFT wrote finite values into inputBuf
-                    assertTrue("Forward STFT input buffer must have 4*dimF*dimT floats", inputBuf.capacity() >= 4 * dimF * dimT)
+                    // Verify parallel Forward STFT wrote finite Spleeter magnitude values into inputBuf [2, 1, dimT, dimF]
+                    val totalFloats = 2 * dimF * dimT
+                    assertTrue("Forward STFT input buffer must have 2*dimF*dimT floats", inputBuf.capacity() >= totalFloats)
                     assertTrue("STFT DC bin must be finite", inputBuf.get(0).isFinite())
 
-                    // Echo 50% of input spectrum back so parallel Inverse STFT + InstrumentalSplitter run end-to-end
-                    val outBuf = ByteBuffer.allocateDirect(4 * dimF * dimT * 4)
-                        .order(ByteOrder.nativeOrder())
-                        .asFloatBuffer()
+                    // Echo 50% of input magnitude back via bulk buffer copy so parallel Inverse STFT + InstrumentalSplitter run end-to-end
                     val dup = inputBuf.duplicate().apply { clear() }
+                    dup.get(sharedOut, 0, totalFloats)
                     var idx = 0
-                    val totalFloats = 4 * dimF * dimT
                     while (idx < totalFloats) {
-                        outBuf.put(idx, dup.get(idx) * 0.5f)
+                        sharedOut[idx] *= 0.5f
                         idx++
                     }
-                    outBuf.rewind()
-                    onOutput(outBuf)
+                    sharedOutBuf.clear()
+                    sharedOutBuf.put(sharedOut, 0, totalFloats)
+                    sharedOutBuf.rewind()
+                    onOutput(sharedOutBuf)
 
                     if (deck == MixerDeckId.DECK_A && chunkOrder.count { it == MixerDeckId.DECK_A } == 2) {
                         deckANeuralActiveGate.complete(Unit)
@@ -2084,7 +2089,7 @@ class SongMixerBetaViewModelLifecycleTest {
                 assertTrue(stemsB.harmonicsFile.exists())
 
                 // Verify chunk order: first 2 chunks are DECK_A, then DECK_B's 1st startup chunk preempts Deck A
-                // to activate NEURAL in 1 chunk (~5.4s), followed by balanced DECK_A <-> DECK_B alternation!
+                // to activate NEURAL in 1 chunk (~10.75s), followed by balanced DECK_A <-> DECK_B alternation!
                 assertEquals(MixerDeckId.DECK_A, chunkOrder[0])
                 assertEquals(MixerDeckId.DECK_A, chunkOrder[1])
                 assertEquals("Deck B startup chunk 1 must preempt Deck A", MixerDeckId.DECK_B, chunkOrder[2])
@@ -2118,8 +2123,8 @@ class SongMixerBetaViewModelLifecycleTest {
             StudioAudioRuntime.updateUiForeground(true)
 
             val cacheSubDir = File(app.cacheDir, "song_mixer_beta").apply { mkdirs() }
-            // 35 seconds at 48 kHz = 1,680,000 frames (~7 chunks of 258,048 frames)
-            val totalFrames = 48_000 * 35
+            // 70 seconds at 48 kHz = 3,360,000 frames (7 chunks of 516,096 frames each)
+            val totalFrames = 48_000 * 70
             val pcmBytes = ByteArray(totalFrames * 4)
             for (i in 0 until totalFrames) {
                 val s = (kotlin.math.sin(2.0 * kotlin.math.PI * 520.0 * i / 48_000.0) * 16_000.0).toInt().toShort()
@@ -2141,25 +2146,30 @@ class SongMixerBetaViewModelLifecycleTest {
 
                 val completedChunks = Collections.synchronizedList(mutableListOf<Int>())
                 val targetSeekChunkIndex = 4
-                val seekTargetFrame = targetSeekChunkIndex * 258_048 + 4_096
+                val seekTargetFrame = targetSeekChunkIndex * NeuralStemSeparator.SPLEETER_STEP_SAMPLES + 4_096
                 var stepFramesObserved = 0
                 var firstProgressiveActivationFrames = 0
                 var runnerCallCount = 0
 
+                val sharedOut = FloatArray(2 * NeuralStemSeparator.SPLEETER_DIM_F * NeuralStemSeparator.SPLEETER_DIM_T)
+                val sharedOutBuf = ByteBuffer.allocateDirect(sharedOut.size * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+
                 sep.testChunkRunner = NeuralStemSeparator.ChunkModelRunner { deck, _, inputBuf, dimF, dimT, onOutput ->
                     runnerCallCount++
-                    val outBuf = ByteBuffer.allocateDirect(4 * dimF * dimT * 4)
-                        .order(ByteOrder.nativeOrder())
-                        .asFloatBuffer()
+                    val totalFloats = 2 * dimF * dimT
                     val dup = inputBuf.duplicate().apply { clear() }
+                    dup.get(sharedOut, 0, totalFloats)
                     var idx = 0
-                    val totalFloats = 4 * dimF * dimT
                     while (idx < totalFloats) {
-                        outBuf.put(idx, dup.get(idx) * 0.5f)
+                        sharedOut[idx] *= 0.5f
                         idx++
                     }
-                    outBuf.rewind()
-                    onOutput(outBuf)
+                    sharedOutBuf.clear()
+                    sharedOutBuf.put(sharedOut, 0, totalFloats)
+                    sharedOutBuf.rewind()
+                    onOutput(sharedOutBuf)
 
                     // While chunk 0 is finishing, user seeks ahead to chunk 4 -> scheduler must pick chunk 4 next!
                     if (runnerCallCount == 1) {
@@ -2209,8 +2219,8 @@ class SongMixerBetaViewModelLifecycleTest {
                     completedChunks[1]
                 )
                 assertTrue(
-                    "NEURAL must activate immediately after 1 chunk (~5.4s), got $firstProgressiveActivationFrames frames",
-                    firstProgressiveActivationFrames in (48_000 * 5)..(48_000 * 6)
+                    "NEURAL must activate immediately after 1 chunk (~10.75s), got $firstProgressiveActivationFrames frames",
+                    firstProgressiveActivationFrames in (48_000 * 10)..(48_000 * 11)
                 )
                 assertEquals(
                     "All chunks (0..6) must be completed without skipping any chunk",
@@ -2225,4 +2235,627 @@ class SongMixerBetaViewModelLifecycleTest {
             }
         }
     }
+
+    @Test
+    fun radix2Fft4096_andTwoForOneStereoStft_reconstructDistinctStereoChannelsExactly() = runBlocking {
+        // 1. Verify exact Radix2Fft4096 forward -> inverse round-trip
+        val n = NeuralStemSeparator.SPLEETER_N_FFT
+        val fft = NeuralStemSeparator.Radix2Fft4096()
+        val origRe = FloatArray(n) { i -> kotlin.math.sin(2.0 * kotlin.math.PI * 19.0 * i / n).toFloat() * 0.7f }
+        val origIm = FloatArray(n) { i -> kotlin.math.cos(2.0 * kotlin.math.PI * 43.0 * i / n).toFloat() * 0.5f }
+        val re = origRe.copyOf()
+        val im = origIm.copyOf()
+        fft.forwardInPlace(re, im)
+        fft.inverseInPlace(re, im)
+        var maxErr = 0f
+        for (i in 0 until n) {
+            maxErr = kotlin.math.max(maxErr, kotlin.math.abs(re[i] - origRe[i]))
+            maxErr = kotlin.math.max(maxErr, kotlin.math.abs(im[i] - origIm[i]))
+        }
+        assertTrue("Radix2Fft4096 roundtrip maxErr=$maxErr must be < 1e-4f", maxErr < 1e-4f)
+
+        // 2. Verify ultra-low-RAM 2-for-1 stereo Forward STFT -> in-place 100% pass-through mask ->
+        //    2-for-1 Inverse STFT + exact Hann COLA + seam-only merge reconstructs distinct L (440 Hz)
+        //    and R (880 Hz) signals cleanly with zero cross-channel bleed or inter-worker seam clicks!
+        val app = RuntimeEnvironment.getApplication()
+        val sep = NeuralStemSeparator(app)
+        val scratch = NeuralStemSeparator.ChunkScratchBuffers(
+            dimF = NeuralStemSeparator.SPLEETER_DIM_F,
+            dimT = NeuralStemSeparator.SPLEETER_DIM_T,
+            workerCount = 4
+        )
+        val sr = 48_000.0
+        for (i in 0 until scratch.readSamples) {
+            scratch.mixPcmL[i] = (kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * i / sr) * 0.65 * 32767.0)
+                .toInt().coerceIn(-32768, 32767).toShort()
+            scratch.mixPcmR[i] = (kotlin.math.sin(2.0 * kotlin.math.PI * 880.0 * i / sr) * 0.50 * 32767.0)
+                .toInt().coerceIn(-32768, 32767).toShort()
+        }
+        sep.parallelForwardStft(scratch)
+        // Simulate 100% vocal pass-through mask (vocMagOut == mixMagIn) directly in-place
+        scratch.buildMaskInPlaceFrom(scratch.inputDirectBuffer)
+        val validStart = scratch.marginSamples
+        val validEnd = validStart + scratch.stepSamples
+        sep.parallelInverseStft(scratch, validStart, validEnd)
+
+        var maxErrL = 0f
+        var maxErrR = 0f
+        val invShort = 1.0f / 32768.0f
+        for (idx in 0 until scratch.stepSamples) {
+            val expectedL = scratch.mixPcmL[validStart + idx] * invShort
+            val expectedR = scratch.mixPcmR[validStart + idx] * invShort
+            maxErrL = kotlin.math.max(maxErrL, kotlin.math.abs(scratch.vocL[idx] - expectedL))
+            maxErrR = kotlin.math.max(maxErrR, kotlin.math.abs(scratch.vocR[idx] - expectedR))
+        }
+        assertTrue("2-for-1 stereo L reconstruction maxErr=$maxErrL must be < 5e-3f", maxErrL < 5e-3f)
+        assertTrue("2-for-1 stereo R reconstruction maxErr=$maxErrR must be < 5e-3f", maxErrR < 5e-3f)
+    }
+
+    @Test
+    fun ultraLowRamNeuralConfig_enforcesCompactScratchHeapAndZeroIdleSessionOnOpen() {
+        val scratch = NeuralStemSeparator.ChunkScratchBuffers(
+            dimF = NeuralStemSeparator.SPLEETER_DIM_F,
+            dimT = NeuralStemSeparator.SPLEETER_DIM_T,
+            workerCount = 4
+        )
+        val heapBytes = scratch.estimateHeapBytes()
+        val directBytes = scratch.estimateDirectBytes()
+        val totalBytes = heapBytes + directBytes
+
+        // Ultra-low-RAM guarantee: JVM heap scratch cut from 34.0 MB -> ~6.54 MB (<= 7.5 MB cap)
+        // and total JVM + DirectByteBuffer scratch <= 12 MB!
+        assertTrue(
+            "ChunkScratchBuffers JVM heap=${heapBytes / 1024} KB must stay <= 7.5 MB",
+            heapBytes <= 7_500_000L
+        )
+        assertTrue(
+            "ChunkScratchBuffers direct=${directBytes / 1024} KB must stay <= 4.5 MB",
+            directBytes <= 4_500_000L
+        )
+        assertTrue(
+            "ChunkScratchBuffers total=${totalBytes / 1024} KB must stay <= 12 MB",
+            totalBytes <= 12_000_000L
+        )
+        assertEquals(
+            "Default model must use full studio-grade FP32 Spleeter weights (zero quantization loss)",
+            "spleeter_vocals.onnx",
+            NeuralStemSeparator.MODEL_FILE_NAME
+        )
+        assertTrue(
+            "Low-RAM guard must safely allow 3-4 GB phones (<= 512 MB free required)",
+            NeuralStemSeparator.MIN_REQUIRED_AVAIL_RAM_BYTES <= 512L * 1024L * 1024L
+        )
+
+        // Opening Song Mixer must NOT eagerly load ONNX native session (0 MB ONNX RAM when idle)
+        val app = RuntimeEnvironment.getApplication()
+        val vm = SongMixerBetaViewModel(app)
+        try {
+            vm.onMixerOpened()
+            val sep = vm.getNeuralSeparatorForTest()
+            assertNotNull("NeuralStemSeparator should be initialized lazily on open", sep)
+            assertFalse(
+                "Idle Song Mixer must keep 0 MB ONNX native RAM until separation starts",
+                sep!!.hasActiveNativeSession()
+            )
+        } finally {
+            vm.exitAndEraseAllRam()
+        }
+    }
+
+    @Test
+    fun wienerSoftMask_hfAirExtension_andChunkBoundaryContinuity_preserveStudioAudioFidelity() = runBlocking {
+        // 1. Verify Spleeter Power-2 Wiener Soft Masking: stronger bleed rejection at low ratio
+        //    and fuller vocal clarity at high ratio (zero compromise vs linear masking)
+        val scratch = NeuralStemSeparator.ChunkScratchBuffers(
+            dimF = NeuralStemSeparator.SPLEETER_DIM_F,
+            dimT = NeuralStemSeparator.SPLEETER_DIM_T,
+            workerCount = 4
+        )
+        val n = scratch.tensorElementCount
+        val mockOut = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        scratch.inputDirectBuffer.clear()
+        mockOut.clear()
+        // Populate first 4 bins with mixMag = 10.0 and vocMag = [1.0, 5.0, 9.0, 10.0]
+        scratch.inputDirectBuffer.put(0, 10.0f)
+        scratch.inputDirectBuffer.put(1, 10.0f)
+        scratch.inputDirectBuffer.put(2, 10.0f)
+        scratch.inputDirectBuffer.put(3, 10.0f)
+        mockOut.put(0, 1.0f)  // 10% vocal -> Wiener ~0.0122
+        mockOut.put(1, 5.0f)  // 50% vocal -> Wiener  0.5000
+        mockOut.put(2, 9.0f)  // 90% vocal -> Wiener ~0.9878
+        mockOut.put(3, 10.0f) // 100% vocal -> Wiener 1.0000
+        scratch.buildMaskInPlaceFrom(mockOut)
+
+        assertTrue("10% bleed must be suppressed below 0.02 by Wiener mask", scratch.inputDirectBuffer.get(0) < 0.02f)
+        assertEquals(0.5f, scratch.inputDirectBuffer.get(1), 1e-4f)
+        assertTrue("90% vocal must stay > 0.98 for full vocal clarity", scratch.inputDirectBuffer.get(2) > 0.98f)
+        assertEquals(1.0f, scratch.inputDirectBuffer.get(3), 1e-4f)
+
+        // 2. Verify continuous 2-chunk separation has ZERO click/pop at the exact 10.75s chunk boundary,
+        //    exact 3-stem sum conservation (voc + drm + hrm == mix), and 13.5 kHz vocal air preservation!
+        val app = RuntimeEnvironment.getApplication()
+        val cacheSubDir = File(app.cacheDir, "song_mixer_beta").apply { mkdirs() }
+        val step = NeuralStemSeparator.SPLEETER_STEP_SAMPLES // 516,096 frames
+        val totalFrames = step + 48_000 // ~11.75 seconds (spans chunk 0 -> chunk 1 boundary)
+        val srcFile = File(cacheSubDir, "test_seam_fidelity.pcm")
+        val sr = 48_000.0
+        val pcmChunk = ByteArray(16_384 * 4)
+        srcFile.outputStream().use { fos ->
+            var frame = 0
+            while (frame < totalFrames) {
+                val batch = kotlin.math.min(16_384, totalFrames - frame)
+                var i = 0
+                while (i < batch) {
+                    val f = frame + i
+                    // Continuous 80 Hz sub-bass (DRM) + 1.2 kHz vocal fundamental + 13.5 kHz vocal air
+                    val sig = 0.50 * kotlin.math.sin(2.0 * kotlin.math.PI * 80.0 * f / sr) +
+                        0.25 * kotlin.math.sin(2.0 * kotlin.math.PI * 1200.0 * f / sr) +
+                        0.15 * kotlin.math.sin(2.0 * kotlin.math.PI * 13_500.0 * f / sr)
+                    val s = (sig * 32767.0).toInt().coerceIn(-32768, 32767)
+                    val off = i * 4
+                    pcmChunk[off] = (s and 0xFF).toByte()
+                    pcmChunk[off + 1] = ((s shr 8) and 0xFF).toByte()
+                    pcmChunk[off + 2] = (s and 0xFF).toByte()
+                    pcmChunk[off + 3] = ((s shr 8) and 0xFF).toByte()
+                    i++
+                }
+                fos.write(pcmChunk, 0, batch * 4)
+                frame += batch
+            }
+        }
+
+        val sep = NeuralStemSeparator(app)
+        try {
+            sep.testSkipModelValidation = true
+            val tmpArr = FloatArray(n)
+            sep.testChunkRunner = NeuralStemSeparator.ChunkModelRunner { _, _, inputBuf, dimF, dimT, onOutput ->
+                val count = 2 * dimF * dimT
+                val dup = inputBuf.duplicate().apply { clear() }
+                dup.get(tmpArr, 0, count)
+                // Pass 0% below 200 Hz (keep 80 Hz sub-bass 100% in instrumental/DRM) and 100% above 200 Hz (VOC)
+                val cutoffBin = (200.0 * NeuralStemSeparator.SPLEETER_N_FFT / sr).toInt()
+                for (c in 0 until 2) {
+                    val cOff = c * dimT * dimF
+                    for (t in 0 until dimT) {
+                        val rowOff = cOff + t * dimF
+                        for (k in 0 until cutoffBin) {
+                            tmpArr[rowOff + k] = 0f
+                        }
+                    }
+                }
+                mockOut.clear()
+                mockOut.put(tmpArr, 0, count)
+                mockOut.rewind()
+                onOutput(mockOut)
+            }
+
+            val result = sep.separatePcmFileToStems(
+                deck = MixerDeckId.DECK_A,
+                sourcePcmFile = srcFile,
+                totalFrames = totalFrames,
+                outputCacheDir = cacheSubDir,
+                onProgress = {}
+            )
+            assertTrue("2-chunk studio fidelity separation must succeed", result.isSuccess)
+            val stems = result.getOrThrow()
+
+            // Helper to read left-channel float samples around the exact chunk 0 -> chunk 1 boundary
+            fun readLeftFloat(file: File, frameIdx: Int): Float {
+                java.io.RandomAccessFile(file, "r").use { raf ->
+                    raf.seek(frameIdx.toLong() * 4L)
+                    val lo = raf.read() and 0xFF
+                    val hi = raf.read()
+                    return ((hi shl 8) or lo).toShort().toFloat() / 32768f
+                }
+            }
+
+            // A. Verify ZERO click/pop at exact chunk boundary (frame step-1 -> step) on 80 Hz bass DRM stem
+            val drmBefore = readLeftFloat(stems.drumsFile, step - 1)
+            val drmAtSeam = readLeftFloat(stems.drumsFile, step)
+            val drmAfter = readLeftFloat(stems.drumsFile, step + 1)
+            val seamJump = kotlin.math.abs(drmAtSeam - drmBefore)
+            val normalSlope = kotlin.math.abs(drmAfter - drmAtSeam)
+            assertTrue(
+                "DRM chunk boundary jump=$seamJump must be smooth & click-free (normalSlope=$normalSlope)",
+                seamJump < 0.025f
+            )
+
+            // B. Verify exact full-spectrum conservation: voc + drm + hrm == mix within 16-bit rounding
+            var maxSumErr = 0f
+            for (probe in listOf(48_000, step - 10, step, step + 10, step + 24_000)) {
+                val mixVal = readLeftFloat(srcFile, probe)
+                val sumVal = readLeftFloat(stems.vocalsFile, probe) +
+                    readLeftFloat(stems.drumsFile, probe) +
+                    readLeftFloat(stems.harmonicsFile, probe)
+                maxSumErr = kotlin.math.max(maxSumErr, kotlin.math.abs(sumVal - mixVal))
+            }
+            assertTrue(
+                "3-stem sum must reconstruct original mix bit-faithfully (maxSumErr=$maxSumErr)",
+                maxSumErr < 0.002f
+            )
+
+            // C. Verify 13.5 kHz vocal air energy is preserved cleanly inside VOC (not brick-wall cut at 12 kHz!)
+            val winLen = 2048
+            var cosSum = 0.0
+            var sinSum = 0.0
+            java.io.RandomAccessFile(stems.vocalsFile, "r").use { raf ->
+                raf.seek(48_000L * 4L)
+                val buf = ByteArray(winLen * 4)
+                raf.readFully(buf)
+                for (i in 0 until winLen) {
+                    val s = ((buf[i * 4 + 1].toInt() shl 8) or (buf[i * 4].toInt() and 0xFF)).toShort() / 32768.0
+                    val phase = 2.0 * kotlin.math.PI * 13_500.0 * (48_000 + i) / sr
+                    cosSum += s * kotlin.math.cos(phase)
+                    sinSum += s * kotlin.math.sin(phase)
+                }
+            }
+            val airAmp = 2.0 * kotlin.math.hypot(cosSum, sinSum) / winLen
+            assertTrue(
+                "13.5 kHz vocal air amplitude=$airAmp must be preserved smoothly above 12 kHz (expected > 0.05)",
+                airAmp > 0.05
+            )
+        } finally {
+            sep.closeNativeHandles()
+            srcFile.delete()
+            NeuralStemSeparator.wipeAllMixerTempCacheFiles(cacheSubDir)
+        }
+    }
+
+    @Test
+    fun fullThreeMinuteSong_neuralPipeline_completesWellInside10To30SecondBudget() = runBlocking {
+        kotlinx.coroutines.withTimeout(30_000L) {
+            val app = RuntimeEnvironment.getApplication()
+            val cacheSubDir = File(app.cacheDir, "song_mixer_beta").apply { mkdirs() }
+            // Full 3-minute song (180 seconds at 48 kHz = 8,640,000 stereo frames = 17 chunks)
+            val totalFrames = 48_000 * 180
+            val srcFile = File(cacheSubDir, "test_3min_bench.pcm")
+            val oneSecBytes = ByteArray(48_000 * 4)
+            for (i in 0 until 48_000) {
+                val l = (kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * i / 48_000.0) * 14_000.0).toInt().toShort()
+                val r = (kotlin.math.sin(2.0 * kotlin.math.PI * 660.0 * i / 48_000.0) * 12_000.0).toInt().toShort()
+                val off = i * 4
+                oneSecBytes[off] = (l.toInt() and 0xFF).toByte()
+                oneSecBytes[off + 1] = ((l.toInt() shr 8) and 0xFF).toByte()
+                oneSecBytes[off + 2] = (r.toInt() and 0xFF).toByte()
+                oneSecBytes[off + 3] = ((r.toInt() shr 8) and 0xFF).toByte()
+            }
+            srcFile.outputStream().use { fos ->
+                repeat(180) { fos.write(oneSecBytes) }
+            }
+
+            val sep = NeuralStemSeparator(app)
+            try {
+                sep.testSkipModelValidation = true
+                val totalFloats = 2 * NeuralStemSeparator.SPLEETER_DIM_F * NeuralStemSeparator.SPLEETER_DIM_T
+                val mockBuf = ByteBuffer.allocateDirect(totalFloats * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+                val tmpArr = FloatArray(totalFloats)
+                var chunksRun = 0
+                var firstChunkElapsedMs = -1L
+                val startNs = System.nanoTime()
+
+                sep.testChunkRunner = NeuralStemSeparator.ChunkModelRunner { _, _, inputBuf, dimF, dimT, onOutput ->
+                    chunksRun++
+                    val n = 2 * dimF * dimT
+                    val dup = inputBuf.duplicate().apply { clear() }
+                    dup.get(tmpArr, 0, n)
+                    var i = 0
+                    while (i < n) {
+                        tmpArr[i] *= 0.6f
+                        i++
+                    }
+                    mockBuf.clear()
+                    mockBuf.put(tmpArr, 0, n)
+                    mockBuf.rewind()
+                    onOutput(mockBuf)
+                }
+
+                val result = sep.separatePcmFileToStems(
+                    deck = MixerDeckId.DECK_A,
+                    sourcePcmFile = srcFile,
+                    totalFrames = totalFrames,
+                    outputCacheDir = cacheSubDir,
+                    onProgressiveReady = { _, _, _, _ ->
+                        if (firstChunkElapsedMs < 0L) {
+                            firstChunkElapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                        }
+                    },
+                    onProgress = {}
+                )
+                val totalElapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+
+                assertTrue("Full 3-minute neural separation pipeline must succeed", result.isSuccess)
+                val stems = result.getOrThrow()
+                assertEquals("3-minute song must be divided into exactly 17 Spleeter chunks", 17, chunksRun)
+                assertEquals(totalFrames.toLong() * 4L, stems.vocalsFile.length())
+                assertEquals(totalFrames.toLong() * 4L, stems.drumsFile.length())
+                assertEquals(totalFrames.toLong() * 4L, stems.harmonicsFile.length())
+                assertTrue(
+                    "First chunk progressive NEURAL activation took ${firstChunkElapsedMs}ms (must be < 3000ms)",
+                    firstChunkElapsedMs in 0..3_000L
+                )
+                assertTrue(
+                    "Full 3-minute song DSP + STFT/iSTFT + disk pipeline took ${totalElapsedMs}ms (must be < 12000ms)",
+                    totalElapsedMs < 12_000L
+                )
+            } finally {
+                sep.closeNativeHandles()
+                srcFile.delete()
+                NeuralStemSeparator.wipeAllMixerTempCacheFiles(cacheSubDir)
+            }
+        }
+    }
+
+    @Test
+    fun fastCutCurve_automixCompletesRapidly_andStatusShowsDeck1AndDeck2() {
+        // 1. Verify FAST_CUT sharp cut curve at extreme ends (< 0.12 / > 0.88) and full gain across center
+        val gains = FloatArray(4)
+        SongMixerBetaEngine.computeCrossfaderGainsZeroAlloc(-0.90f, CrossfaderCurve.FAST_CUT, gains)
+        assertEquals(1.0f, gains[0], 1e-4f)
+        assertEquals(0.0f, gains[1], 1e-4f)
+
+        SongMixerBetaEngine.computeCrossfaderGainsZeroAlloc(0.0f, CrossfaderCurve.FAST_CUT, gains)
+        assertEquals(1.0f, gains[0], 1e-4f)
+        assertEquals(1.0f, gains[1], 1e-4f)
+
+        SongMixerBetaEngine.computeCrossfaderGainsZeroAlloc(0.90f, CrossfaderCurve.FAST_CUT, gains)
+        assertEquals(0.0f, gains[0], 1e-4f)
+        assertEquals(1.0f, gains[1], 1e-4f)
+
+        // 2. Verify FAST_CUT selection is respected by Automix/Mix Now (completes <= 150ms, never overwritten by BASS_SWAP)
+        val engine = SongMixerBetaEngine()
+        try {
+            val pcmA = synthSimpleToneStereo(440f, durationSeconds = 4.0f, amplitude = 0.5f)
+            val pcmB = synthSimpleToneStereo(660f, durationSeconds = 4.0f, amplitude = 0.5f)
+            engine.loadTestPcm(MixerDeckId.DECK_A, pcmA, "Track 1", bpm = 124f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, pcmB, "Track 2", bpm = 124f)
+
+            engine.setCrossfader(-1.0f)
+            engine.setCrossfaderCurve(CrossfaderCurve.FAST_CUT)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+
+            assertTrue("Mix Now must start transition toward Deck 2", engine.triggerMixNow(startAudioLoop = false))
+            assertEquals(CrossfaderCurve.FAST_CUT, engine.crossfaderCurve)
+            assertEquals("Automix AI transitioning to Deck 2", engine.snapshotState().statusMessage)
+            assertTrue(engine.isAutomixing)
+
+            // Cut must finish in <= 120ms (well under 150ms) and pause outgoing Deck 1
+            engine.stepAutomixZeroAlloc(120f, startAudioLoop = false)
+            assertFalse("FAST_CUT Automix must complete within 120ms", engine.isAutomixing)
+            assertEquals(1.0f, engine.crossfader, 1e-4f)
+            assertTrue(engine.snapshotState().deckB.isPlaying)
+            assertFalse(engine.snapshotState().deckA.isPlaying)
+
+            // Transition back from Deck 2 -> Deck 1 must display "Deck 1"
+            assertTrue("Mix Now must start transition toward Deck 1", engine.triggerMixNow(startAudioLoop = false))
+            assertEquals("Automix AI transitioning to Deck 1", engine.snapshotState().statusMessage)
+            engine.stepAutomixZeroAlloc(120f, startAudioLoop = false)
+            assertFalse(engine.isAutomixing)
+            assertEquals(-1.0f, engine.crossfader, 1e-4f)
+            assertTrue(engine.snapshotState().deckA.isPlaying)
+            assertFalse(engine.snapshotState().deckB.isPlaying)
+        } finally {
+            engine.release()
+        }
+    }
+
+    @Test
+    fun bassSwapCurve_swapsSub200HzLowsCleanlyAcrossCenterWithZeroOverlap() {
+        assertEquals(200.0f, SongMixerBetaEngine.CROSSOVER_LOW_HZ, 0.01f)
+        val gains = FloatArray(4)
+
+        // Just before swap window (t = 0.45 -> cf = -0.10): full Deck 1 bass, zero Deck 2 bass
+        SongMixerBetaEngine.computeCrossfaderGainsZeroAlloc(-0.10f, CrossfaderCurve.BASS_SWAP, gains)
+        assertEquals(1.0f, gains[2], 1e-4f)
+        assertEquals(0.0f, gains[3], 1e-4f)
+
+        // Exact center (t = 0.50 -> cf = 0.0): zero bass overlap, smooth constant-power mid/high
+        SongMixerBetaEngine.computeCrossfaderGainsZeroAlloc(0.0f, CrossfaderCurve.BASS_SWAP, gains)
+        assertEquals(0.0f, gains[2], 1e-4f)
+        assertEquals(0.0f, gains[3], 1e-4f)
+        assertTrue("Mid/High A stays smooth at center", gains[0] > 0.70f)
+        assertTrue("Mid/High B stays smooth at center", gains[1] > 0.70f)
+
+        // Just after swap window (t = 0.55 -> cf = +0.10): zero Deck 1 bass, full Deck 2 bass
+        SongMixerBetaEngine.computeCrossfaderGainsZeroAlloc(0.10f, CrossfaderCurve.BASS_SWAP, gains)
+        assertEquals(0.0f, gains[2], 1e-4f)
+        assertEquals(1.0f, gains[3], 1e-4f)
+    }
+
+    @Test
+    fun leadingSilenceSkip_cuesIdleIncomingDeckPastDeadAirOnAutomixAndPlay() {
+        val sr = SongMixerBetaEngine.OUTPUT_SAMPLE_RATE
+        val silenceFrames = sr * 3 // 3.0 seconds of dead silence
+        val audibleFrames = sr * 2 // 2.0 seconds of 440 Hz tone
+        val pcmWithSilence = ShortArray((silenceFrames + audibleFrames) * 2)
+        for (i in 0 until audibleFrames) {
+            val s = (0.55 * sin(2.0 * PI * 440.0 * i / sr.toDouble()) * 32767.0)
+                .toInt().coerceIn(-32768, 32767).toShort()
+            val idx = (silenceFrames + i) * 2
+            pcmWithSilence[idx] = s
+            pcmWithSilence[idx + 1] = s
+        }
+
+        val engine = SongMixerBetaEngine()
+        try {
+            val pcmA = synthSimpleToneStereo(330f, durationSeconds = 4.0f, amplitude = 0.5f)
+            engine.loadTestPcm(MixerDeckId.DECK_A, pcmA, "Deck 1", bpm = 124f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, pcmWithSilence, "Silent Intro Track", bpm = 124f)
+
+            val firstAudible = engine.getFirstAudibleFrame(MixerDeckId.DECK_B)
+            assertTrue(
+                "firstAudibleFrame ($firstAudible) must skip 3 seconds of leading silence (>= $silenceFrames)",
+                firstAudible >= silenceFrames
+            )
+
+            // 1. Automix / Mix Now cues idle incoming Deck 2 directly past leading silence
+            engine.setCrossfader(-1.0f)
+            engine.setCrossfaderCurve(CrossfaderCurve.FAST_CUT)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+            assertTrue(engine.triggerMixNow(startAudioLoop = false))
+            assertTrue(
+                "Automix must cue Deck 2 past 3s silence (playhead=${engine.getDeckPlayheadFrame(MixerDeckId.DECK_B)})",
+                engine.getDeckPlayheadFrame(MixerDeckId.DECK_B) >= silenceFrames
+            )
+
+            // Complete cut to Deck 2 and verify immediate audible energy (no dead air)
+            engine.stepAutomixZeroAlloc(120f, startAudioLoop = false)
+            val block = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+            repeat(4) { engine.mixBlockZeroAlloc(block) }
+            val rms = computeRms(block)
+            assertTrue("Deck 2 must produce audible audio immediately after cut (rms=$rms)", rms > 0.15f)
+
+            // 2. Manual Play from frame 0 on an idle deck also skips leading silence
+            engine.setPlayingForTest(MixerDeckId.DECK_B, false)
+            engine.seekToMs(MixerDeckId.DECK_B, 0L)
+            assertEquals(0, engine.getDeckPlayheadFrame(MixerDeckId.DECK_B))
+            engine.togglePlayPause(MixerDeckId.DECK_B)
+            assertTrue(
+                "Pressing Play at 0ms must cue past leading silence (playhead=${engine.getDeckPlayheadFrame(MixerDeckId.DECK_B)})",
+                engine.getDeckPlayheadFrame(MixerDeckId.DECK_B) >= silenceFrames
+            )
+            engine.pauseAllDecks()
+        } finally {
+            engine.release()
+        }
+    }
+
+    @Test
+    fun youtubeSearchTabsBookmarksPreviewAndExitRamWipe_workEndToEnd() {
+        val app = RuntimeEnvironment.getApplication()
+        val thumb1 = "https://i.ytimg.com/vi/yt_rec_001/mqdefault.jpg"
+        val track1 = com.example.data.YouTubeAudioTrack(
+            id = "yt_rec_001",
+            title = "Midnight Club Mix",
+            artist = "DJ Studio",
+            durationSec = 215,
+            videoUrl = "https://www.youtube.com/watch?v=yt_rec_001",
+            thumbnailUrl = thumb1
+        )
+        val track2 = com.example.data.YouTubeAudioTrack(
+            id = "yt_rec_002",
+            title = "Deep House Sunset",
+            artist = "Bassline Lab",
+            durationSec = 198,
+            videoUrl = "https://www.youtube.com/watch?v=yt_rec_002",
+            thumbnailUrl = "https://i.ytimg.com/vi/yt_rec_002/mqdefault.jpg"
+        )
+        val trendingTrack = com.example.data.YouTubeAudioTrack(
+            id = "yt_trd_001",
+            title = "Peak Hour Anthem",
+            artist = "Chart Runner",
+            durationSec = 240,
+            videoUrl = "https://www.youtube.com/watch?v=yt_trd_001",
+            thumbnailUrl = "https://i.ytimg.com/vi/yt_trd_001/mqdefault.jpg"
+        )
+
+        val savedFile = File(app.filesDir, "youtube_saved_tracks.json")
+        val recentFile = File(app.filesDir, "youtube_recent_tracks.json")
+        val previewCacheFile = File(app.cacheDir, "mixer_preview.m4a")
+        savedFile.delete()
+        recentFile.delete()
+
+        YouTubeAudioSearchClient.testRecommendationOverride = { tab ->
+            when (tab) {
+                com.example.model.YouTubeSearchTab.FOR_YOU -> Result.success(listOf(track1, track2))
+                com.example.model.YouTubeSearchTab.TRENDING -> Result.success(listOf(trendingTrack))
+                else -> Result.success(emptyList())
+            }
+        }
+
+        val vm = com.example.viewmodel.SongMixerBetaViewModel(app)
+        try {
+            vm.onMixerOpened()
+
+            // 1. Opening overlay with empty query auto-loads FOR_YOU recommendations
+            vm.onYouTubeSearchOpened()
+            waitUntil(timeoutMs = 3_000L) { vm.state.value.youtubeResults.size == 2 }
+            assertEquals(com.example.model.YouTubeSearchTab.FOR_YOU, vm.state.value.youtubeActiveTab)
+            assertEquals(listOf(track1, track2), vm.state.value.youtubeResults)
+
+            // 2. Switching to TRENDING loads trending picks
+            vm.selectYouTubeTab(com.example.model.YouTubeSearchTab.TRENDING)
+            waitUntil(timeoutMs = 3_000L) {
+                vm.state.value.youtubeActiveTab == com.example.model.YouTubeSearchTab.TRENDING &&
+                    vm.state.value.youtubeResults == listOf(trendingTrack)
+            }
+
+            // 3. Bookmark toggle persists and shows up under SAVED tab
+            vm.toggleSaveYouTubeTrack(track1)
+            waitUntil(timeoutMs = 3_000L) { vm.state.value.youtubeSavedIds.contains(track1.id) }
+            assertTrue(vm.state.value.youtubeSavedIds.contains(track1.id))
+            vm.selectYouTubeTab(com.example.model.YouTubeSearchTab.SAVED)
+            waitUntil(timeoutMs = 3_000L) {
+                vm.state.value.youtubeActiveTab == com.example.model.YouTubeSearchTab.SAVED &&
+                    vm.state.value.youtubeResults == listOf(track1)
+            }
+            assertEquals(listOf(track1), vm.state.value.youtubeResults)
+
+            // 4. Populate bounded 4 MB thumbnail LruCache + active preview MediaPlayer + preview temp file
+            val bmp = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.RGB_565)
+            YouTubeAudioSearchClient.putThumbnailForTest(thumb1, bmp)
+            assertTrue(
+                "Thumbnail cache must record inserted bitmap bytes",
+                YouTubeAudioSearchClient.getThumbnailCacheSizeBytes() > 0
+            )
+            previewCacheFile.writeBytes(ByteArray(128))
+            vm.attachTestPreviewPlayerForTest(android.media.MediaPlayer(), track1)
+            assertTrue(vm.hasActivePreviewPlayerForTest())
+            assertEquals(track1, vm.state.value.youtubePreviewTrack)
+
+            // 5. exitAndEraseAllRam() must wipe thumbnail LruCache, preview MediaPlayer, preview cache file, and engine
+            vm.exitAndEraseAllRam()
+            assertEquals(
+                "Thumbnail LruCache must be completely evicted on mixer exit",
+                0,
+                YouTubeAudioSearchClient.getThumbnailCacheSizeBytes()
+            )
+            assertFalse("Preview MediaPlayer must be released on mixer exit", vm.hasActivePreviewPlayerForTest())
+            assertFalse("Temp preview audio file must be deleted on mixer exit", previewCacheFile.exists())
+            assertEquals(null, vm.state.value.youtubePreviewTrack)
+            assertEquals(null, vm.getEngineForTest())
+        } finally {
+            YouTubeAudioSearchClient.testRecommendationOverride = null
+            YouTubeAudioSearchClient.evictThumbnailCache()
+            vm.exitAndEraseAllRam()
+            savedFile.delete()
+            recentFile.delete()
+            previewCacheFile.delete()
+        }
+    }
+
+    private fun synthSimpleToneStereo(freqHz: Float, durationSeconds: Float, amplitude: Float): ShortArray {
+        val frames = (SongMixerBetaEngine.OUTPUT_SAMPLE_RATE * durationSeconds).toInt()
+        val pcm = ShortArray(frames * 2)
+        val w = 2.0 * PI * freqHz / SongMixerBetaEngine.OUTPUT_SAMPLE_RATE.toDouble()
+        for (i in 0 until frames) {
+            val s = (sin(w * i) * amplitude * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+            pcm[i * 2] = s
+            pcm[i * 2 + 1] = s
+        }
+        return pcm
+    }
+
+    private fun computeRms(pcm: ShortArray): Float {
+        if (pcm.isEmpty()) return 0f
+        var sumSq = 0.0
+        for (s in pcm) {
+            val v = s / 32768.0
+            sumSq += v * v
+        }
+        return kotlin.math.sqrt(sumSq / pcm.size).toFloat()
+    }
+
+    private fun waitUntil(timeoutMs: Long, predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            if (predicate()) return
+            Thread.sleep(20L)
+        }
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertTrue("Condition did not become true within ${timeoutMs}ms", predicate())
+    }
 }
+

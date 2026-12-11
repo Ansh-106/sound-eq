@@ -1,9 +1,13 @@
 package com.example.data
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.util.LruCache
 import androidx.compose.runtime.Immutable
+import com.example.model.YouTubeSearchTab
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Cookie
@@ -29,6 +33,7 @@ import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -39,6 +44,7 @@ import java.net.URI
 import java.net.UnknownHostException
 import java.security.SecureRandom
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -169,6 +175,17 @@ object YouTubeAudioSearchClient {
             .build()
     }
 
+    private const val THUMBNAIL_CACHE_MAX_BYTES = 4 * 1024 * 1024 // 4 MB strict RAM cap
+    private const val THUMBNAIL_TARGET_PX = 128
+    private const val MAX_THUMBNAIL_BYTES = 512 * 1024 // 512 KB per thumbnail safety cap
+
+    private val thumbnailCache = object : LruCache<String, Bitmap>(THUMBNAIL_CACHE_MAX_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            value.allocationByteCount.coerceAtLeast(1)
+    }
+
+    private val recommendationCache = ConcurrentHashMap<YouTubeSearchTab, List<YouTubeAudioTrack>>()
+
     @Volatile
     internal var testDownloadClientOverride: OkHttpClient? = null
 
@@ -176,7 +193,13 @@ object YouTubeAudioSearchClient {
     internal var testSearchClientOverride: OkHttpClient? = null
 
     @Volatile
+    internal var testThumbnailClientOverride: OkHttpClient? = null
+
+    @Volatile
     internal var testPrimarySearchErrorOverride: Throwable? = null
+
+    @Volatile
+    internal var testRecommendationOverride: (suspend (YouTubeSearchTab) -> Result<List<YouTubeAudioTrack>>)? = null
 
     private val newPipeDownloader: OkHttpNewPipeDownloader by lazy {
         OkHttpNewPipeDownloader(okHttpClient)
@@ -573,6 +596,138 @@ object YouTubeAudioSearchClient {
             webErr ?: androidErr ?: primaryErr ?: IOException("YouTube search failed")
         )
     }
+
+    /**
+     * Fetches Instagram Notes-style discovery tracks for [YouTubeSearchTab.FOR_YOU] or
+     * [YouTubeSearchTab.TRENDING] via the hardened InnerTube JSON search client (with in-memory
+     * session caching cleared on mixer exit via [evictThumbnailCache]).
+     */
+    suspend fun fetchRecommendations(tab: YouTubeSearchTab): Result<List<YouTubeAudioTrack>> =
+        withContext(Dispatchers.IO) {
+            testRecommendationOverride?.let { return@withContext it(tab) }
+            if (tab != YouTubeSearchTab.FOR_YOU && tab != YouTubeSearchTab.TRENDING) {
+                return@withContext Result.success(emptyList())
+            }
+            recommendationCache[tab]?.takeIf { it.isNotEmpty() }?.let { cached ->
+                return@withContext Result.success(cached)
+            }
+
+            val query = when (tab) {
+                YouTubeSearchTab.FOR_YOU -> "top hit music songs official audio"
+                YouTubeSearchTab.TRENDING -> "trending music songs official audio"
+                else -> return@withContext Result.success(emptyList())
+            }
+
+            // Use hardened InnerTube JSON endpoint first for fast, zero-HTML discovery
+            val androidRes = runCatching { searchViaInnerTube(query = query, useAndroidClient = true) }
+            if (androidRes.exceptionOrNull() is CancellationException) throw androidRes.exceptionOrNull()!!
+            val androidTracks = androidRes.getOrNull().orEmpty()
+            if (androidTracks.isNotEmpty()) {
+                recommendationCache[tab] = androidTracks
+                return@withContext Result.success(androidTracks)
+            }
+
+            currentCoroutineContext().ensureActive()
+            val webRes = runCatching { searchViaInnerTube(query = query, useAndroidClient = false) }
+            if (webRes.exceptionOrNull() is CancellationException) throw webRes.exceptionOrNull()!!
+            val webTracks = webRes.getOrNull().orEmpty()
+            if (webTracks.isNotEmpty()) {
+                recommendationCache[tab] = webTracks
+                return@withContext Result.success(webTracks)
+            }
+
+            currentCoroutineContext().ensureActive()
+            val fallbackRes = searchSongs(query)
+            fallbackRes.onSuccess { tracks ->
+                if (tracks.isNotEmpty()) {
+                    recommendationCache[tab] = tracks
+                }
+            }
+            fallbackRes
+        }
+
+    fun getCachedThumbnail(url: String?): Bitmap? {
+        val safeUrl = validateSafeHttpsUrl(url) ?: return null
+        return thumbnailCache.get(safeUrl)
+    }
+
+    /**
+     * Loads and downsamples a song thumbnail to `<= 128x128` (`RGB_565`) on [Dispatchers.IO]
+     * using the hardened [okHttpClient] and caches it in a strict `4 MB` [LruCache].
+     */
+    suspend fun fetchThumbnailBitmap(url: String?): Bitmap? = withContext(Dispatchers.IO) {
+        val safeUrl = validateSafeHttpsUrl(url) ?: return@withContext null
+        thumbnailCache.get(safeUrl)?.let { return@withContext it }
+
+        val client = testThumbnailClientOverride ?: okHttpClient
+        val req = okhttp3.Request.Builder()
+            .url(safeUrl)
+            .get()
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "image/*")
+            .build()
+
+        runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body ?: return@use null
+                val contentLength = body.contentLength()
+                if (contentLength > MAX_THUMBNAIL_BYTES) return@use null
+
+                val bytes = body.byteStream().use { input ->
+                    val out = ByteArrayOutputStream(16 * 1024)
+                    val buf = ByteArray(8 * 1024)
+                    var total = 0
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > MAX_THUMBNAIL_BYTES) return@use null
+                        out.write(buf, 0, read)
+                    }
+                    out.toByteArray()
+                } ?: return@use null
+
+                if (bytes.isEmpty()) return@use null
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+                val outW = boundsOpts.outWidth
+                val outH = boundsOpts.outHeight
+                if (outW <= 0 || outH <= 0) return@use null
+
+                var sampleSize = 1
+                while ((outW / (sampleSize * 2)) >= THUMBNAIL_TARGET_PX &&
+                    (outH / (sampleSize * 2)) >= THUMBNAIL_TARGET_PX
+                ) {
+                    sampleSize *= 2
+                }
+
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)?.also { bmp ->
+                    thumbnailCache.put(safeUrl, bmp)
+                }
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Evicts the entire 4 MB thumbnail [LruCache] and clears session recommendation caches
+     * so exiting Song Mixer (Beta) leaves 0 bytes of YouTube UI caches in RAM.
+     */
+    fun evictThumbnailCache() {
+        thumbnailCache.evictAll()
+        recommendationCache.clear()
+    }
+
+    internal fun putThumbnailForTest(url: String, bitmap: Bitmap) {
+        val safeUrl = validateSafeHttpsUrl(url) ?: return
+        thumbnailCache.put(safeUrl, bitmap)
+    }
+
+    internal fun getThumbnailCacheSizeBytes(): Int = thumbnailCache.size()
 
     private fun searchViaNewPipe(trimmedQuery: String): List<YouTubeAudioTrack> {
         ensureInitialized()

@@ -76,6 +76,18 @@ enum class CrossfaderCurve(val id: String, val label: String) {
     }
 }
 
+enum class YouTubeSearchTab(val id: String, val label: String) {
+    FOR_YOU("for_you", "For You"),
+    TRENDING("trending", "Trending"),
+    SAVED("saved", "Saved"),
+    RECENT("recent", "Recent");
+
+    companion object {
+        fun fromId(id: String?): YouTubeSearchTab =
+            entries.firstOrNull { it.id == id } ?: FOR_YOU
+    }
+}
+
 @Immutable
 data class DeckUiState(
     val deckId: MixerDeckId,
@@ -221,7 +233,13 @@ data class SongMixerBetaState(
     val audioSessionId: Int = 0,
     val statusMessage: String? = null,
     val youtubeQuery: String = "",
+    val youtubeActiveTab: YouTubeSearchTab = YouTubeSearchTab.FOR_YOU,
     val youtubeResults: List<YouTubeAudioTrack> = emptyList(),
+    val youtubeSavedIds: Set<String> = emptySet(),
+    val youtubePreviewTrack: YouTubeAudioTrack? = null,
+    val isYouTubePreviewLoading: Boolean = false,
+    val isYouTubePreviewPlaying: Boolean = false,
+    val youtubePreviewError: String? = null,
     val isSearchingYouTube: Boolean = false,
     val resolvingYouTubeTrackId: String? = null,
     val youtubeError: String? = null,
