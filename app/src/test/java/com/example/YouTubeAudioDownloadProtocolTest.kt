@@ -4,6 +4,7 @@ import com.example.data.AudioStreamCandidate
 import com.example.data.ResolvedYouTubeAudio
 import com.example.data.YouTubeAudioSearchClient
 import kotlinx.coroutines.runBlocking
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
@@ -271,5 +272,391 @@ class YouTubeAudioDownloadProtocolTest {
             YouTubeAudioSearchClient.testDownloadClientOverride = null
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun newPipeDownloader_attachesJsonContentTypeAndConsentHeaders_andClearsCookieJarOnHtml() {
+        YouTubeAudioSearchClient.sessionCookieJar.resetToConsentSeedForTest()
+        val ytUrl = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false".toHttpUrl()
+        val seededCookies = YouTubeAudioSearchClient.sessionCookieJar.loadForRequest(ytUrl)
+        assertTrue(
+            "CookieJar must pre-seed SOCS=CAI for .youtube.com",
+            seededCookies.any { it.name == "SOCS" && it.value == "CAI" }
+        )
+
+        // Add a stale/poisoned cookie alongside SOCS=CAI to verify HTML triggers full CookieJar clear
+        val staleCookie = okhttp3.Cookie.Builder()
+            .domain("youtube.com")
+            .path("/")
+            .name("CONSENT")
+            .value("PENDING+999")
+            .expiresAt(System.currentTimeMillis() + 86_400_000L)
+            .secure()
+            .build()
+        YouTubeAudioSearchClient.sessionCookieJar.saveFromResponse(ytUrl, listOf(staleCookie))
+        assertTrue(YouTubeAudioSearchClient.sessionCookieJar.cookieCount() >= 2)
+
+        var seenContentType: String? = null
+        var seenHeaderContentType: String? = null
+        var seenCookie: String? = null
+        var seenAcceptLanguage: String? = null
+
+        val mockClient = okhttp3.OkHttpClient.Builder()
+            .cookieJar(YouTubeAudioSearchClient.sessionCookieJar)
+            .addInterceptor { chain ->
+                val req = chain.request()
+                seenContentType = req.body?.contentType()?.toString()
+                seenHeaderContentType = req.header("Content-Type")
+                seenCookie = req.header("Cookie")
+                seenAcceptLanguage = req.header("Accept-Language")
+                okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .addHeader("Content-Type", "text/html; charset=utf-8")
+                    .body("<!doctype html><html><body>Consent</body></html>".toResponseBody("text/html; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val downloader = YouTubeAudioSearchClient.createNewPipeDownloaderForTest(mockClient)
+        val npRequest = org.schabi.newpipe.extractor.downloader.Request.newBuilder()
+            .post(
+                "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+                """{"query":"I Want You Sharn"}""".toByteArray(Charsets.UTF_8)
+            )
+            .build()
+
+        val resp = downloader.execute(npRequest)
+        assertEquals(200, resp.responseCode())
+        assertEquals("application/json; charset=utf-8", seenContentType?.lowercase(java.util.Locale.US))
+        assertEquals("application/json; charset=utf-8", seenHeaderContentType?.lowercase(java.util.Locale.US))
+        assertTrue("Expected SOCS=CAI in Cookie header, got: $seenCookie", seenCookie.orEmpty().contains("SOCS=CAI"))
+        assertEquals("en-US,en;q=0.9", seenAcceptLanguage)
+        assertEquals(
+            "CookieJar must be cleared immediately when /youtubei/v1/ returns text/html",
+            0,
+            YouTubeAudioSearchClient.sessionCookieJar.cookieCount()
+        )
+        YouTubeAudioSearchClient.sessionCookieJar.resetToConsentSeedForTest()
+    }
+
+    @Test
+    fun searchSongs_fallsBackToInnerTubeAndroidAndWebWhenPrimaryThrowsHtmlError() = runBlocking {
+        val sampleJson = """
+            {
+              "contents": {
+                "sectionListRenderer": {
+                  "contents": [
+                    {
+                      "itemSectionRenderer": {
+                        "contents": [
+                          {
+                            "videoRenderer": {
+                              "videoId": "sharn123456",
+                              "title": { "runs": [{ "text": "I Want You - Sharn" }] },
+                              "ownerText": { "runs": [{ "text": "Sharn" }] },
+                              "lengthText": { "simpleText": "3:12" },
+                              "thumbnail": {
+                                "thumbnails": [
+                                  { "url": "https://i.ytimg.com/vi/sharn123456/hqdefault.jpg" }
+                                ]
+                              },
+                              "navigationEndpoint": {
+                                "commandMetadata": {
+                                  "webCommandMetadata": { "url": "/watch?v=sharn123456" }
+                                }
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        // Case A: Primary throws "Got HTML document, expected JSON response..." -> Fallback 1 (ANDROID) succeeds
+        val recordedBodiesA = mutableListOf<String>()
+        val recordedContentTypesA = mutableListOf<String?>()
+        val mockAndroidSuccess = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                recordedContentTypesA.add(req.body?.contentType()?.toString())
+                val buf = okio.Buffer()
+                req.body?.writeTo(buf)
+                recordedBodiesA.add(buf.readUtf8())
+                okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .addHeader("Content-Type", "application/json; charset=utf-8")
+                    .body(sampleJson.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        YouTubeAudioSearchClient.testPrimarySearchErrorOverride =
+            RuntimeException("Got HTML document, expected JSON response (latest url was: \"http://consent.youtube.com\")")
+        YouTubeAudioSearchClient.testSearchClientOverride = mockAndroidSuccess
+        try {
+            val resA = YouTubeAudioSearchClient.searchSongs("I Want You Sharn")
+            assertTrue("Expected Fallback 1 ANDROID success, got: ${resA.exceptionOrNull()}", resA.isSuccess)
+            val tracksA = resA.getOrThrow()
+            assertEquals(1, tracksA.size)
+            assertEquals("sharn123456", tracksA[0].id)
+            assertEquals("I Want You - Sharn", tracksA[0].title)
+            assertEquals("Sharn", tracksA[0].artist)
+            assertEquals(192, tracksA[0].durationSec)
+            assertEquals(1, recordedBodiesA.size)
+            val bodyJsonA = org.json.JSONObject(recordedBodiesA[0]).getJSONObject("context").getJSONObject("client")
+            assertEquals("ANDROID", bodyJsonA.getString("clientName"))
+            assertEquals("19.44.38", bodyJsonA.getString("clientVersion"))
+            assertEquals("en", bodyJsonA.getString("hl"))
+            assertEquals("IN", bodyJsonA.getString("gl"))
+            assertTrue(recordedContentTypesA[0].orEmpty().contains("application/json"))
+        } finally {
+            YouTubeAudioSearchClient.testPrimarySearchErrorOverride = null
+            YouTubeAudioSearchClient.testSearchClientOverride = null
+        }
+
+        // Case B: Primary throws HTML error AND Fallback 1 (ANDROID) returns HTML -> Fallback 2 (WEB with SOCS=CAI) succeeds
+        var callCountB = 0
+        val clientNamesSeen = mutableListOf<String>()
+        var webCookieSeen: String? = null
+        val mockWebFallbackSuccess = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                callCountB++
+                val buf = okio.Buffer()
+                req.body?.writeTo(buf)
+                val clientName = org.json.JSONObject(buf.readUtf8())
+                    .getJSONObject("context")
+                    .getJSONObject("client")
+                    .getString("clientName")
+                clientNamesSeen.add(clientName)
+                if (callCountB == 1) {
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .addHeader("Content-Type", "text/html; charset=utf-8")
+                        .body("<html><body>consent wall</body></html>".toResponseBody("text/html".toMediaType()))
+                        .build()
+                } else {
+                    webCookieSeen = req.header("Cookie")
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .addHeader("Content-Type", "application/json; charset=utf-8")
+                        .body(sampleJson.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                }
+            }
+            .build()
+
+        YouTubeAudioSearchClient.testPrimarySearchErrorOverride =
+            RuntimeException("Got HTML document, expected JSON response (latest url was: \"http)")
+        YouTubeAudioSearchClient.testSearchClientOverride = mockWebFallbackSuccess
+        try {
+            val resB = YouTubeAudioSearchClient.searchSongs("I Want You Sharn")
+            assertTrue("Expected Fallback 2 WEB success, got: ${resB.exceptionOrNull()}", resB.isSuccess)
+            assertEquals(listOf("ANDROID", "WEB"), clientNamesSeen)
+            assertTrue("Fallback 2 WEB must include SOCS=CAI cookie, got: $webCookieSeen", webCookieSeen.orEmpty().contains("SOCS=CAI"))
+            assertEquals(1, resB.getOrThrow().size)
+        } finally {
+            YouTubeAudioSearchClient.testPrimarySearchErrorOverride = null
+            YouTubeAudioSearchClient.testSearchClientOverride = null
+            YouTubeAudioSearchClient.sessionCookieJar.resetToConsentSeedForTest()
+        }
+    }
+
+    @Test
+    fun parseInnerTubeSearchTracks_extractsTracksSkipsLivestreamsAndRejectsUnsafeUrls() {
+        val rawJson = """
+            {
+              "contents": {
+                "twoColumnSearchResultsRenderer": {
+                  "primaryContents": {
+                    "sectionListRenderer": {
+                      "contents": [
+                        {
+                          "itemSectionRenderer": {
+                            "contents": [
+                              {
+                                "videoRenderer": {
+                                  "videoId": "validVid001",
+                                  "title": { "runs": [{ "text": "I Want You" }] },
+                                  "longBylineText": { "runs": [{ "text": "Sharn" }] },
+                                  "lengthText": { "simpleText": "3:12" },
+                                  "thumbnail": {
+                                    "thumbnails": [
+                                      { "url": "https://i.ytimg.com/vi/validVid001/hqdefault.jpg" }
+                                    ]
+                                  },
+                                  "navigationEndpoint": {
+                                    "commandMetadata": {
+                                      "webCommandMetadata": { "url": "/watch?v=validVid001" }
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "compactVideoRenderer": {
+                                  "videoId": "validVid002",
+                                  "title": { "simpleText": "Hour Long Studio Mix" },
+                                  "shortBylineText": { "runs": [{ "text": "Mix Artist" }] },
+                                  "lengthText": { "simpleText": "1:02:05" },
+                                  "thumbnail": {
+                                    "thumbnails": [
+                                      { "url": "http://127.0.0.1/private_thumb.jpg" }
+                                    ]
+                                  },
+                                  "navigationEndpoint": {
+                                    "commandMetadata": {
+                                      "webCommandMetadata": { "url": "https://www.youtube.com/watch?v=validVid002" }
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "videoRenderer": {
+                                  "videoId": "liveStream01",
+                                  "title": { "runs": [{ "text": "24/7 Live Radio" }] },
+                                  "ownerText": { "runs": [{ "text": "Live Channel" }] },
+                                  "badges": [
+                                    { "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE" } }
+                                  ],
+                                  "thumbnail": {
+                                    "thumbnails": [{ "url": "https://i.ytimg.com/vi/liveStream01/hqdefault.jpg" }]
+                                  }
+                                }
+                              },
+                              {
+                                "videoRenderer": {
+                                  "videoId": "zeroDur001",
+                                  "title": { "runs": [{ "text": "Zero Duration" }] },
+                                  "lengthText": { "simpleText": "0:00" }
+                                }
+                              },
+                              {
+                                "videoRenderer": {
+                                  "videoId": "unsafeUrl01",
+                                  "title": { "runs": [{ "text": "SSRF Pivot Video" }] },
+                                  "lengthText": { "simpleText": "2:30" },
+                                  "navigationEndpoint": {
+                                    "commandMetadata": {
+                                      "webCommandMetadata": { "url": "http://192.168.1.50/watch?v=unsafeUrl01" }
+                                    }
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsed = YouTubeAudioSearchClient.parseInnerTubeSearchTracks(rawJson)
+        assertEquals("Expected only the 2 valid non-live HTTPS tracks, got: $parsed", 2, parsed.size)
+
+        assertEquals("validVid001", parsed[0].id)
+        assertEquals("I Want You", parsed[0].title)
+        assertEquals("Sharn", parsed[0].artist)
+        assertEquals(192, parsed[0].durationSec)
+        assertEquals("https://i.ytimg.com/vi/validVid001/hqdefault.jpg", parsed[0].thumbnailUrl)
+        assertEquals("https://www.youtube.com/watch?v=validVid001", parsed[0].videoUrl)
+
+        assertEquals("validVid002", parsed[1].id)
+        assertEquals("Hour Long Studio Mix", parsed[1].title)
+        assertEquals("Mix Artist", parsed[1].artist)
+        assertEquals(3725, parsed[1].durationSec)
+        assertEquals(null, parsed[1].thumbnailUrl)
+        assertEquals("https://www.youtube.com/watch?v=validVid002", parsed[1].videoUrl)
+    }
+
+    @Test
+    fun searchFallbackAndUrls_enforceStrictSsrfAndCleartextValidation() {
+        org.junit.Assert.assertNotNull(
+            YouTubeAudioSearchClient.validateSafeHttpsUrl(YouTubeAudioSearchClient.INNERTUBE_SEARCH_URL)
+        )
+        // Reject cleartext HTTP, loopback, RFC1918, CGNAT, and credentialed URLs
+        org.junit.Assert.assertNull(YouTubeAudioSearchClient.validateSafeHttpsUrl("http://www.youtube.com/youtubei/v1/search"))
+        org.junit.Assert.assertNull(YouTubeAudioSearchClient.validateSafeHttpsUrl("https://127.0.0.1/youtubei/v1/search"))
+        org.junit.Assert.assertNull(YouTubeAudioSearchClient.validateSafeHttpsUrl("https://10.0.0.1/youtubei/v1/search"))
+        org.junit.Assert.assertNull(YouTubeAudioSearchClient.validateSafeHttpsUrl("https://192.168.1.10/youtubei/v1/search"))
+        org.junit.Assert.assertNull(YouTubeAudioSearchClient.validateSafeHttpsUrl("https://172.16.5.4/youtubei/v1/search"))
+        org.junit.Assert.assertNull(YouTubeAudioSearchClient.validateSafeHttpsUrl("https://100.64.0.1/youtubei/v1/search"))
+        org.junit.Assert.assertNull(YouTubeAudioSearchClient.validateSafeHttpsUrl("https://[::1]/youtubei/v1/search"))
+        org.junit.Assert.assertNull(YouTubeAudioSearchClient.validateSafeHttpsUrl("https://user:pass@www.youtube.com/watch?v=abc"))
+
+        // Redirect downgrades / private pivots blocked
+        org.junit.Assert.assertNull(
+            YouTubeAudioSearchClient.validateRedirectTarget(
+                YouTubeAudioSearchClient.INNERTUBE_SEARCH_URL,
+                "http://consent.youtube.com/m?continue=https://www.youtube.com"
+            )
+        )
+        org.junit.Assert.assertNull(
+            YouTubeAudioSearchClient.validateRedirectTarget(
+                YouTubeAudioSearchClient.INNERTUBE_SEARCH_URL,
+                "https://127.0.0.1/admin"
+            )
+        )
+        org.junit.Assert.assertNotNull(
+            YouTubeAudioSearchClient.validateRedirectTarget(
+                YouTubeAudioSearchClient.INNERTUBE_SEARCH_URL,
+                "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+            )
+        )
+
+        // DNS rebinding to private/loopback blocked
+        val dnsBlocked = runCatching {
+            YouTubeAudioSearchClient.validateResolvedAddresses(
+                "www.youtube.com",
+                listOf(java.net.InetAddress.getByName("127.0.0.1"))
+            )
+        }
+        assertTrue(dnsBlocked.exceptionOrNull() is java.net.UnknownHostException)
+
+        // Network interceptor blocks cleartext redirect Location
+        val interceptorClient = okhttp3.OkHttpClient.Builder()
+            .addInterceptor(YouTubeAudioSearchClient.safeRedirectNetworkInterceptor)
+            .addInterceptor { chain ->
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(302)
+                    .message("Found")
+                    .addHeader("Location", "http://consent.youtube.com/")
+                    .body("".toResponseBody(null))
+                    .build()
+            }
+            .build()
+        val redirectBlocked = runCatching {
+            interceptorClient.newCall(
+                okhttp3.Request.Builder().url(YouTubeAudioSearchClient.INNERTUBE_SEARCH_URL).get().build()
+            ).execute().close()
+        }
+        assertTrue(
+            "Redirect interceptor must block HTTPS->HTTP downgrade, got: ${redirectBlocked.exceptionOrNull()}",
+            redirectBlocked.isFailure
+        )
+        assertTrue(
+            "Expected Blocked unsafe redirect target, got: ${redirectBlocked.exceptionOrNull()?.message}",
+            redirectBlocked.exceptionOrNull()?.message?.contains("Blocked unsafe redirect target") == true
+        )
     }
 }

@@ -107,6 +107,12 @@ object YouTubeAudioSearchClient {
         "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
     private const val ANDROID_USER_AGENT =
         "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip"
+    private const val ANDROID_SEARCH_CLIENT_VERSION = "19.44.38"
+    private const val ANDROID_SEARCH_USER_AGENT =
+        "com.google.android.youtube/19.44.38 (Linux; U; Android 14; en_US) gzip"
+    private const val WEB_SEARCH_CLIENT_VERSION = "2.20241120.01.00"
+    private const val ACCEPT_LANGUAGE_EN_US = "en-US,en;q=0.9"
+    private val VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{6,32}$")
 
     private const val CONNECT_TIMEOUT_SEC = 10L
     private const val READ_TIMEOUT_SEC = 15L
@@ -125,6 +131,7 @@ object YouTubeAudioSearchClient {
     private const val INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
     private const val INNERTUBE_GAPIS_PLAYER_URL = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
     private const val INNERTUBE_VISITOR_ID_URL = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false"
+    internal const val INNERTUBE_SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
     private const val YOUTUBE_ORIGIN = "https://www.youtube.com"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val CPN_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -135,7 +142,7 @@ object YouTubeAudioSearchClient {
 
     private val initialized = AtomicBoolean(false)
 
-    private val sessionCookieJar = InMemorySessionCookieJar()
+    internal val sessionCookieJar = InMemorySessionCookieJar()
 
     internal val safePublicDns: Dns = SafePublicDns()
 
@@ -165,9 +172,18 @@ object YouTubeAudioSearchClient {
     @Volatile
     internal var testDownloadClientOverride: OkHttpClient? = null
 
+    @Volatile
+    internal var testSearchClientOverride: OkHttpClient? = null
+
+    @Volatile
+    internal var testPrimarySearchErrorOverride: Throwable? = null
+
     private val newPipeDownloader: OkHttpNewPipeDownloader by lazy {
         OkHttpNewPipeDownloader(okHttpClient)
     }
+
+    internal fun createNewPipeDownloaderForTest(client: OkHttpClient): Downloader =
+        OkHttpNewPipeDownloader(client)
 
     /**
      * Initializes NewPipeExtractor once safely with an explicitly supported localization
@@ -507,49 +523,328 @@ object YouTubeAudioSearchClient {
     }
 
     /**
-     * Searches YouTube for audio tracks asynchronously on [Dispatchers.IO] via `NewPipeExtractor`.
+     * Searches YouTube for audio tracks asynchronously on [Dispatchers.IO] via `NewPipeExtractor`,
+     * automatically falling back to direct InnerTube `ANDROID` and `WEB` JSON search endpoints
+     * if YouTube serves an HTML consent/redirect page or empty stream list.
      */
     suspend fun searchSongs(query: String): Result<List<YouTubeAudioTrack>> = withContext(Dispatchers.IO) {
         val trimmed = query.trim().take(120)
         if (trimmed.isEmpty()) return@withContext Result.success(emptyList())
 
-        runCatching {
-            ensureInitialized()
-            val extractor = ServiceList.YouTube.getSearchExtractor(trimmed)
-            extractor.fetchPage()
-
-            val items = extractor.initialPage.items
-            val tracks = ArrayList<YouTubeAudioTrack>(MAX_SEARCH_RESULTS)
-            for (item in items) {
-                if (tracks.size >= MAX_SEARCH_RESULTS) break
-                if (item !is StreamInfoItem) continue
-                val safeVideoUrl = validateSafeHttpsUrl(item.url) ?: continue
-                val durationSec = item.duration.coerceAtLeast(0L).coerceAtMost(86_400L).toInt()
-                // Skip livestreams (negative/zero duration) because Dual-Deck PCM decoding requires bounded length
-                if (item.duration <= 0L) continue
-
-                val cleanTitle = item.name?.trim().orEmpty().take(96)
-                if (cleanTitle.isEmpty()) continue
-                val cleanArtist = item.uploaderName?.trim().orEmpty().take(72)
-                    .ifBlank { "YouTube" }
-                val thumbUrl = item.thumbnails
-                    .firstOrNull { validateSafeHttpsUrl(it.url) != null }
-                    ?.url
-                val trackId = extractVideoId(safeVideoUrl) ?: "yt_${tracks.size}_${safeVideoUrl.hashCode()}"
-
-                tracks.add(
-                    YouTubeAudioTrack(
-                        id = trackId,
-                        title = cleanTitle,
-                        artist = cleanArtist,
-                        durationSec = durationSec,
-                        thumbnailUrl = thumbUrl,
-                        videoUrl = safeVideoUrl
-                    )
-                )
-            }
-            tracks
+        val primaryResult = runCatching {
+            testPrimarySearchErrorOverride?.let { throw it }
+            searchViaNewPipe(trimmed)
         }
+        val primaryErr = primaryResult.exceptionOrNull()
+        if (primaryErr is CancellationException) throw primaryErr
+        val primaryTracks = primaryResult.getOrNull().orEmpty()
+        if (primaryTracks.isNotEmpty()) {
+            return@withContext Result.success(primaryTracks)
+        }
+
+        // Fallback 1: Direct InnerTube ANDROID JSON search
+        currentCoroutineContext().ensureActive()
+        val androidResult = runCatching {
+            searchViaInnerTube(query = trimmed, useAndroidClient = true)
+        }
+        val androidErr = androidResult.exceptionOrNull()
+        if (androidErr is CancellationException) throw androidErr
+        val androidTracks = androidResult.getOrNull().orEmpty()
+        if (androidTracks.isNotEmpty()) {
+            return@withContext Result.success(androidTracks)
+        }
+
+        // Fallback 2: Direct InnerTube WEB JSON search with SOCS=CAI consent cookie
+        currentCoroutineContext().ensureActive()
+        val webResult = runCatching {
+            searchViaInnerTube(query = trimmed, useAndroidClient = false)
+        }
+        val webErr = webResult.exceptionOrNull()
+        if (webErr is CancellationException) throw webErr
+        val webTracks = webResult.getOrNull().orEmpty()
+        if (webTracks.isNotEmpty()) {
+            return@withContext Result.success(webTracks)
+        }
+
+        if (primaryResult.isSuccess || androidResult.isSuccess || webResult.isSuccess) {
+            return@withContext Result.success(emptyList())
+        }
+        Result.failure(
+            webErr ?: androidErr ?: primaryErr ?: IOException("YouTube search failed")
+        )
+    }
+
+    private fun searchViaNewPipe(trimmedQuery: String): List<YouTubeAudioTrack> {
+        ensureInitialized()
+        val extractor = ServiceList.YouTube.getSearchExtractor(trimmedQuery)
+        extractor.fetchPage()
+
+        val items = extractor.initialPage.items
+        val tracks = ArrayList<YouTubeAudioTrack>(MAX_SEARCH_RESULTS)
+        for (item in items) {
+            if (tracks.size >= MAX_SEARCH_RESULTS) break
+            if (item !is StreamInfoItem) continue
+            val safeVideoUrl = validateSafeHttpsUrl(item.url) ?: continue
+            val durationSec = item.duration.coerceAtLeast(0L).coerceAtMost(86_400L).toInt()
+            // Skip livestreams (negative/zero duration) because Dual-Deck PCM decoding requires bounded length
+            if (item.duration <= 0L) continue
+
+            val cleanTitle = item.name?.trim().orEmpty().take(96)
+            if (cleanTitle.isEmpty()) continue
+            val cleanArtist = item.uploaderName?.trim().orEmpty().take(72)
+                .ifBlank { "YouTube" }
+            val thumbUrl = item.thumbnails
+                .firstOrNull { validateSafeHttpsUrl(it.url) != null }
+                ?.url
+                ?.let { validateSafeHttpsUrl(it) }
+            val trackId = extractVideoId(safeVideoUrl) ?: "yt_${tracks.size}_${safeVideoUrl.hashCode()}"
+
+            tracks.add(
+                YouTubeAudioTrack(
+                    id = trackId,
+                    title = cleanTitle,
+                    artist = cleanArtist,
+                    durationSec = durationSec,
+                    thumbnailUrl = thumbUrl,
+                    videoUrl = safeVideoUrl
+                )
+            )
+        }
+        return tracks
+    }
+
+    private fun searchViaInnerTube(
+        query: String,
+        useAndroidClient: Boolean
+    ): List<YouTubeAudioTrack> {
+        val searchUrl = validateSafeHttpsUrl(INNERTUBE_SEARCH_URL)
+            ?: throw IOException("Blocked unsafe InnerTube search URL")
+        val clientObj = JSONObject().apply {
+            if (useAndroidClient) {
+                put("clientName", "ANDROID")
+                put("clientVersion", ANDROID_SEARCH_CLIENT_VERSION)
+                put("osName", "Android")
+                put("osVersion", "14")
+                put("androidSdkVersion", 34)
+            } else {
+                put("clientName", "WEB")
+                put("clientVersion", WEB_SEARCH_CLIENT_VERSION)
+            }
+            put("hl", DEFAULT_LOCALIZATION.languageCode)
+            put("gl", DEFAULT_CONTENT_COUNTRY.countryCode)
+            put("utcOffsetMinutes", 0)
+        }
+        val payload = JSONObject().apply {
+            put("query", query)
+            put("context", JSONObject().apply { put("client", clientObj) })
+        }
+
+        val reqBuilder = okhttp3.Request.Builder()
+            .url(searchUrl)
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .header("Content-Type", "application/json; charset=utf-8")
+            .header("Accept", "application/json")
+            .header("Accept-Language", ACCEPT_LANGUAGE_EN_US)
+            .header("Origin", YOUTUBE_ORIGIN)
+            .header("Cookie", "SOCS=CAI")
+        if (useAndroidClient) {
+            reqBuilder
+                .header("User-Agent", ANDROID_SEARCH_USER_AGENT)
+                .header("X-YouTube-Client-Name", "3")
+                .header("X-YouTube-Client-Version", ANDROID_SEARCH_CLIENT_VERSION)
+        } else {
+            reqBuilder
+                .header("User-Agent", USER_AGENT)
+                .header("Referer", "$YOUTUBE_ORIGIN/")
+                .header("X-YouTube-Client-Name", "1")
+                .header("X-YouTube-Client-Version", WEB_SEARCH_CLIENT_VERSION)
+        }
+
+        val activeClient = testSearchClientOverride ?: okHttpClient
+        activeClient.newCall(reqBuilder.build()).execute().use { resp ->
+            val respContentType = resp.header("Content-Type")?.lowercase(Locale.US).orEmpty()
+            val bodyString = readBoundedResponseBody(resp) ?: ""
+            val looksLikeHtml = respContentType.contains("text/html") ||
+                bodyString.trimStart().startsWith("<")
+            if (looksLikeHtml) {
+                clearCookieJars(activeClient)
+                throw IOException("InnerTube search returned HTML instead of JSON")
+            }
+            if (!resp.isSuccessful) {
+                throw IOException("InnerTube search failed (HTTP ${resp.code})")
+            }
+            return parseInnerTubeSearchTracks(bodyString)
+        }
+    }
+
+    internal fun parseInnerTubeSearchTracks(rawJson: String): List<YouTubeAudioTrack> {
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
+        val tracks = ArrayList<YouTubeAudioTrack>(MAX_SEARCH_RESULTS)
+        val seenIds = HashSet<String>(MAX_SEARCH_RESULTS)
+        collectInnerTubeRendererTracks(root, depth = 0, seenIds = seenIds, out = tracks)
+        return tracks
+    }
+
+    private fun collectInnerTubeRendererTracks(
+        node: Any?,
+        depth: Int,
+        seenIds: MutableSet<String>,
+        out: MutableList<YouTubeAudioTrack>
+    ) {
+        if (node == null || depth > 24 || out.size >= MAX_SEARCH_RESULTS) return
+        when (node) {
+            is JSONObject -> {
+                val renderer = node.optJSONObject("videoRenderer")
+                    ?: node.optJSONObject("compactVideoRenderer")
+                    ?: node.optJSONObject("videoWithContextRenderer")
+                if (renderer != null) {
+                    parseRendererToTrack(renderer)?.let { track ->
+                        if (seenIds.add(track.id) && out.size < MAX_SEARCH_RESULTS) {
+                            out.add(track)
+                        }
+                    }
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    if (out.size >= MAX_SEARCH_RESULTS) return
+                    val k = keys.next()
+                    if (k == "videoRenderer" || k == "compactVideoRenderer" || k == "videoWithContextRenderer") {
+                        continue
+                    }
+                    collectInnerTubeRendererTracks(node.opt(k), depth + 1, seenIds, out)
+                }
+            }
+            is org.json.JSONArray -> {
+                for (i in 0 until node.length()) {
+                    if (out.size >= MAX_SEARCH_RESULTS) return
+                    collectInnerTubeRendererTracks(node.opt(i), depth + 1, seenIds, out)
+                }
+            }
+        }
+    }
+
+    private fun parseRendererToTrack(renderer: JSONObject): YouTubeAudioTrack? {
+        val videoId = renderer.optString("videoId").trim()
+        if (!VIDEO_ID_REGEX.matches(videoId)) return null
+
+        val explicitNavUrl = renderer.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("commandMetadata")
+            ?.optJSONObject("webCommandMetadata")
+            ?.optString("url")
+            ?.trim()
+            .orEmpty()
+        val explicitVideoUrl = renderer.optString("videoUrl").trim()
+        val candidateUrl = when {
+            explicitVideoUrl.isNotEmpty() -> explicitVideoUrl
+            explicitNavUrl.contains("://") ||
+                explicitNavUrl.startsWith("http:", ignoreCase = true) ||
+                explicitNavUrl.startsWith("https:", ignoreCase = true) -> explicitNavUrl
+            explicitNavUrl.startsWith("/") -> "$YOUTUBE_ORIGIN$explicitNavUrl"
+            else -> "$YOUTUBE_ORIGIN/watch?v=$videoId"
+        }
+        val safeVideoUrl = validateSafeHttpsUrl(candidateUrl) ?: return null
+
+        if (hasLiveBadge(renderer)) return null
+        val durationSec = extractRendererDurationSec(renderer)
+        if (durationSec <= 0) return null
+
+        val rawTitle = extractTextNode(renderer.optJSONObject("title"))
+            .ifBlank { extractTextNode(renderer.optJSONObject("headline")) }
+            .trim()
+            .take(96)
+        if (rawTitle.isEmpty()) return null
+
+        val rawArtist = extractTextNode(renderer.optJSONObject("longBylineText"))
+            .ifBlank { extractTextNode(renderer.optJSONObject("ownerText")) }
+            .ifBlank { extractTextNode(renderer.optJSONObject("shortBylineText")) }
+            .trim()
+            .take(72)
+            .ifBlank { "YouTube" }
+
+        val thumbs = renderer.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+        var safeThumbUrl: String? = null
+        if (thumbs != null) {
+            for (i in thumbs.length() - 1 downTo 0) {
+                val rawThumb = thumbs.optJSONObject(i)?.optString("url")
+                val validated = validateSafeHttpsUrl(rawThumb)
+                if (validated != null) {
+                    safeThumbUrl = validated
+                    break
+                }
+            }
+        }
+
+        return YouTubeAudioTrack(
+            id = videoId,
+            title = rawTitle,
+            artist = rawArtist,
+            durationSec = durationSec,
+            thumbnailUrl = safeThumbUrl,
+            videoUrl = safeVideoUrl
+        )
+    }
+
+    private fun hasLiveBadge(renderer: JSONObject): Boolean {
+        val badges = renderer.optJSONArray("badges")
+        if (badges != null) {
+            for (i in 0 until badges.length()) {
+                val badge = badges.optJSONObject(i)?.optJSONObject("metadataBadgeRenderer") ?: continue
+                val style = badge.optString("style").uppercase(Locale.US)
+                val label = badge.optString("label").trim().uppercase(Locale.US)
+                if (style.contains("LIVE") || label == "LIVE") return true
+            }
+        }
+        val overlays = renderer.optJSONArray("thumbnailOverlays")
+        if (overlays != null) {
+            for (i in 0 until overlays.length()) {
+                val status = overlays.optJSONObject(i)?.optJSONObject("thumbnailOverlayTimeStatusRenderer") ?: continue
+                val style = status.optString("style").uppercase(Locale.US)
+                val text = extractTextNode(status.optJSONObject("text")).trim().uppercase(Locale.US)
+                if (style == "LIVE" || text == "LIVE") return true
+            }
+        }
+        return false
+    }
+
+    private fun extractRendererDurationSec(renderer: JSONObject): Int {
+        val lengthText = extractTextNode(renderer.optJSONObject("lengthText")).trim()
+        val parsedText = parseDurationSeconds(lengthText)
+        if (parsedText > 0) return parsedText
+        val lengthSeconds = renderer.optString("lengthSeconds").trim().toIntOrNull()
+            ?: renderer.optInt("lengthSeconds", 0)
+        return lengthSeconds.coerceIn(0, 86_400)
+    }
+
+    private fun parseDurationSeconds(raw: String): Int {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.equals("LIVE", ignoreCase = true)) return 0
+        val parts = trimmed.split(':')
+        if (parts.size !in 1..3) return 0
+        var total = 0L
+        for (part in parts) {
+            val v = part.trim().toLongOrNull() ?: return 0
+            if (v < 0L) return 0
+            total = total * 60L + v
+        }
+        return total.coerceIn(0L, 86_400L).toInt()
+    }
+
+    private fun extractTextNode(obj: JSONObject?): String {
+        if (obj == null) return ""
+        val simple = obj.optString("simpleText").trim()
+        if (simple.isNotEmpty()) return simple
+        val runs = obj.optJSONArray("runs") ?: return ""
+        val sb = StringBuilder()
+        for (i in 0 until runs.length()) {
+            val txt = runs.optJSONObject(i)?.optString("text").orEmpty()
+            sb.append(txt)
+        }
+        return sb.toString().trim()
+    }
+
+    private fun clearCookieJars(client: OkHttpClient?) {
+        (client?.cookieJar as? InMemorySessionCookieJar)?.clear()
+        sessionCookieJar.clear()
     }
 
     /**
@@ -1249,13 +1544,57 @@ object YouTubeAudioSearchClient {
         }
     }
 
+    private fun isYouTubeHost(url: String): Boolean {
+        val host = url.toHttpUrlOrNull()?.host?.lowercase(Locale.US) ?: return false
+        return host == "youtube.com" ||
+            host == "youtu.be" ||
+            host.endsWith(".youtube.com") ||
+            host == "youtubei.googleapis.com" ||
+            host.endsWith(".youtubei.googleapis.com")
+    }
+
     /**
      * Bounded thread-safe in-memory [CookieJar] persisting YouTube session cookies
-     * (`CONSENT`, `VISITOR_INFO1_LIVE`, `YSC`, etc.) across search & stream requests.
+     * (`SOCS`, `CONSENT`, `VISITOR_INFO1_LIVE`, `YSC`, etc.) across search & stream requests.
      */
-    private class InMemorySessionCookieJar : CookieJar {
+    internal class InMemorySessionCookieJar : CookieJar {
         private val lock = Any()
         private val store = LinkedHashMap<String, Cookie>(MAX_SESSION_COOKIES)
+
+        init {
+            seedConsentCookie()
+        }
+
+        fun seedConsentCookie() {
+            val consent = Cookie.Builder()
+                .domain("youtube.com")
+                .path("/")
+                .name("SOCS")
+                .value("CAI")
+                .expiresAt(System.currentTimeMillis() + 365L * 24L * 3600L * 1000L)
+                .secure()
+                .build()
+            synchronized(lock) {
+                val key = "${consent.domain}|${consent.path}|${consent.name}"
+                store.remove(key)
+                store[key] = consent
+            }
+        }
+
+        fun clear() {
+            synchronized(lock) {
+                store.clear()
+            }
+        }
+
+        fun cookieCount(): Int = synchronized(lock) { store.size }
+
+        internal fun resetToConsentSeedForTest() {
+            synchronized(lock) {
+                store.clear()
+                seedConsentCookie()
+            }
+        }
 
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
             if (cookies.isEmpty()) return
@@ -1335,7 +1674,7 @@ object YouTubeAudioSearchClient {
     /**
      * Lightweight OkHttp-backed [Downloader] implementation for `NewPipeExtractor`.
      */
-    private class OkHttpNewPipeDownloader(
+    internal class OkHttpNewPipeDownloader(
         private val client: OkHttpClient
     ) : Downloader() {
 
@@ -1358,10 +1697,19 @@ object YouTubeAudioSearchClient {
 
             val httpMethod = request.httpMethod()
             val dataToSend = request.dataToSend()
+            val incomingHeaders = request.headers()
+            val declaredContentType = incomingHeaders.entries
+                .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
+                ?.value
+                ?.firstOrNull { it.isNotBlank() }
+                ?.trim()
+            val requestMediaType = (declaredContentType ?: "application/json; charset=utf-8")
+                .toMediaTypeOrNull()
+                ?: JSON_MEDIA_TYPE
             val requestBody = when {
-                dataToSend != null -> dataToSend.toRequestBody(null)
+                dataToSend != null -> dataToSend.toRequestBody(requestMediaType)
                 httpMethod.equals("POST", ignoreCase = true) || httpMethod.equals("PUT", ignoreCase = true) ->
-                    ByteArray(0).toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+                    ByteArray(0).toRequestBody(requestMediaType)
                 else -> null
             }
 
@@ -1369,15 +1717,54 @@ object YouTubeAudioSearchClient {
                 .method(httpMethod, requestBody)
                 .url(safeUrl)
 
-            val incomingHeaders = request.headers()
             var effectiveUserAgent: String? = null
+            var hasAcceptLanguage = false
+            var hasContentType = false
+            var incomingCookieHeader: String? = null
             incomingHeaders.forEach { (headerName, headerValues) ->
                 reqBuilder.removeHeader(headerName)
+                if (headerName.equals("Accept-Language", ignoreCase = true) && headerValues.any { it.isNotBlank() }) {
+                    hasAcceptLanguage = true
+                }
+                if (headerName.equals("Content-Type", ignoreCase = true) && headerValues.any { it.isNotBlank() }) {
+                    hasContentType = true
+                }
+                if (headerName.equals("Cookie", ignoreCase = true)) {
+                    val joined = headerValues.filter { it.isNotBlank() }.joinToString("; ")
+                    if (joined.isNotBlank()) incomingCookieHeader = joined
+                }
                 headerValues.forEach { value ->
                     reqBuilder.addHeader(headerName, value)
                     if (headerName.equals("User-Agent", ignoreCase = true) && value.isNotBlank()) {
                         effectiveUserAgent = value
                     }
+                }
+            }
+
+            if (dataToSend != null && !hasContentType) {
+                reqBuilder.header("Content-Type", requestMediaType.toString())
+            }
+            if (!hasAcceptLanguage) {
+                reqBuilder.header("Accept-Language", ACCEPT_LANGUAGE_EN_US)
+            }
+            if (isYouTubeHost(safeUrl)) {
+                val parsedHttpUrl = safeUrl.toHttpUrlOrNull()
+                val jarCookies = if (parsedHttpUrl != null) {
+                    client.cookieJar.loadForRequest(parsedHttpUrl)
+                } else {
+                    emptyList()
+                }
+                if (incomingCookieHeader == null) {
+                    val cookieParts = ArrayList<String>(jarCookies.size + 1)
+                    for (c in jarCookies) {
+                        cookieParts.add("${c.name}=${c.value}")
+                    }
+                    if (jarCookies.none { it.name.equals("SOCS", ignoreCase = true) }) {
+                        cookieParts.add("SOCS=CAI")
+                    }
+                    reqBuilder.header("Cookie", cookieParts.joinToString("; "))
+                } else if (!incomingCookieHeader.contains("SOCS=", ignoreCase = true)) {
+                    reqBuilder.header("Cookie", "$incomingCookieHeader; SOCS=CAI")
                 }
             }
 
@@ -1403,6 +1790,12 @@ object YouTubeAudioSearchClient {
 
                 val bodyString = readBoundedResponseBody(resp) ?: ""
                 val latestUrl = resp.request.url.toString()
+                val respContentType = resp.header("Content-Type")?.lowercase(Locale.US).orEmpty()
+                val isInnerTubeEndpoint = safeUrl.contains("/youtubei/v1/", ignoreCase = true) ||
+                    latestUrl.contains("/youtubei/v1/", ignoreCase = true)
+                if (isInnerTubeEndpoint && (respContentType.contains("text/html") || bodyString.trimStart().startsWith("<"))) {
+                    clearCookieJars(client)
+                }
                 return Response(
                     resp.code,
                     resp.message,
