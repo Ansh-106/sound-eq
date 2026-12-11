@@ -571,7 +571,7 @@ private fun LiveStemIsolatorCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
@@ -580,7 +580,10 @@ private fun LiveStemIsolatorCard(
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold
                     ),
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
                     text = selectedFocus.shortHint,
@@ -597,13 +600,15 @@ private fun LiveStemIsolatorCard(
             ) {
                 LiveStemFocus.entries.forEach { focus ->
                     val selected = selectedFocus == focus
+                    val chipLabel = if (focus == LiveStemFocus.INSTRUMENTS) "Music" else focus.label
                     FilterChip(
                         selected = selected,
                         onClick = { onSelectFocus(focus) },
                         label = {
                             Text(
-                                text = focus.label,
+                                text = chipLabel,
                                 style = MaterialTheme.typography.labelSmall,
+                                softWrap = false,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )

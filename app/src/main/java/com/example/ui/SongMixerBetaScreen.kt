@@ -48,9 +48,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -160,21 +163,138 @@ fun SongMixerBetaScreen(
         if (savedAutomixOn != state.automixEnabled) onSetAutomixEnabled(savedAutomixOn)
     }
 
-    val handleModeChange: (HybridMixerMode) -> Unit = { nextMode ->
-        savedHybridModeId = nextMode.id
-        onSetHybridMode(nextMode)
+    val latestState by rememberUpdatedState(state)
+    val latestOnSetHybridMode by rememberUpdatedState(onSetHybridMode)
+    val latestOnSetDeckControlMode by rememberUpdatedState(onSetDeckControlMode)
+    val latestOnSetCrossfaderCurve by rememberUpdatedState(onSetCrossfaderCurve)
+    val latestOnSetAutomixEnabled by rememberUpdatedState(onSetAutomixEnabled)
+    val latestOnSetNeuralStemsEnabled by rememberUpdatedState(onSetNeuralStemsEnabled)
+    val latestOnRequestLoadTrack by rememberUpdatedState(onRequestLoadTrack)
+    val latestOnTogglePlayPause by rememberUpdatedState(onTogglePlayPause)
+    val latestOnScrubRelativeMs by rememberUpdatedState(onScrubRelativeMs)
+    val latestOnNudgePitchBend by rememberUpdatedState(onNudgePitchBend)
+    val latestOnSetVinylBrake by rememberUpdatedState(onSetVinylBrake)
+    val latestOnSetStemGain by rememberUpdatedState(onSetStemGain)
+    val latestOnToggleStemMute by rememberUpdatedState(onToggleStemMute)
+    val latestOnToggleStemSolo by rememberUpdatedState(onToggleStemSolo)
+    val latestOnSetMuteFxEchoEnabled by rememberUpdatedState(onSetMuteFxEchoEnabled)
+    val latestOnSetClassicEqGain by rememberUpdatedState(onSetClassicEqGain)
+    val latestOnSetFilterPosition by rememberUpdatedState(onSetFilterPosition)
+    val latestOnResetFilter by rememberUpdatedState(onResetFilter)
+    val latestOnSetTempoPercent by rememberUpdatedState(onSetTempoPercent)
+    val latestOnResetTempo by rememberUpdatedState(onResetTempo)
+    val latestOnSyncDeckBpm by rememberUpdatedState(onSyncDeckBpm)
+    val latestOnTriggerHotCue by rememberUpdatedState(onTriggerHotCue)
+    val latestOnClearHotCue by rememberUpdatedState(onClearHotCue)
+    val latestOnToggleAutoLoop by rememberUpdatedState(onToggleAutoLoop)
+
+    // Strip fast-ticking telemetry (positionMs, peakLevel, masterPeakLevel) so 10 Hz updates
+    // invalidate only the leaf Canvas in DeckTurntableDisc and never recompose outer console rows.
+    val staticDeckA = remember(state.deckA.copy(positionMs = 0L, peakLevel = 0f)) {
+        state.deckA.copy(positionMs = 0L, peakLevel = 0f)
     }
-    val handleDeckModeChange: (MixerDeckId, DeckControlMode) -> Unit = { deck, mode ->
-        if (deck == MixerDeckId.DECK_A) savedDeckAModeId = mode.id else savedDeckBModeId = mode.id
-        onSetDeckControlMode(deck, mode)
+    val staticDeckB = remember(state.deckB.copy(positionMs = 0L, peakLevel = 0f)) {
+        state.deckB.copy(positionMs = 0L, peakLevel = 0f)
     }
-    val handleCurveChange: (CrossfaderCurve) -> Unit = { curve ->
-        savedCurveId = curve.id
-        onSetCrossfaderCurve(curve)
+    val staticState = remember(
+        state.copy(deckA = staticDeckA, deckB = staticDeckB, masterPeakLevel = 0f)
+    ) {
+        state.copy(deckA = staticDeckA, deckB = staticDeckB, masterPeakLevel = 0f)
     }
-    val handleAutomixChange: (Boolean) -> Unit = { enabled ->
-        savedAutomixOn = enabled
-        onSetAutomixEnabled(enabled)
+
+    val handleModeChange: (HybridMixerMode) -> Unit = remember {
+        { nextMode ->
+            savedHybridModeId = nextMode.id
+            latestOnSetHybridMode(nextMode)
+        }
+    }
+    val handleDeckModeChange: (MixerDeckId, DeckControlMode) -> Unit = remember {
+        { deck, mode ->
+            if (deck == MixerDeckId.DECK_A) savedDeckAModeId = mode.id else savedDeckBModeId = mode.id
+            latestOnSetDeckControlMode(deck, mode)
+        }
+    }
+    val handleCurveChange: (CrossfaderCurve) -> Unit = remember {
+        { curve ->
+            savedCurveId = curve.id
+            latestOnSetCrossfaderCurve(curve)
+        }
+    }
+    val handleAutomixChange: (Boolean) -> Unit = remember {
+        { enabled ->
+            savedAutomixOn = enabled
+            latestOnSetAutomixEnabled(enabled)
+        }
+    }
+    val handleToggleNeuralStems: () -> Unit = remember {
+        { latestOnSetNeuralStemsEnabled(!latestState.neuralStemsEnabled) }
+    }
+    val handleOpenYouTubeOverlay: () -> Unit = remember {
+        { showYouTubeOverlay = true }
+    }
+
+    val deckAProgressProvider: () -> Float = remember {
+        {
+            val d = latestState.deckA
+            if (d.durationMs > 0L) (d.positionMs.toFloat() / d.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+        }
+    }
+    val deckAPeakProvider: () -> Float = remember { { latestState.deckA.peakLevel } }
+    val deckBProgressProvider: () -> Float = remember {
+        {
+            val d = latestState.deckB
+            if (d.durationMs > 0L) (d.positionMs.toFloat() / d.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+        }
+    }
+    val deckBPeakProvider: () -> Float = remember { { latestState.deckB.peakLevel } }
+
+    val deckAActions = remember {
+        DeckConsoleActions(
+            onRequestLocalLoad = { latestOnRequestLoadTrack(MixerDeckId.DECK_A) },
+            onRequestOnlineLoad = { showYouTubeOverlay = true },
+            onTogglePlayPause = { latestOnTogglePlayPause(MixerDeckId.DECK_A) },
+            onScrubRelativeMs = { latestOnScrubRelativeMs(MixerDeckId.DECK_A, it) },
+            onNudgePitchBend = { latestOnNudgePitchBend(MixerDeckId.DECK_A, it) },
+            onSetVinylBrake = { latestOnSetVinylBrake(MixerDeckId.DECK_A, it) },
+            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_A, it) },
+            onSetStemGain = { slot, g -> latestOnSetStemGain(MixerDeckId.DECK_A, slot, g) },
+            onToggleStemMute = { latestOnToggleStemMute(MixerDeckId.DECK_A, it) },
+            onToggleStemSolo = { latestOnToggleStemSolo(MixerDeckId.DECK_A, it) },
+            onSetMuteFxEcho = { latestOnSetMuteFxEchoEnabled(MixerDeckId.DECK_A, it) },
+            onSetEqGain = { slot, g -> latestOnSetClassicEqGain(MixerDeckId.DECK_A, slot, g) },
+            onSetFilter = { latestOnSetFilterPosition(MixerDeckId.DECK_A, it) },
+            onResetFilter = { latestOnResetFilter(MixerDeckId.DECK_A) },
+            onSetTempo = { latestOnSetTempoPercent(MixerDeckId.DECK_A, it) },
+            onResetTempo = { latestOnResetTempo(MixerDeckId.DECK_A) },
+            onSyncBpm = { latestOnSyncDeckBpm(MixerDeckId.DECK_A) },
+            onTriggerCue = { latestOnTriggerHotCue(MixerDeckId.DECK_A, it) },
+            onClearCue = { latestOnClearHotCue(MixerDeckId.DECK_A, it) },
+            onToggleLoop = { latestOnToggleAutoLoop(MixerDeckId.DECK_A, it) }
+        )
+    }
+    val deckBActions = remember {
+        DeckConsoleActions(
+            onRequestLocalLoad = { latestOnRequestLoadTrack(MixerDeckId.DECK_B) },
+            onRequestOnlineLoad = { showYouTubeOverlay = true },
+            onTogglePlayPause = { latestOnTogglePlayPause(MixerDeckId.DECK_B) },
+            onScrubRelativeMs = { latestOnScrubRelativeMs(MixerDeckId.DECK_B, it) },
+            onNudgePitchBend = { latestOnNudgePitchBend(MixerDeckId.DECK_B, it) },
+            onSetVinylBrake = { latestOnSetVinylBrake(MixerDeckId.DECK_B, it) },
+            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_B, it) },
+            onSetStemGain = { slot, g -> latestOnSetStemGain(MixerDeckId.DECK_B, slot, g) },
+            onToggleStemMute = { latestOnToggleStemMute(MixerDeckId.DECK_B, it) },
+            onToggleStemSolo = { latestOnToggleStemSolo(MixerDeckId.DECK_B, it) },
+            onSetMuteFxEcho = { latestOnSetMuteFxEchoEnabled(MixerDeckId.DECK_B, it) },
+            onSetEqGain = { slot, g -> latestOnSetClassicEqGain(MixerDeckId.DECK_B, slot, g) },
+            onSetFilter = { latestOnSetFilterPosition(MixerDeckId.DECK_B, it) },
+            onResetFilter = { latestOnResetFilter(MixerDeckId.DECK_B) },
+            onSetTempo = { latestOnSetTempoPercent(MixerDeckId.DECK_B, it) },
+            onResetTempo = { latestOnResetTempo(MixerDeckId.DECK_B) },
+            onSyncBpm = { latestOnSyncDeckBpm(MixerDeckId.DECK_B) },
+            onTriggerCue = { latestOnTriggerHotCue(MixerDeckId.DECK_B, it) },
+            onClearCue = { latestOnClearHotCue(MixerDeckId.DECK_B, it) },
+            onToggleLoop = { latestOnToggleAutoLoop(MixerDeckId.DECK_B, it) }
+        )
     }
 
     val studioColors = LocalStudioColors.current
@@ -199,19 +319,19 @@ fun SongMixerBetaScreen(
         ) {
             // 1. Slim Fullscreen Top Strip (Exit | LIVE FX / DUAL DECK | AI & Clear Model | YouTube Audio Search)
             SlimConsoleTopStrip(
-                state = state,
+                state = staticState,
                 isCompactWidth = isCompactWidth,
                 isUltraNarrow = isUltraNarrow,
                 onSelectMode = handleModeChange,
-                onToggleNeuralStems = { onSetNeuralStemsEnabled(!state.neuralStemsEnabled) },
+                onToggleNeuralStems = handleToggleNeuralStems,
                 onClearNeuralAiModel = onClearNeuralAiModel,
-                onOpenYouTubeSearch = { showYouTubeOverlay = true },
+                onOpenYouTubeSearch = handleOpenYouTubeOverlay,
                 onBackToStudio = onBackToStudio
             )
 
-            if (state.isDownloadingNeuralModel) {
+            if (staticState.isDownloadingNeuralModel) {
                 LinearProgressIndicator(
-                    progress = { state.neuralModelDownloadProgress.coerceIn(0f, 1f) },
+                    progress = { staticState.neuralModelDownloadProgress.coerceIn(0f, 1f) },
                     color = studioColors.bypassAmber,
                     trackColor = studioColors.meterTrack,
                     modifier = Modifier
@@ -222,9 +342,9 @@ fun SongMixerBetaScreen(
             }
 
             // 2. Main Console Body
-            if (state.mode == HybridMixerMode.LIVE_FX) {
+            if (staticState.mode == HybridMixerMode.LIVE_FX) {
                 LiveDjFxConsoleSection(
-                    fx = state.liveDjFx,
+                    fx = staticState.liveDjFx,
                     useSideBySide = useSideBySideLiveFx,
                     onSetFilterSweep = onSetLiveFilterSweep,
                     onResetFilterSweep = onResetLiveFilterSweep,
@@ -252,30 +372,13 @@ fun SongMixerBetaScreen(
                     ) {
                         // Left Half: Deck 1 (Disc on outer left, Channel Strip toward center)
                         DeckHalfConsole(
-                            deck = state.deckA,
+                            deck = staticDeckA,
                             accentColor = deck1Accent,
                             discOnLeft = true,
                             compactStacked = false,
-                            onRequestLocalLoad = { onRequestLoadTrack(MixerDeckId.DECK_A) },
-                            onRequestOnlineLoad = { showYouTubeOverlay = true },
-                            onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_A) },
-                            onScrubRelativeMs = { onScrubRelativeMs(MixerDeckId.DECK_A, it) },
-                            onNudgePitchBend = { onNudgePitchBend(MixerDeckId.DECK_A, it) },
-                            onSetVinylBrake = { onSetVinylBrake(MixerDeckId.DECK_A, it) },
-                            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_A, it) },
-                            onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_A, slot, g) },
-                            onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_A, it) },
-                            onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_A, it) },
-                            onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_A, it) },
-                            onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_A, slot, g) },
-                            onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_A, it) },
-                            onResetFilter = { onResetFilter(MixerDeckId.DECK_A) },
-                            onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_A, it) },
-                            onResetTempo = { onResetTempo(MixerDeckId.DECK_A) },
-                            onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_A) },
-                            onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_A, it) },
-                            onClearCue = { onClearHotCue(MixerDeckId.DECK_A, it) },
-                            onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_A, it) },
+                            actions = deckAActions,
+                            progressProvider = deckAProgressProvider,
+                            peakLevelProvider = deckAPeakProvider,
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
@@ -289,30 +392,13 @@ fun SongMixerBetaScreen(
 
                         // Right Half: Deck 2 (Mirrored — Channel Strip toward center, Disc on outer right)
                         DeckHalfConsole(
-                            deck = state.deckB,
+                            deck = staticDeckB,
                             accentColor = deck2Accent,
                             discOnLeft = false,
                             compactStacked = false,
-                            onRequestLocalLoad = { onRequestLoadTrack(MixerDeckId.DECK_B) },
-                            onRequestOnlineLoad = { showYouTubeOverlay = true },
-                            onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_B) },
-                            onScrubRelativeMs = { onScrubRelativeMs(MixerDeckId.DECK_B, it) },
-                            onNudgePitchBend = { onNudgePitchBend(MixerDeckId.DECK_B, it) },
-                            onSetVinylBrake = { onSetVinylBrake(MixerDeckId.DECK_B, it) },
-                            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_B, it) },
-                            onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_B, slot, g) },
-                            onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_B, it) },
-                            onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_B, it) },
-                            onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_B, it) },
-                            onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_B, slot, g) },
-                            onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_B, it) },
-                            onResetFilter = { onResetFilter(MixerDeckId.DECK_B) },
-                            onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_B, it) },
-                            onResetTempo = { onResetTempo(MixerDeckId.DECK_B) },
-                            onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_B) },
-                            onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_B, it) },
-                            onClearCue = { onClearHotCue(MixerDeckId.DECK_B, it) },
-                            onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_B, it) },
+                            actions = deckBActions,
+                            progressProvider = deckBProgressProvider,
+                            peakLevelProvider = deckBPeakProvider,
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
@@ -329,60 +415,26 @@ fun SongMixerBetaScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         DeckHalfConsole(
-                            deck = state.deckA,
+                            deck = staticDeckA,
                             accentColor = deck1Accent,
                             discOnLeft = true,
                             compactStacked = true,
-                            onRequestLocalLoad = { onRequestLoadTrack(MixerDeckId.DECK_A) },
-                            onRequestOnlineLoad = { showYouTubeOverlay = true },
-                            onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_A) },
-                            onScrubRelativeMs = { onScrubRelativeMs(MixerDeckId.DECK_A, it) },
-                            onNudgePitchBend = { onNudgePitchBend(MixerDeckId.DECK_A, it) },
-                            onSetVinylBrake = { onSetVinylBrake(MixerDeckId.DECK_A, it) },
-                            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_A, it) },
-                            onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_A, slot, g) },
-                            onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_A, it) },
-                            onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_A, it) },
-                            onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_A, it) },
-                            onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_A, slot, g) },
-                            onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_A, it) },
-                            onResetFilter = { onResetFilter(MixerDeckId.DECK_A) },
-                            onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_A, it) },
-                            onResetTempo = { onResetTempo(MixerDeckId.DECK_A) },
-                            onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_A) },
-                            onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_A, it) },
-                            onClearCue = { onClearHotCue(MixerDeckId.DECK_A, it) },
-                            onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_A, it) },
+                            actions = deckAActions,
+                            progressProvider = deckAProgressProvider,
+                            peakLevelProvider = deckAPeakProvider,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .wrapContentHeight()
                         )
 
                         DeckHalfConsole(
-                            deck = state.deckB,
+                            deck = staticDeckB,
                             accentColor = deck2Accent,
                             discOnLeft = false,
                             compactStacked = true,
-                            onRequestLocalLoad = { onRequestLoadTrack(MixerDeckId.DECK_B) },
-                            onRequestOnlineLoad = { showYouTubeOverlay = true },
-                            onTogglePlayPause = { onTogglePlayPause(MixerDeckId.DECK_B) },
-                            onScrubRelativeMs = { onScrubRelativeMs(MixerDeckId.DECK_B, it) },
-                            onNudgePitchBend = { onNudgePitchBend(MixerDeckId.DECK_B, it) },
-                            onSetVinylBrake = { onSetVinylBrake(MixerDeckId.DECK_B, it) },
-                            onSetMode = { handleDeckModeChange(MixerDeckId.DECK_B, it) },
-                            onSetStemGain = { slot, g -> onSetStemGain(MixerDeckId.DECK_B, slot, g) },
-                            onToggleStemMute = { onToggleStemMute(MixerDeckId.DECK_B, it) },
-                            onToggleStemSolo = { onToggleStemSolo(MixerDeckId.DECK_B, it) },
-                            onSetMuteFxEcho = { onSetMuteFxEchoEnabled(MixerDeckId.DECK_B, it) },
-                            onSetEqGain = { slot, g -> onSetClassicEqGain(MixerDeckId.DECK_B, slot, g) },
-                            onSetFilter = { onSetFilterPosition(MixerDeckId.DECK_B, it) },
-                            onResetFilter = { onResetFilter(MixerDeckId.DECK_B) },
-                            onSetTempo = { onSetTempoPercent(MixerDeckId.DECK_B, it) },
-                            onResetTempo = { onResetTempo(MixerDeckId.DECK_B) },
-                            onSyncBpm = { onSyncDeckBpm(MixerDeckId.DECK_B) },
-                            onTriggerCue = { onTriggerHotCue(MixerDeckId.DECK_B, it) },
-                            onClearCue = { onClearHotCue(MixerDeckId.DECK_B, it) },
-                            onToggleLoop = { onToggleAutoLoop(MixerDeckId.DECK_B, it) },
+                            actions = deckBActions,
+                            progressProvider = deckBProgressProvider,
+                            peakLevelProvider = deckBPeakProvider,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .wrapContentHeight()
@@ -392,7 +444,7 @@ fun SongMixerBetaScreen(
 
                 // 3. Adaptive Bottom Master Crossfader & Automix AI Anchor
                 BottomMasterCrossfaderBar(
-                    state = state,
+                    state = staticState,
                     isCompactWidth = isCompactWidth,
                     onSetCrossfader = onSetCrossfader,
                     onSetCurve = handleCurveChange,
@@ -405,14 +457,14 @@ fun SongMixerBetaScreen(
 
     if (showYouTubeOverlay) {
         YouTubeSearchModalOverlay(
-            query = state.youtubeQuery,
-            results = state.youtubeResults,
-            isSearching = state.isSearchingYouTube,
-            resolvingTrackId = state.resolvingYouTubeTrackId,
-            errorMessage = state.youtubeError,
-            isOffline = state.isOffline,
+            query = staticState.youtubeQuery,
+            results = staticState.youtubeResults,
+            isSearching = staticState.isSearchingYouTube,
+            resolvingTrackId = staticState.resolvingYouTubeTrackId,
+            errorMessage = staticState.youtubeError,
+            isOffline = staticState.isOffline,
             onQueryChange = onUpdateYouTubeQuery,
-            onSearch = { onSearchYouTube(state.youtubeQuery) },
+            onSearch = { onSearchYouTube(latestState.youtubeQuery) },
             onClear = onClearYouTubeSearch,
             onLoadToDeck = onLoadYouTubeTrack,
             onDismiss = { showYouTubeOverlay = false }
@@ -625,6 +677,30 @@ private fun SlimConsoleTopStrip(
     }
 }
 
+@Immutable
+private class DeckConsoleActions(
+    val onRequestLocalLoad: () -> Unit,
+    val onRequestOnlineLoad: () -> Unit,
+    val onTogglePlayPause: () -> Unit,
+    val onScrubRelativeMs: (Long) -> Unit,
+    val onNudgePitchBend: (Float) -> Unit,
+    val onSetVinylBrake: (Boolean) -> Unit,
+    val onSetMode: (DeckControlMode) -> Unit,
+    val onSetStemGain: (SongMixerBetaEngine.StemSlot, Float) -> Unit,
+    val onToggleStemMute: (SongMixerBetaEngine.StemSlot) -> Unit,
+    val onToggleStemSolo: (SongMixerBetaEngine.StemSlot) -> Unit,
+    val onSetMuteFxEcho: (Boolean) -> Unit,
+    val onSetEqGain: (SongMixerBetaEngine.EqSlot, Float) -> Unit,
+    val onSetFilter: (Float) -> Unit,
+    val onResetFilter: () -> Unit,
+    val onSetTempo: (Float) -> Unit,
+    val onResetTempo: () -> Unit,
+    val onSyncBpm: () -> Unit,
+    val onTriggerCue: (Int) -> Unit,
+    val onClearCue: (Int) -> Unit,
+    val onToggleLoop: (Int) -> Unit
+)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DeckHalfConsole(
@@ -632,26 +708,9 @@ private fun DeckHalfConsole(
     accentColor: Color,
     discOnLeft: Boolean,
     compactStacked: Boolean,
-    onRequestLocalLoad: () -> Unit,
-    onRequestOnlineLoad: () -> Unit,
-    onTogglePlayPause: () -> Unit,
-    onScrubRelativeMs: (Long) -> Unit,
-    onNudgePitchBend: (Float) -> Unit,
-    onSetVinylBrake: (Boolean) -> Unit,
-    onSetMode: (DeckControlMode) -> Unit,
-    onSetStemGain: (SongMixerBetaEngine.StemSlot, Float) -> Unit,
-    onToggleStemMute: (SongMixerBetaEngine.StemSlot) -> Unit,
-    onToggleStemSolo: (SongMixerBetaEngine.StemSlot) -> Unit,
-    onSetMuteFxEcho: (Boolean) -> Unit,
-    onSetEqGain: (SongMixerBetaEngine.EqSlot, Float) -> Unit,
-    onSetFilter: (Float) -> Unit,
-    onResetFilter: () -> Unit,
-    onSetTempo: (Float) -> Unit,
-    onResetTempo: () -> Unit,
-    onSyncBpm: () -> Unit,
-    onTriggerCue: (Int) -> Unit,
-    onClearCue: (Int) -> Unit,
-    onToggleLoop: (Int) -> Unit,
+    actions: DeckConsoleActions,
+    progressProvider: () -> Float,
+    peakLevelProvider: () -> Float,
     modifier: Modifier = Modifier
 ) {
     val studioColors = LocalStudioColors.current
@@ -707,7 +766,7 @@ private fun DeckHalfConsole(
 
                 // Local file load icon
                 IconButton(
-                    onClick = onRequestLocalLoad,
+                    onClick = actions.onRequestLocalLoad,
                     modifier = Modifier
                         .size(28.dp)
                         .testTag("${tagPrefix}_load_button")
@@ -722,7 +781,7 @@ private fun DeckHalfConsole(
 
                 // Online YouTube Audio load icon
                 IconButton(
-                    onClick = onRequestOnlineLoad,
+                    onClick = actions.onRequestOnlineLoad,
                     modifier = Modifier
                         .size(28.dp)
                         .testTag("${tagPrefix}_online_button")
@@ -743,7 +802,7 @@ private fun DeckHalfConsole(
                     modifier = Modifier
                         .height(26.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable(enabled = deck.isLoaded) { onTogglePlayPause() }
+                        .clickable(enabled = deck.isLoaded) { actions.onTogglePlayPause() }
                         .testTag("${tagPrefix}_play_button")
                 ) {
                     Box(
@@ -767,7 +826,7 @@ private fun DeckHalfConsole(
                     modifier = Modifier
                         .height(26.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable(enabled = deck.isLoaded) { onSyncBpm() }
+                        .clickable(enabled = deck.isLoaded) { actions.onSyncBpm() }
                         .testTag("${tagPrefix}_sync_button")
                 ) {
                     Row(
@@ -853,10 +912,12 @@ private fun DeckHalfConsole(
                         DeckTurntableDisc(
                             deck = deck,
                             accentColor = accentColor,
-                            onTogglePlayPause = onTogglePlayPause,
-                            onPitchBendChange = onNudgePitchBend,
-                            onScrubRelativeMs = onScrubRelativeMs,
-                            onVinylBrakeChange = onSetVinylBrake
+                            onTogglePlayPause = actions.onTogglePlayPause,
+                            onPitchBendChange = actions.onNudgePitchBend,
+                            onScrubRelativeMs = actions.onScrubRelativeMs,
+                            onVinylBrakeChange = actions.onSetVinylBrake,
+                            progressProvider = progressProvider,
+                            peakLevelProvider = peakLevelProvider
                         )
                     }
                 }
@@ -884,7 +945,7 @@ private fun DeckHalfConsole(
                             label = "STEMS",
                             selected = deck.controlMode == DeckControlMode.STEMS,
                             accent = accentColor,
-                            onClick = { onSetMode(DeckControlMode.STEMS) },
+                            onClick = { actions.onSetMode(DeckControlMode.STEMS) },
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("${tagPrefix}_mode_stems")
@@ -893,7 +954,7 @@ private fun DeckHalfConsole(
                             label = "EQ",
                             selected = deck.controlMode == DeckControlMode.CLASSIC_EQ,
                             accent = accentColor,
-                            onClick = { onSetMode(DeckControlMode.CLASSIC_EQ) },
+                            onClick = { actions.onSetMode(DeckControlMode.CLASSIC_EQ) },
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("${tagPrefix}_mode_eq")
@@ -903,7 +964,7 @@ private fun DeckHalfConsole(
                                 label = "FX",
                                 selected = deck.muteFxEchoEnabled,
                                 accent = studioColors.betaViolet,
-                                onClick = { onSetMuteFxEcho(!deck.muteFxEchoEnabled) },
+                                onClick = { actions.onSetMuteFxEcho(!deck.muteFxEchoEnabled) },
                                 modifier = Modifier.testTag("${tagPrefix}_mute_fx_toggle")
                             )
                             Surface(
@@ -953,9 +1014,9 @@ private fun DeckHalfConsole(
                             solo = deck.drumsSolo,
                             accent = studioColors.bypassAmber,
                             tagPrefix = "${tagPrefix}_stem_drums",
-                            onValueChange = { onSetStemGain(SongMixerBetaEngine.StemSlot.DRUMS, it) },
-                            onToggleMute = { onToggleStemMute(SongMixerBetaEngine.StemSlot.DRUMS) },
-                            onToggleSolo = { onToggleStemSolo(SongMixerBetaEngine.StemSlot.DRUMS) }
+                            onValueChange = { actions.onSetStemGain(SongMixerBetaEngine.StemSlot.DRUMS, it) },
+                            onToggleMute = { actions.onToggleStemMute(SongMixerBetaEngine.StemSlot.DRUMS) },
+                            onToggleSolo = { actions.onToggleStemSolo(SongMixerBetaEngine.StemSlot.DRUMS) }
                         )
                         CompactStemSliderRow(
                             label = "HRM",
@@ -964,9 +1025,9 @@ private fun DeckHalfConsole(
                             solo = deck.harmonicsSolo,
                             accent = accentColor,
                             tagPrefix = "${tagPrefix}_stem_harm",
-                            onValueChange = { onSetStemGain(SongMixerBetaEngine.StemSlot.HARMONICS, it) },
-                            onToggleMute = { onToggleStemMute(SongMixerBetaEngine.StemSlot.HARMONICS) },
-                            onToggleSolo = { onToggleStemSolo(SongMixerBetaEngine.StemSlot.HARMONICS) }
+                            onValueChange = { actions.onSetStemGain(SongMixerBetaEngine.StemSlot.HARMONICS, it) },
+                            onToggleMute = { actions.onToggleStemMute(SongMixerBetaEngine.StemSlot.HARMONICS) },
+                            onToggleSolo = { actions.onToggleStemSolo(SongMixerBetaEngine.StemSlot.HARMONICS) }
                         )
                         CompactStemSliderRow(
                             label = "VOC",
@@ -975,19 +1036,19 @@ private fun DeckHalfConsole(
                             solo = deck.vocalsSolo,
                             accent = studioColors.betaViolet,
                             tagPrefix = "${tagPrefix}_stem_vocals",
-                            onValueChange = { onSetStemGain(SongMixerBetaEngine.StemSlot.VOCALS, it) },
-                            onToggleMute = { onToggleStemMute(SongMixerBetaEngine.StemSlot.VOCALS) },
-                            onToggleSolo = { onToggleStemSolo(SongMixerBetaEngine.StemSlot.VOCALS) }
+                            onValueChange = { actions.onSetStemGain(SongMixerBetaEngine.StemSlot.VOCALS, it) },
+                            onToggleMute = { actions.onToggleStemMute(SongMixerBetaEngine.StemSlot.VOCALS) },
+                            onToggleSolo = { actions.onToggleStemSolo(SongMixerBetaEngine.StemSlot.VOCALS) }
                         )
                     } else {
                         CompactEqSliderRow("LOW", deck.eqLowGain, accentColor, "${tagPrefix}_eq_low") {
-                            onSetEqGain(SongMixerBetaEngine.EqSlot.LOW, it)
+                            actions.onSetEqGain(SongMixerBetaEngine.EqSlot.LOW, it)
                         }
                         CompactEqSliderRow("MID", deck.eqMidGain, accentColor, "${tagPrefix}_eq_mid") {
-                            onSetEqGain(SongMixerBetaEngine.EqSlot.MID, it)
+                            actions.onSetEqGain(SongMixerBetaEngine.EqSlot.MID, it)
                         }
                         CompactEqSliderRow("HI", deck.eqHighGain, accentColor, "${tagPrefix}_eq_high") {
-                            onSetEqGain(SongMixerBetaEngine.EqSlot.HIGH, it)
+                            actions.onSetEqGain(SongMixerBetaEngine.EqSlot.HIGH, it)
                         }
                     }
 
@@ -1003,8 +1064,8 @@ private fun DeckHalfConsole(
                         isActive = abs(deck.filterPosition) >= 0.02f,
                         accent = studioColors.bypassAmber,
                         tag = "${tagPrefix}_filter_slider",
-                        onValueChange = onSetFilter,
-                        onReset = onResetFilter
+                        onValueChange = actions.onSetFilter,
+                        onReset = actions.onResetFilter
                     )
                     CompactBipolarSliderRow(
                         label = String.format(Locale.US, "%+.0f%%", deck.tempoPercent),
@@ -1013,8 +1074,8 @@ private fun DeckHalfConsole(
                         isActive = abs(deck.tempoPercent) >= 0.1f,
                         accent = accentColor,
                         tag = "${tagPrefix}_tempo_slider",
-                        onValueChange = onSetTempo,
-                        onReset = onResetTempo
+                        onValueChange = actions.onSetTempo,
+                        onReset = actions.onResetTempo
                     )
 
                     // Row D: 4 Hot Cue pads (tap set/jump, long-press clear)
@@ -1034,8 +1095,8 @@ private fun DeckHalfConsole(
                                     .clip(RoundedCornerShape(5.dp))
                                     .combinedClickable(
                                         enabled = deck.isLoaded,
-                                        onClick = { onTriggerCue(slot) },
-                                        onLongClick = { onClearCue(slot) }
+                                        onClick = { actions.onTriggerCue(slot) },
+                                        onLongClick = { actions.onClearCue(slot) }
                                     )
                                     .testTag("${tagPrefix}_cue_${slot + 1}")
                             ) {
@@ -1070,7 +1131,7 @@ private fun DeckHalfConsole(
                                     .weight(1f)
                                     .height(22.dp)
                                     .clip(RoundedCornerShape(5.dp))
-                                    .clickable(enabled = deck.isLoaded) { onToggleLoop(beats) }
+                                    .clickable(enabled = deck.isLoaded) { actions.onToggleLoop(beats) }
                                     .testTag("${tagPrefix}_loop_$beats")
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
@@ -1101,10 +1162,12 @@ private fun DeckHalfConsole(
                         DeckTurntableDisc(
                             deck = deck,
                             accentColor = accentColor,
-                            onTogglePlayPause = onTogglePlayPause,
-                            onPitchBendChange = onNudgePitchBend,
-                            onScrubRelativeMs = onScrubRelativeMs,
-                            onVinylBrakeChange = onSetVinylBrake
+                            onTogglePlayPause = actions.onTogglePlayPause,
+                            onPitchBendChange = actions.onNudgePitchBend,
+                            onScrubRelativeMs = actions.onScrubRelativeMs,
+                            onVinylBrakeChange = actions.onSetVinylBrake,
+                            progressProvider = progressProvider,
+                            peakLevelProvider = peakLevelProvider
                         )
                     }
                 }

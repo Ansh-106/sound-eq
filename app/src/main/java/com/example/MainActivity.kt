@@ -120,7 +120,7 @@ import java.io.InputStream
 class MainActivity : ComponentActivity() {
 
     private val viewModel: StudioEqViewModel by viewModels()
-    private val mixerViewModel: SongMixerBetaViewModel by viewModels()
+    private val mixerViewModelLazy: Lazy<SongMixerBetaViewModel> = viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -154,7 +154,7 @@ class MainActivity : ComponentActivity() {
             StudioEqTheme(darkTheme = state.darkTheme) {
                 StudioEqAppShell(
                     viewModel = viewModel,
-                    mixerViewModel = mixerViewModel
+                    mixerViewModelProvider = { mixerViewModelLazy.value }
                 )
             }
         }
@@ -207,7 +207,8 @@ private data class DrawerDestination(
 @Composable
 fun StudioEqAppShell(
     viewModel: StudioEqViewModel,
-    mixerViewModel: SongMixerBetaViewModel? = null
+    mixerViewModel: SongMixerBetaViewModel? = null,
+    mixerViewModelProvider: (() -> SongMixerBetaViewModel)? = null
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -219,6 +220,13 @@ fun StudioEqAppShell(
     var showSongMixerBeta by rememberSaveable { mutableStateOf(false) }
     var mixerWasOpened by rememberSaveable { mutableStateOf(false) }
     var pendingMixerDeckName by rememberSaveable { mutableStateOf(MixerDeckId.DECK_A.name) }
+    val activeMixerViewModel = remember(showSongMixerBeta, mixerViewModel) {
+        if (showSongMixerBeta) {
+            mixerViewModel ?: mixerViewModelProvider?.invoke()
+        } else {
+            null
+        }
+    }
 
     // After returning from Song Mixer Beta (which requests portrait on dispose on compact phones),
     // wait until configuration settles into portrait before releasing orientation back to UNSPECIFIED.
@@ -263,12 +271,6 @@ fun StudioEqAppShell(
     val exitSongMixerAndWipeMemory: () -> Unit = {
         if (showSongMixerBeta) {
             showSongMixerBeta = false
-            mixerViewModel?.exitAndWipeAllMemory()
-            coroutineScope.launch {
-                snackbarHostState.showSnackbar(
-                    "Mixer memory wiped — RAM restored. (Neural Stems use up to 1 GB while active)"
-                )
-            }
         }
     }
 
@@ -368,9 +370,9 @@ fun StudioEqAppShell(
     val loadMixerTrackLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null && mixerViewModel != null) {
+        if (uri != null && activeMixerViewModel != null) {
             val deck = MixerDeckId.entries.firstOrNull { it.name == pendingMixerDeckName } ?: MixerDeckId.DECK_A
-            mixerViewModel.loadTrackFromUri(deck, uri)
+            activeMixerViewModel.loadTrackFromUri(deck, uri)
         }
     }
 
@@ -420,23 +422,22 @@ fun StudioEqAppShell(
         )
     }
 
-    if (showSongMixerBeta && mixerViewModel != null) {
+    if (showSongMixerBeta && activeMixerViewModel != null) {
         // Request Sensor Landscape on compact phones; on Android 17 (API 37) tablets, foldables,
         // and multi-window displays where orientation locks are ignored, SongMixerBetaScreen adapts
         // automatically via BoxWithConstraints without crashing or clipping.
-        DisposableEffect(Unit) {
+        DisposableEffect(activeMixerViewModel) {
             val activity = context.findActivity()
+            activeMixerViewModel.onMixerOpened()
             runCatching {
                 activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
             onDispose {
                 val isConfigChange = activity?.isChangingConfigurations == true
                 if (!isConfigChange) {
-                    if (!StudioAudioRuntime.isServiceRunning.value) {
-                        mixerViewModel.pauseDualDeckPlaybackCleanly()
-                    }
-                    if (activity?.isFinishing == true) {
-                        mixerViewModel.exitAndWipeAllMemory()
+                    activeMixerViewModel.exitAndEraseAllRam()
+                    coroutineScope.launch {
+                        snackbarHostState.showSnackbar("Song Mixer closed — RAM & temp stems erased.")
                     }
                     runCatching {
                         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -445,7 +446,7 @@ fun StudioEqAppShell(
             }
         }
 
-        val mixerState by mixerViewModel.state.collectAsStateWithLifecycle()
+        val mixerState by activeMixerViewModel.state.collectAsStateWithLifecycle()
         Surface(
             color = MaterialTheme.colorScheme.background,
             modifier = Modifier.fillMaxSize()
@@ -462,48 +463,48 @@ fun StudioEqAppShell(
                         pendingMixerDeckName = deck.name
                         loadMixerTrackLauncher.launch(arrayOf("audio/*"))
                     },
-                    onTogglePlayPause = mixerViewModel::togglePlayPause,
-                    onSeekMs = mixerViewModel::seekToMs,
-                    onScrubRelativeMs = mixerViewModel::scrubRelativeMs,
-                    onNudgePitchBend = mixerViewModel::nudgePitchBend,
-                    onSetVinylBrake = mixerViewModel::setVinylBrake,
-                    onSetDeckControlMode = mixerViewModel::setDeckControlMode,
-                    onSetStemGain = mixerViewModel::setStemGain,
-                    onToggleStemMute = mixerViewModel::toggleStemMute,
-                    onToggleStemSolo = mixerViewModel::toggleStemSolo,
-                    onSetMuteFxEchoEnabled = mixerViewModel::setMuteFxEchoEnabled,
-                    onSetClassicEqGain = mixerViewModel::setClassicEqGain,
-                    onSetFilterPosition = mixerViewModel::setFilterPosition,
-                    onResetFilter = mixerViewModel::resetFilter,
-                    onSetTempoPercent = mixerViewModel::setTempoPercent,
-                    onResetTempo = mixerViewModel::resetTempo,
-                    onSyncDeckBpm = mixerViewModel::syncDeckBpm,
-                    onTriggerHotCue = mixerViewModel::triggerHotCue,
-                    onClearHotCue = mixerViewModel::clearHotCue,
-                    onToggleAutoLoop = mixerViewModel::toggleAutoLoop,
-                    onSetCrossfader = mixerViewModel::setCrossfader,
-                    onSetCrossfaderCurve = mixerViewModel::setCrossfaderCurve,
-                    onSetAutomixEnabled = mixerViewModel::setAutomixEnabled,
-                    onTriggerMixNow = mixerViewModel::triggerMixNow,
+                    onTogglePlayPause = activeMixerViewModel::togglePlayPause,
+                    onSeekMs = activeMixerViewModel::seekToMs,
+                    onScrubRelativeMs = activeMixerViewModel::scrubRelativeMs,
+                    onNudgePitchBend = activeMixerViewModel::nudgePitchBend,
+                    onSetVinylBrake = activeMixerViewModel::setVinylBrake,
+                    onSetDeckControlMode = activeMixerViewModel::setDeckControlMode,
+                    onSetStemGain = activeMixerViewModel::setStemGain,
+                    onToggleStemMute = activeMixerViewModel::toggleStemMute,
+                    onToggleStemSolo = activeMixerViewModel::toggleStemSolo,
+                    onSetMuteFxEchoEnabled = activeMixerViewModel::setMuteFxEchoEnabled,
+                    onSetClassicEqGain = activeMixerViewModel::setClassicEqGain,
+                    onSetFilterPosition = activeMixerViewModel::setFilterPosition,
+                    onResetFilter = activeMixerViewModel::resetFilter,
+                    onSetTempoPercent = activeMixerViewModel::setTempoPercent,
+                    onResetTempo = activeMixerViewModel::resetTempo,
+                    onSyncDeckBpm = activeMixerViewModel::syncDeckBpm,
+                    onTriggerHotCue = activeMixerViewModel::triggerHotCue,
+                    onClearHotCue = activeMixerViewModel::clearHotCue,
+                    onToggleAutoLoop = activeMixerViewModel::toggleAutoLoop,
+                    onSetCrossfader = activeMixerViewModel::setCrossfader,
+                    onSetCrossfaderCurve = activeMixerViewModel::setCrossfaderCurve,
+                    onSetAutomixEnabled = activeMixerViewModel::setAutomixEnabled,
+                    onTriggerMixNow = activeMixerViewModel::triggerMixNow,
                     onBackToStudio = exitSongMixerAndWipeMemory,
                     isLandscape = windowIsLandscape,
-                    onSetHybridMode = mixerViewModel::setHybridMode,
-                    onSetLiveFilterSweep = mixerViewModel::setLiveFilterSweep,
-                    onResetLiveFilterSweep = mixerViewModel::resetLiveFilterSweep,
-                    onToggleLiveKillLow = mixerViewModel::toggleLiveKillLow,
-                    onToggleLiveKillMid = mixerViewModel::toggleLiveKillMid,
-                    onToggleLiveKillHigh = mixerViewModel::toggleLiveKillHigh,
-                    onSetLiveMomentaryKillLow = mixerViewModel::setLiveMomentaryKillLow,
-                    onSetLiveMomentaryKillMid = mixerViewModel::setLiveMomentaryKillMid,
-                    onSetLiveMomentaryKillHigh = mixerViewModel::setLiveMomentaryKillHigh,
-                    onSelectLiveStemFocus = mixerViewModel::selectLiveStemFocus,
-                    onResetLiveDjFx = mixerViewModel::resetLiveDjFx,
-                    onUpdateYouTubeQuery = mixerViewModel::updateYouTubeQuery,
-                    onSearchYouTube = mixerViewModel::searchYouTube,
-                    onClearYouTubeSearch = mixerViewModel::clearYouTubeSearch,
-                    onLoadYouTubeTrack = mixerViewModel::loadYouTubeTrack,
-                    onSetNeuralStemsEnabled = mixerViewModel::setNeuralStemsEnabled,
-                    onClearNeuralAiModel = mixerViewModel::clearDownloadedAiModel,
+                    onSetHybridMode = activeMixerViewModel::setHybridMode,
+                    onSetLiveFilterSweep = activeMixerViewModel::setLiveFilterSweep,
+                    onResetLiveFilterSweep = activeMixerViewModel::resetLiveFilterSweep,
+                    onToggleLiveKillLow = activeMixerViewModel::toggleLiveKillLow,
+                    onToggleLiveKillMid = activeMixerViewModel::toggleLiveKillMid,
+                    onToggleLiveKillHigh = activeMixerViewModel::toggleLiveKillHigh,
+                    onSetLiveMomentaryKillLow = activeMixerViewModel::setLiveMomentaryKillLow,
+                    onSetLiveMomentaryKillMid = activeMixerViewModel::setLiveMomentaryKillMid,
+                    onSetLiveMomentaryKillHigh = activeMixerViewModel::setLiveMomentaryKillHigh,
+                    onSelectLiveStemFocus = activeMixerViewModel::selectLiveStemFocus,
+                    onResetLiveDjFx = activeMixerViewModel::resetLiveDjFx,
+                    onUpdateYouTubeQuery = activeMixerViewModel::updateYouTubeQuery,
+                    onSearchYouTube = activeMixerViewModel::searchYouTube,
+                    onClearYouTubeSearch = activeMixerViewModel::clearYouTubeSearch,
+                    onLoadYouTubeTrack = activeMixerViewModel::loadYouTubeTrack,
+                    onSetNeuralStemsEnabled = activeMixerViewModel::setNeuralStemsEnabled,
+                    onClearNeuralAiModel = activeMixerViewModel::clearDownloadedAiModel,
                     modifier = Modifier.fillMaxSize()
                 )
             }

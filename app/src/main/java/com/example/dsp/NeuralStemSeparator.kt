@@ -4,6 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
+import ai.onnxruntime.providers.NNAPIFlags
 import android.app.ActivityManager
 import android.content.Context
 import com.example.data.YouTubeAudioSearchClient
@@ -28,6 +29,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.security.MessageDigest
+import java.util.EnumSet
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.PI
@@ -86,18 +88,23 @@ class NeuralStemSeparator(private val context: Context) {
     @Volatile
     private var cachedDimT: Int = DEFAULT_DIM_T
 
-    private val modelHttpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15L, TimeUnit.SECONDS)
-            .readTimeout(60L, TimeUnit.SECONDS)
-            .writeTimeout(30L, TimeUnit.SECONDS)
-            .callTimeout(600L, TimeUnit.SECONDS)
-            .dns(YouTubeAudioSearchClient.safePublicDns)
-            .addNetworkInterceptor(YouTubeAudioSearchClient.safeRedirectNetworkInterceptor)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
-    }
+    @Volatile
+    private var createdHttpClient: OkHttpClient? = null
+
+    private fun getOrCreateModelHttpClient(): OkHttpClient =
+        createdHttpClient ?: synchronized(sessionLock) {
+            createdHttpClient ?: OkHttpClient.Builder()
+                .connectTimeout(15L, TimeUnit.SECONDS)
+                .readTimeout(60L, TimeUnit.SECONDS)
+                .writeTimeout(30L, TimeUnit.SECONDS)
+                .callTimeout(600L, TimeUnit.SECONDS)
+                .dns(YouTubeAudioSearchClient.safePublicDns)
+                .addNetworkInterceptor(YouTubeAudioSearchClient.safeRedirectNetworkInterceptor)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+                .also { createdHttpClient = it }
+        }
 
     fun getModelDirectory(): File = File(appContext.filesDir, MODEL_DIR_NAME)
 
@@ -160,11 +167,19 @@ class NeuralStemSeparator(private val context: Context) {
      * all ONNX Runtime native arenas on exit or memory pressure.
      */
     fun closeNativeHandles() {
+        val clientToClose: OkHttpClient?
         synchronized(sessionLock) {
             runCatching { ortSession?.close() }
             ortSession = null
             runCatching { ortEnv?.close() }
             ortEnv = null
+            clientToClose = createdHttpClient
+            createdHttpClient = null
+        }
+        if (clientToClose != null) {
+            runCatching { clientToClose.dispatcher.cancelAll() }
+            runCatching { clientToClose.connectionPool.evictAll() }
+            runCatching { clientToClose.dispatcher.executorService.shutdownNow() }
         }
     }
 
@@ -210,7 +225,7 @@ class NeuralStemSeparator(private val context: Context) {
                     .header("User-Agent", MODEL_DOWNLOAD_USER_AGENT)
                     .build()
 
-                modelHttpClient.newCall(request).execute().use { response ->
+                getOrCreateModelHttpClient().newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
                         throw IllegalStateException("HTTP ${response.code} downloading AI stem model")
                     }
@@ -288,17 +303,21 @@ class NeuralStemSeparator(private val context: Context) {
 
     /**
      * Runs chunked ONNX MDX-Net vocal extraction + residual instrumental Drum/Harmonic decomposition
-     * on [sourcePcmFile] (48 kHz stereo 16-bit interleaved PCM of length [totalFrames] frames) and
-     * writes 3 sample-locked stem PCM files (`deck_a_voc.pcm`, `deck_a_drm.pcm`, `deck_a_hrm.pcm`
-     * or `deck_b_*`) inside [outputCacheDir].
+     * on [sourcePcmFile] (48 kHz stereo 16-bit interleaved PCM of length [totalFrames] frames),
+     * pre-allocates the 3 stem PCM files (`deck_a_voc.pcm`, `deck_a_drm.pcm`, `deck_a_hrm.pcm`
+     * or `deck_b_*`) at `totalFrames * 4` bytes, and writes each separated chunk directly to its
+     * file offset as soon as it completes.
      *
-     * Peak JVM + native RAM remains well under the <= 1 GB budget regardless of song length.
+     * Calls [onProgressiveReady] as soon as the first ~10 seconds (`min(totalFrames, 48000 * 10)`)
+     * are written and after every subsequent chunk so `NEURAL` mode activates immediately while
+     * remaining chunks finish in the background. Peak RAM remains strictly <= 1 GB.
      */
     suspend fun separatePcmFileToStems(
         deck: MixerDeckId,
         sourcePcmFile: File,
         totalFrames: Int,
         outputCacheDir: File = appContext.cacheDir,
+        onProgressiveReady: (suspend (readyFrames: Int, vocFile: File, drmFile: File, hrmFile: File) -> Unit)? = null,
         onProgress: (Float) -> Unit
     ): Result<SeparatedStemFiles> = withContext(Dispatchers.IO) {
         if (!sourcePcmFile.exists() || !sourcePcmFile.isFile || totalFrames <= 0) {
@@ -314,10 +333,11 @@ class NeuralStemSeparator(private val context: Context) {
         val finalVoc = File(outputCacheDir, "${prefix}_voc.pcm")
         val finalDrm = File(outputCacheDir, "${prefix}_drm.pcm")
         val finalHrm = File(outputCacheDir, "${prefix}_hrm.pcm")
+        runCatching { if (finalVoc.exists()) finalVoc.delete() }
+        runCatching { if (finalDrm.exists()) finalDrm.delete() }
+        runCatching { if (finalHrm.exists()) finalHrm.delete() }
 
-        val tmpVoc = File(outputCacheDir, "${prefix}_voc.pcm.tmp.${System.nanoTime()}")
-        val tmpDrm = File(outputCacheDir, "${prefix}_drm.pcm.tmp.${System.nanoTime()}")
-        val tmpHrm = File(outputCacheDir, "${prefix}_hrm.pcm.tmp.${System.nanoTime()}")
+        val totalBytes = totalFrames.toLong() * 4L
 
         try {
             val (availMemBytes, isLowMem) = getMemoryAvailability()
@@ -353,34 +373,32 @@ class NeuralStemSeparator(private val context: Context) {
             val marginSamples = 4 * hop // 4096 samples (~85 ms) overlap-crossfade margin per side
             val stepSamples = (chunkSamples - 2 * marginSamples).coerceAtLeast(hop * 16)
 
-            // Pre-allocated chunk scratch arrays (reused across every 5s chunk -> minimal JVM heap)
+            // Pre-allocated single-chunk sequential FFT scratch arrays (reused across every chunk)
             val fft = MixedRadix7680Fft()
+            val fftReL = FloatArray(nFft)
+            val fftImL = FloatArray(nFft)
+            val fftReR = FloatArray(nFft)
+            val fftImR = FloatArray(nFft)
+
             val mdxWindow = FloatArray(nFft).also { win ->
                 val twoPiOverN = (2.0 * PI) / nFft.toDouble()
                 for (n in 0 until nFft) {
                     win[n] = (0.5 * (1.0 - cos(twoPiOverN * n.toDouble()))).toFloat()
                 }
             }
+            val windowSq = FloatArray(nFft) { i -> mdxWindow[i] * mdxWindow[i] }
 
+            // Minimal chunk buffers: mixL/mixR are reused in-place for instL/instR and then hrmL/hrmR
             val mixL = FloatArray(chunkSamples)
             val mixR = FloatArray(chunkSamples)
             val vocL = FloatArray(chunkSamples)
             val vocR = FloatArray(chunkSamples)
-            val instL = FloatArray(chunkSamples)
-            val instR = FloatArray(chunkSamples)
             val drmL = FloatArray(chunkSamples)
             val drmR = FloatArray(chunkSamples)
-            val hrmL = FloatArray(chunkSamples)
-            val hrmR = FloatArray(chunkSamples)
             val olaNorm = FloatArray(chunkSamples)
 
             val paddedL = FloatArray(chunkSamples + nFft)
             val paddedR = FloatArray(chunkSamples + nFft)
-            val fftReL = FloatArray(nFft)
-            val fftImL = FloatArray(nFft)
-            val fftReR = FloatArray(nFft)
-            val fftImR = FloatArray(nFft)
-            val windowSq = FloatArray(nFft) { i -> mdxWindow[i] * mdxWindow[i] }
 
             val tensorElementCount = 4 * dimF * dimT
             val inputDirectBuffer = ByteBuffer.allocateDirect(tensorElementCount * 4)
@@ -398,15 +416,23 @@ class NeuralStemSeparator(private val context: Context) {
 
             // Instrumental -> DRM + HRM splitter (reused across chunks)
             val instSplitter = InstrumentalSplitter(SongMixerBetaEngine.OUTPUT_SAMPLE_RATE)
+            val activationThresholdFrames = min(totalFrames, SongMixerBetaEngine.OUTPUT_SAMPLE_RATE * 10)
 
             onProgress(0.02f)
 
             RandomAccessFile(sourcePcmFile, "r").use { raf ->
-                BufferedOutputStream(FileOutputStream(tmpVoc), ioBufSize).use { fosVoc ->
-                    BufferedOutputStream(FileOutputStream(tmpDrm), ioBufSize).use { fosDrm ->
-                        BufferedOutputStream(FileOutputStream(tmpHrm), ioBufSize).use { fosHrm ->
+                RandomAccessFile(finalVoc, "rw").use { rafVoc ->
+                    RandomAccessFile(finalDrm, "rw").use { rafDrm ->
+                        RandomAccessFile(finalHrm, "rw").use { rafHrm ->
+                            // Pre-allocate full stem files up front so SongMixerBetaEngine can mmap once
+                            rafVoc.setLength(totalBytes)
+                            rafDrm.setLength(totalBytes)
+                            rafHrm.setLength(totalBytes)
+
                             var writtenFrames = 0
                             var chunkStart = 0
+                            var chunksCompleted = 0
+                            var progressiveActivated = false
 
                             while (writtenFrames < totalFrames) {
                                 currentCoroutineContext().ensureActive()
@@ -428,7 +454,7 @@ class NeuralStemSeparator(private val context: Context) {
                                     mixR[i] = 0f
                                 }
 
-                                // 1. Forward STFT into [1, 4, dimF, dimT] FloatBuffer
+                                // 1. Sequential Forward STFT into [1, 4, dimF, dimT] FloatBuffer
                                 buildPaddedSignal(mixL, framesToRead, pad, paddedL)
                                 buildPaddedSignal(mixR, framesToRead, pad, paddedR)
 
@@ -453,7 +479,7 @@ class NeuralStemSeparator(private val context: Context) {
                                     }
                                 }
 
-                                // 2. Run ONNX MDX-Net inference on this chunk & close native tensors immediately
+                                // 2. Run ONNX MDX-Net inference on this single chunk & close native tensors immediately
                                 inputDirectBuffer.rewind()
                                 try {
                                     OnnxTensor.createTensor(env, inputDirectBuffer, inputShape).use { inTensor ->
@@ -463,8 +489,8 @@ class NeuralStemSeparator(private val context: Context) {
                                                 ?: throw IllegalStateException("Unexpected ONNX output tensor type")
                                             val fb = outTensor.floatBuffer
 
-                                            // 3. Inverse STFT + COLA synthesis normalization into vocL / vocR
-                                            for (i in 0 until chunkSamples) {
+                                            // 3. Sequential Inverse STFT + COLA synthesis normalization
+                                            for (i in 0 until framesToRead) {
                                                 vocL[i] = 0f
                                                 vocR[i] = 0f
                                                 olaNorm[i] = 0f
@@ -518,29 +544,29 @@ class NeuralStemSeparator(private val context: Context) {
                                     throw IllegalStateException("ONNX inference failed (${t::class.java.simpleName})", t)
                                 }
 
-                                // 4. Normalize vocal stem & compute residual instrumental = mix - vocals
+                                // 4. Normalize vocal stem & overwrite mixL/mixR in-place with inst = mix - vocals
                                 for (i in 0 until framesToRead) {
                                     val norm = olaNorm[i]
                                     val vL = if (norm > 1e-6f) (vocL[i] / norm).coerceIn(-1.2f, 1.2f) else 0f
                                     val vR = if (norm > 1e-6f) (vocR[i] / norm).coerceIn(-1.2f, 1.2f) else 0f
                                     vocL[i] = vL
                                     vocR[i] = vR
-                                    instL[i] = (mixL[i] - vL).coerceIn(-1.2f, 1.2f)
-                                    instR[i] = (mixR[i] - vR).coerceIn(-1.2f, 1.2f)
+                                    mixL[i] = (mixL[i] - vL).coerceIn(-1.2f, 1.2f)
+                                    mixR[i] = (mixR[i] - vR).coerceIn(-1.2f, 1.2f)
                                 }
 
-                                // 5. Split vocal-free instrumental into Drums (DRM) & Harmonics (HRM)
+                                // 5. Split vocal-free instrumental (mixL/mixR) into drmL/drmR and in-place hrm (mixL/mixR)
                                 instSplitter.splitChunk(
-                                    instL = instL,
-                                    instR = instR,
+                                    instL = mixL,
+                                    instR = mixR,
                                     frameCount = framesToRead,
                                     outDrmL = drmL,
                                     outDrmR = drmR,
-                                    outHrmL = hrmL,
-                                    outHrmR = hrmR
+                                    outHrmL = mixL,
+                                    outHrmR = mixR
                                 )
 
-                                // 6. Stream interior step region [validLeadMargin .. validLeadMargin + writeCount)
+                                // 6. Write interior step region directly at frame byte offset in pre-allocated files
                                 val remainingGlobal = totalFrames - writtenFrames
                                 val availableValid = (framesToRead - validLeadMargin).coerceAtLeast(0)
                                 val stepTarget = if (writtenFrames + stepSamples >= totalFrames) {
@@ -551,16 +577,17 @@ class NeuralStemSeparator(private val context: Context) {
                                 val writeCount = min(stepTarget, availableValid)
                                 if (writeCount <= 0) break
 
-                                writeStemChunkFrames(
-                                    fosVoc = fosVoc,
-                                    fosDrm = fosDrm,
-                                    fosHrm = fosHrm,
+                                writeStemChunkAtOffset(
+                                    rafVoc = rafVoc,
+                                    rafDrm = rafDrm,
+                                    rafHrm = rafHrm,
+                                    byteOffset = writtenFrames.toLong() * 4L,
                                     vocL = vocL,
                                     vocR = vocR,
                                     drmL = drmL,
                                     drmR = drmR,
-                                    hrmL = hrmL,
-                                    hrmR = hrmR,
+                                    hrmL = mixL,
+                                    hrmR = mixR,
                                     offset = validLeadMargin,
                                     count = writeCount,
                                     bufVoc = outVocBytes,
@@ -570,22 +597,25 @@ class NeuralStemSeparator(private val context: Context) {
 
                                 writtenFrames += writeCount
                                 chunkStart += writeCount
+                                chunksCompleted++
+
+                                if (!progressiveActivated &&
+                                    ((chunksCompleted >= 2 && writtenFrames >= activationThresholdFrames) || writtenFrames >= totalFrames)
+                                ) {
+                                    progressiveActivated = true
+                                    onProgressiveReady?.invoke(writtenFrames, finalVoc, finalDrm, finalHrm)
+                                } else if (progressiveActivated) {
+                                    onProgressiveReady?.invoke(writtenFrames, finalVoc, finalDrm, finalHrm)
+                                }
+
                                 val progress = (writtenFrames.toFloat() / totalFrames.toFloat()).coerceIn(0f, 0.99f)
                                 onProgress(progress)
                             }
-
-                            fosVoc.flush()
-                            fosDrm.flush()
-                            fosHrm.flush()
                         }
                     }
                 }
             }
 
-            // Atomically replace deck stem files
-            replaceAtomically(tmpVoc, finalVoc)
-            replaceAtomically(tmpDrm, finalDrm)
-            replaceAtomically(tmpHrm, finalHrm)
             onProgress(1.0f)
 
             Result.success(
@@ -598,18 +628,31 @@ class NeuralStemSeparator(private val context: Context) {
                 )
             )
         } catch (ce: CancellationException) {
-            runCatching { tmpVoc.delete() }
-            runCatching { tmpDrm.delete() }
-            runCatching { tmpHrm.delete() }
+            runCatching { finalVoc.delete() }
+            runCatching { finalDrm.delete() }
+            runCatching { finalHrm.delete() }
             throw ce
         } catch (t: Throwable) {
-            closeNativeHandles()
-            runCatching { tmpVoc.delete() }
-            runCatching { tmpDrm.delete() }
-            runCatching { tmpHrm.delete() }
+            runCatching { finalVoc.delete() }
+            runCatching { finalDrm.delete() }
+            runCatching { finalHrm.delete() }
             Result.failure(t)
+        } finally {
+            // Auto-release ONNX native handles immediately after separation finishes, fails, or cancels
+            closeNativeHandles()
         }
     }
+
+    private fun buildBaseSessionOptions(): OrtSession.SessionOptions =
+        OrtSession.SessionOptions().apply {
+            setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+            setIntraOpNumThreads(2)
+            setInterOpNumThreads(1)
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setMemoryPatternOptimization(false)
+            setCPUArenaAllocator(false)
+            runCatching { addConfigEntry("session.disable_prepacking", "1") }
+        }
 
     private fun ensureSessionLocked(modelFile: File): OrtSession {
         synchronized(sessionLock) {
@@ -622,19 +665,28 @@ class NeuralStemSeparator(private val context: Context) {
             var session: OrtSession? = null
             try {
                 val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
-                val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-                val opts = OrtSession.SessionOptions().apply {
-                    setIntraOpNumThreads(threads)
-                    setInterOpNumThreads(1)
-                    setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    setMemoryPatternOptimization(false)
-                    setCPUArenaAllocator(false)
+
+                // Tier 1: Android NNAPI (FP16 NPU/GPU)
+                session = buildBaseSessionOptions().use { opts ->
+                    var nnapiEnabled = false
                     runCatching {
-                        addXnnpack(mapOf("intra_op_num_threads" to "4"))
+                        opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+                        nnapiEnabled = true
+                    }
+                    if (nnapiEnabled) {
+                        runCatching { env.createSession(modelFile.absolutePath, opts) }.getOrNull()
+                    } else {
+                        null
                     }
                 }
-                session = opts.use { env.createSession(modelFile.absolutePath, it) }
+
+                // Tier 2: Standard low-RAM sequential CPU fallback
+                if (session == null) {
+                    session = buildBaseSessionOptions().use { opts ->
+                        env.createSession(modelFile.absolutePath, opts)
+                    }
+                }
+
                 val inputName = session.inputNames.firstOrNull() ?: "input"
                 cachedInputName = inputName
                 val info = (session.inputInfo[inputName]?.info as? TensorInfo)
@@ -712,10 +764,11 @@ class NeuralStemSeparator(private val context: Context) {
         }
     }
 
-    private fun writeStemChunkFrames(
-        fosVoc: BufferedOutputStream,
-        fosDrm: BufferedOutputStream,
-        fosHrm: BufferedOutputStream,
+    private fun writeStemChunkAtOffset(
+        rafVoc: RandomAccessFile,
+        rafDrm: RandomAccessFile,
+        rafHrm: RandomAccessFile,
+        byteOffset: Long,
         vocL: FloatArray,
         vocR: FloatArray,
         drmL: FloatArray,
@@ -728,6 +781,9 @@ class NeuralStemSeparator(private val context: Context) {
         bufDrm: ByteArray,
         bufHrm: ByteArray
     ) {
+        rafVoc.seek(byteOffset)
+        rafDrm.seek(byteOffset)
+        rafHrm.seek(byteOffset)
         var idx = 0
         var bytePos = 0
         while (idx < count) {
@@ -738,16 +794,16 @@ class NeuralStemSeparator(private val context: Context) {
             bytePos += 4
             idx++
             if (bytePos >= bufVoc.size) {
-                fosVoc.write(bufVoc, 0, bytePos)
-                fosDrm.write(bufDrm, 0, bytePos)
-                fosHrm.write(bufHrm, 0, bytePos)
+                rafVoc.write(bufVoc, 0, bytePos)
+                rafDrm.write(bufDrm, 0, bytePos)
+                rafHrm.write(bufHrm, 0, bytePos)
                 bytePos = 0
             }
         }
         if (bytePos > 0) {
-            fosVoc.write(bufVoc, 0, bytePos)
-            fosDrm.write(bufDrm, 0, bytePos)
-            fosHrm.write(bufHrm, 0, bytePos)
+            rafVoc.write(bufVoc, 0, bytePos)
+            rafDrm.write(bufDrm, 0, bytePos)
+            rafHrm.write(bufHrm, 0, bytePos)
         }
     }
 
@@ -758,14 +814,6 @@ class NeuralStemSeparator(private val context: Context) {
         dst[bytePos + 1] = ((sL shr 8) and 0xFF).toByte()
         dst[bytePos + 2] = (sR and 0xFF).toByte()
         dst[bytePos + 3] = ((sR shr 8) and 0xFF).toByte()
-    }
-
-    private fun replaceAtomically(tmp: File, dest: File) {
-        if (dest.exists()) dest.delete()
-        if (!tmp.renameTo(dest)) {
-            tmp.copyTo(dest, overwrite = true)
-            tmp.delete()
-        }
     }
 
     /**

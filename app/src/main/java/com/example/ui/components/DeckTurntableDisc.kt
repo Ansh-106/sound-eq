@@ -54,6 +54,10 @@ private const val STROBE_DOT_COUNT = 60
 private const val VINYL_GROOVE_COUNT = 10
 private const val RAD_TO_DEG = 57.29578f
 private const val DEG_TO_RAD = 0.017453292f
+private val VINYL_BASE_COLOR = Color(0xFF15181D)
+private val VINYL_GROOVE_COLOR = Color(0xFF232830)
+private val STROBE_DOT_COLOR = Color(0xFF8C94A0)
+private val STRIPE_COLOR = Color(0xFFE6EAF0)
 
 /**
  * Pure-Canvas interactive studio turntable platter for Song Mixer (Beta).
@@ -79,10 +83,19 @@ fun DeckTurntableDisc(
     onPitchBendChange: (Float) -> Unit,
     onScrubRelativeMs: (Long) -> Unit,
     onVinylBrakeChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    progressProvider: () -> Float = {
+        if (deck.durationMs > 0L) {
+            (deck.positionMs.toFloat() / deck.durationMs.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+    },
+    peakLevelProvider: () -> Float = { deck.peakLevel }
 ) {
     val studioColors = LocalStudioColors.current
     val isUiForeground by StudioAudioRuntime.isUiForeground.collectAsStateWithLifecycle()
+    val isScreenInteractive by StudioAudioRuntime.isScreenInteractive.collectAsStateWithLifecycle()
 
     // Mutable animation states isolated strictly inside this composable
     var rotationDeg by remember(deck.deckId) { mutableFloatStateOf(0f) }
@@ -95,6 +108,8 @@ fun DeckTurntableDisc(
     val latestPitchBend by rememberUpdatedState(onPitchBendChange)
     val latestScrub by rememberUpdatedState(onScrubRelativeMs)
     val latestBrake by rememberUpdatedState(onVinylBrakeChange)
+    val latestProgressProvider by rememberUpdatedState(progressProvider)
+    val latestPeakProvider by rememberUpdatedState(peakLevelProvider)
 
     // Pre-allocated Stroke objects & unit-circle strobe trig tables (0-alloc Canvas draw pass;
     // zero offscreen bitmaps/layers to respect Android 17 conservative App Memory Limits).
@@ -120,9 +135,9 @@ fun DeckTurntableDisc(
         }
     }
 
-    // Battery-isolated 60fps platter loop: stops completely when paused & spun down or backgrounded
-    LaunchedEffect(deck.isPlaying, deck.vinylBrakeActive, isUiForeground) {
-        if (!isUiForeground) {
+    // Battery-isolated 60fps platter loop: stops completely when paused & spun down, backgrounded, or screen off
+    LaunchedEffect(deck.isPlaying, deck.vinylBrakeActive, isUiForeground, isScreenInteractive) {
+        if (!isUiForeground || !isScreenInteractive) {
             return@LaunchedEffect
         }
         val shouldSpin = latestDeck.isPlaying && !latestDeck.vinylBrakeActive
@@ -178,12 +193,12 @@ fun DeckTurntableDisc(
     // Matte studio hardware palette (strictly zero neon glow/blur)
     val housingBg = MaterialTheme.colorScheme.surfaceVariant
     val housingBorder = studioColors.cardBorder
-    val vinylBase = Color(0xFF15181D)
-    val vinylGrooveColor = Color(0xFF232830)
-    val strobeDotColor = Color(0xFF8C94A0)
+    val vinylBase = VINYL_BASE_COLOR
+    val vinylGrooveColor = VINYL_GROOVE_COLOR
+    val strobeDotColor = STROBE_DOT_COLOR
     val labelBg = MaterialTheme.colorScheme.surface
     val needleColor = studioColors.bypassAmber
-    val stripeColor = Color(0xFFE6EAF0)
+    val stripeColor = STRIPE_COLOR
     val cueColors = remember(accentColor, studioColors) {
         arrayOf(
             accentColor,
@@ -196,18 +211,6 @@ fun DeckTurntableDisc(
     val harmArcColor = MaterialTheme.colorScheme.primary
     val vocalsArcColor = studioColors.betaViolet
     val mutedTrackColor = studioColors.meterTrack
-
-    val progressFraction = remember(deck.positionMs, deck.durationMs) {
-        if (deck.durationMs > 0L) {
-            (deck.positionMs.toFloat() / deck.durationMs.toFloat()).coerceIn(0f, 1f)
-        } else {
-            0f
-        }
-    }
-
-    val drumsNorm = if (deck.drumsMuted) 0f else (deck.drumsGain / 1.5f).coerceIn(0f, 1f)
-    val harmNorm = if (deck.harmonicsMuted) 0f else (deck.harmonicsGain / 1.5f).coerceIn(0f, 1f)
-    val vocalsNorm = if (deck.vocalsMuted) 0f else (deck.vocalsGain / 1.5f).coerceIn(0f, 1f)
 
     val discDescription = remember(deck.deckId, deck.effectiveBpm, deck.isPlaying) {
         "Deck ${deck.deckId.shortLabel} turntable platter, " +
@@ -302,6 +305,9 @@ fun DeckTurntableDisc(
         Canvas(modifier = Modifier.fillMaxSize()) {
             val minDim = minOf(size.width, size.height)
             if (minDim <= 4f) return@Canvas
+            val currentDeck = latestDeck
+            val progressFraction = latestProgressProvider().coerceIn(0f, 1f)
+            val currentPeak = latestPeakProvider().coerceIn(0f, 1f)
             val cx = size.width * 0.5f
             val cy = size.height * 0.5f
             val center = Offset(cx, cy)
@@ -337,9 +343,9 @@ fun DeckTurntableDisc(
             }
 
             // 3. Hot Cue (1..4) radial tick markers on the outer progress ring
-            val durMs = deck.durationMs
+            val durMs = currentDeck.durationMs
             if (durMs > 0L) {
-                val cues = deck.hotCuesMs
+                val cues = currentDeck.hotCuesMs
                 val tickInner = progR - minDim * 0.022f
                 val tickOuter = progR + minDim * 0.022f
                 for (i in 0 until minOf(4, cues.size)) {
@@ -401,6 +407,9 @@ fun DeckTurntableDisc(
             drawArc(mutedTrackColor, -23f, 106f, false, stemTopLeft, stemSize, style = stemArcStroke)
             drawArc(mutedTrackColor, 97f, 106f, false, stemTopLeft, stemSize, style = stemArcStroke)
             // Active stem level arcs
+            val drumsNorm = if (currentDeck.drumsMuted) 0f else (currentDeck.drumsGain / 1.5f).coerceIn(0f, 1f)
+            val harmNorm = if (currentDeck.harmonicsMuted) 0f else (currentDeck.harmonicsGain / 1.5f).coerceIn(0f, 1f)
+            val vocalsNorm = if (currentDeck.vocalsMuted) 0f else (currentDeck.vocalsGain / 1.5f).coerceIn(0f, 1f)
             if (drumsNorm > 0.01f) {
                 drawArc(drumsArcColor, -143f, 106f * drumsNorm, false, stemTopLeft, stemSize, style = stemArcStroke)
             }
@@ -418,7 +427,7 @@ fun DeckTurntableDisc(
             val stripeStart = vinylR * 0.48f
             val stripeEnd = vinylR * 0.89f
             drawLine(
-                color = if (deck.vinylBrakeActive) needleColor else stripeColor,
+                color = if (currentDeck.vinylBrakeActive) needleColor else stripeColor,
                 start = Offset(cx + sc * stripeStart, cy + ss * stripeStart),
                 end = Offset(cx + sc * stripeEnd, cy + ss * stripeEnd),
                 strokeWidth = (minDim * 0.022f).coerceIn(3f, 6f),
@@ -437,19 +446,21 @@ fun DeckTurntableDisc(
             // 10. Center matte vinyl label + subtle beat-reactive ring
             val labelR = vinylR * 0.37f
             drawCircle(color = labelBg, radius = labelR, center = center)
-            val beatPulse = if (deck.isPlaying && !deck.vinylBrakeActive) {
-                (1f - beatPulsePhase).coerceIn(0f, 1f) * 0.55f + deck.peakLevel * 0.45f
+            val beatPulse = if (currentDeck.isPlaying && !currentDeck.vinylBrakeActive) {
+                (1f - beatPulsePhase).coerceIn(0f, 1f) * 0.55f + currentPeak * 0.45f
             } else {
                 0f
             }
+            val beatRingAlpha = if (currentDeck.isPlaying) {
+                (0.45f + beatPulse * 0.55f).coerceIn(0.35f, 1f)
+            } else {
+                1.0f
+            }
             drawCircle(
-                color = if (deck.isPlaying) {
-                    accentColor.copy(alpha = (0.45f + beatPulse * 0.55f).coerceIn(0.35f, 1f))
-                } else {
-                    housingBorder
-                },
+                color = if (currentDeck.isPlaying) accentColor else housingBorder,
                 radius = labelR,
                 center = center,
+                alpha = beatRingAlpha,
                 style = beatRingStroke
             )
         }

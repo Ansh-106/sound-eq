@@ -112,10 +112,97 @@ data class DeckUiState(
     val neuralStemsReady: Boolean = false,
     val isSeparatingStems: Boolean = false,
     val stemSeparationProgress: Float = 0.0f,
-    val stemSeparationLabel: String? = null
+    val stemSeparationLabel: String? = null,
+    val waveformPreview: FloatArray = EMPTY_WAVEFORM
 ) {
     val effectiveBpm: Float
         get() = (detectedBpm * (1.0f + tempoPercent / 100.0f)).coerceIn(50f, 220f)
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is DeckUiState) return false
+        return deckId == other.deckId &&
+            trackTitle == other.trackTitle &&
+            isLoaded == other.isLoaded &&
+            isLoading == other.isLoading &&
+            isPlaying == other.isPlaying &&
+            isOnlineSource == other.isOnlineSource &&
+            vinylBrakeActive == other.vinylBrakeActive &&
+            pitchBendPercent == other.pitchBendPercent &&
+            durationMs == other.durationMs &&
+            positionMs == other.positionMs &&
+            detectedBpm == other.detectedBpm &&
+            tempoPercent == other.tempoPercent &&
+            isSynced == other.isSynced &&
+            controlMode == other.controlMode &&
+            drumsGain == other.drumsGain &&
+            harmonicsGain == other.harmonicsGain &&
+            vocalsGain == other.vocalsGain &&
+            drumsMuted == other.drumsMuted &&
+            harmonicsMuted == other.harmonicsMuted &&
+            vocalsMuted == other.vocalsMuted &&
+            drumsSolo == other.drumsSolo &&
+            harmonicsSolo == other.harmonicsSolo &&
+            vocalsSolo == other.vocalsSolo &&
+            muteFxEchoEnabled == other.muteFxEchoEnabled &&
+            eqLowGain == other.eqLowGain &&
+            eqMidGain == other.eqMidGain &&
+            eqHighGain == other.eqHighGain &&
+            filterPosition == other.filterPosition &&
+            hotCuesMs == other.hotCuesMs &&
+            activeLoopBeats == other.activeLoopBeats &&
+            peakLevel == other.peakLevel &&
+            neuralStemsReady == other.neuralStemsReady &&
+            isSeparatingStems == other.isSeparatingStems &&
+            stemSeparationProgress == other.stemSeparationProgress &&
+            stemSeparationLabel == other.stemSeparationLabel &&
+            waveformPreview.contentEquals(other.waveformPreview)
+    }
+
+    override fun hashCode(): Int {
+        var result = deckId.hashCode()
+        result = 31 * result + trackTitle.hashCode()
+        result = 31 * result + isLoaded.hashCode()
+        result = 31 * result + isLoading.hashCode()
+        result = 31 * result + isPlaying.hashCode()
+        result = 31 * result + isOnlineSource.hashCode()
+        result = 31 * result + vinylBrakeActive.hashCode()
+        result = 31 * result + pitchBendPercent.hashCode()
+        result = 31 * result + durationMs.hashCode()
+        result = 31 * result + positionMs.hashCode()
+        result = 31 * result + detectedBpm.hashCode()
+        result = 31 * result + tempoPercent.hashCode()
+        result = 31 * result + isSynced.hashCode()
+        result = 31 * result + controlMode.hashCode()
+        result = 31 * result + drumsGain.hashCode()
+        result = 31 * result + harmonicsGain.hashCode()
+        result = 31 * result + vocalsGain.hashCode()
+        result = 31 * result + drumsMuted.hashCode()
+        result = 31 * result + harmonicsMuted.hashCode()
+        result = 31 * result + vocalsMuted.hashCode()
+        result = 31 * result + drumsSolo.hashCode()
+        result = 31 * result + harmonicsSolo.hashCode()
+        result = 31 * result + vocalsSolo.hashCode()
+        result = 31 * result + muteFxEchoEnabled.hashCode()
+        result = 31 * result + eqLowGain.hashCode()
+        result = 31 * result + eqMidGain.hashCode()
+        result = 31 * result + eqHighGain.hashCode()
+        result = 31 * result + filterPosition.hashCode()
+        result = 31 * result + hotCuesMs.hashCode()
+        result = 31 * result + (activeLoopBeats ?: 0)
+        result = 31 * result + peakLevel.hashCode()
+        result = 31 * result + neuralStemsReady.hashCode()
+        result = 31 * result + isSeparatingStems.hashCode()
+        result = 31 * result + stemSeparationProgress.hashCode()
+        result = 31 * result + (stemSeparationLabel?.hashCode() ?: 0)
+        result = 31 * result + waveformPreview.contentHashCode()
+        return result
+    }
+
+    companion object {
+        const val MAX_WAVEFORM_BARS = 96
+        val EMPTY_WAVEFORM = FloatArray(0)
+    }
 }
 
 @Immutable

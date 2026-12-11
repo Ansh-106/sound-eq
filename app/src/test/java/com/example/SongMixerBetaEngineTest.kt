@@ -22,6 +22,15 @@ import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
+import com.example.audio.StudioAudioRuntime
+import com.example.model.HybridMixerMode
+import com.example.model.SongMixerBetaState
+import com.example.viewmodel.SongMixerBetaViewModel
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.File
 import java.lang.management.ManagementFactory
 import java.util.Locale
 import kotlin.math.PI
@@ -1230,6 +1239,7 @@ class SongMixerBetaEngineTest {
                 assertFalse("Temporary mixer/stem file must be deleted on exit wipe: ${f.name}", f.exists())
             }
             assertTrue("Unrelated non-mixer file must stay intact", keepFile.exists())
+            assertFalse(engine.hasAnyOpenPcmStreamsForTest())
             assertFalse(engine.snapshotState().deckA.isLoaded)
             assertFalse(engine.snapshotState().deckB.isLoaded)
             assertFalse(engine.hasAnyDeckPlaying())
@@ -1309,7 +1319,398 @@ class SongMixerBetaEngineTest {
         } finally {
             tempDir.deleteRecursively()
         }
+
+        // 4. In-place InstrumentalSplitter buffer reuse (outHrmL === instL, outHrmR === instR) matches separate-buffer split
+        val inPlaceL = instL.copyOf()
+        val inPlaceR = instR.copyOf()
+        val drmInPlaceL = FloatArray(frames)
+        val drmInPlaceR = FloatArray(frames)
+        splitter.splitChunk(inPlaceL, inPlaceR, frames, drmInPlaceL, drmInPlaceR, inPlaceL, inPlaceR)
+        var maxInPlaceErr = 0f
+        for (i in 0 until frames) {
+            val eDrmL = abs(drmInPlaceL[i] - drmL[i])
+            val eDrmR = abs(drmInPlaceR[i] - drmR[i])
+            val eHrmL = abs(inPlaceL[i] - hrmL[i])
+            val eHrmR = abs(inPlaceR[i] - hrmR[i])
+            maxInPlaceErr = maxOf(maxInPlaceErr, eDrmL, eDrmR, eHrmL, eHrmR)
+        }
+        assertTrue("In-place InstrumentalSplitter reuse must match separate-buffer output (maxErr=$maxInPlaceErr)", maxInPlaceErr < 1e-6f)
+    }
+
+    @Test
+    fun progressiveReadyNeuralFrames_readsNeuralBelowWatermark_fallsBackAboveWatermark_andAllocatesZeroHeapBytes() {
+        val tempDir = java.nio.file.Files.createTempDirectory("progressive_neural_test").toFile()
+        val engine = SongMixerBetaEngine(cacheDir = tempDir)
+        try {
+            val sampleRate = SongMixerBetaEngine.OUTPUT_SAMPLE_RATE
+            val totalFrames = sampleRate * 2 // 2.0 seconds = 96,000 frames
+            val watermarkFrames = sampleRate // 1.0 second = 48,000 frames
+
+            // Source mix PCM: 80 Hz sub-bass tone across full 2.0s
+            val sourcePcm = synthToneStereoPcm(freqHz = 80f, durationSeconds = 2.0f, amplitude = 0.50f)
+            val sourceFile = java.io.File(tempDir, "source_mix.pcm")
+            java.io.FileOutputStream(sourceFile).use { fos ->
+                val bb = java.nio.ByteBuffer.allocate(sourcePcm.size * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                bb.asShortBuffer().put(sourcePcm)
+                fos.write(bb.array())
+            }
+
+            engine.deckA.attachMappedFile(sourceFile, totalFrames, "Progressive Neural", 124f, onlineSource = false)
+            val (_, _, expectedGen) = engine.getDeckSourcePcmSnapshot(MixerDeckId.DECK_A)
+
+            // Pre-allocate 3 stem files at totalFrames * 4 bytes, write only chunk 1 [0..watermarkFrames)
+            val vocFile = java.io.File(tempDir, "deck_a_voc.pcm")
+            val drmFile = java.io.File(tempDir, "deck_a_drm.pcm")
+            val hrmFile = java.io.File(tempDir, "deck_a_hrm.pcm")
+            val totalBytes = totalFrames.toLong() * 4L
+
+            val chunkHrmPcm = ShortArray(watermarkFrames * 2)
+            for (i in 0 until watermarkFrames) {
+                val t = i.toDouble() / sampleRate.toDouble()
+                val s = (0.45 * sin(2.0 * PI * 2400.0 * t) * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+                chunkHrmPcm[i * 2] = s
+                chunkHrmPcm[i * 2 + 1] = (-s.toInt()).coerceIn(-32768, 32767).toShort()
+            }
+            val chunkHrmBytes = ByteArray(chunkHrmPcm.size * 2).also { arr ->
+                java.nio.ByteBuffer.wrap(arr).order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(chunkHrmPcm)
+            }
+
+            java.io.RandomAccessFile(vocFile, "rw").use { it.setLength(totalBytes) }
+            java.io.RandomAccessFile(drmFile, "rw").use { it.setLength(totalBytes) }
+            java.io.RandomAccessFile(hrmFile, "rw").use { raf ->
+                raf.setLength(totalBytes)
+                raf.seek(0L)
+                raf.write(chunkHrmBytes)
+            }
+
+            assertTrue(
+                "Progressive attach must succeed at watermark",
+                engine.attachNeuralThreeStems(
+                    deck = MixerDeckId.DECK_A,
+                    vocFile = vocFile,
+                    drmFile = drmFile,
+                    hrmFile = hrmFile,
+                    frames = totalFrames,
+                    expectedGeneration = expectedGen,
+                    initialReadyFrames = watermarkFrames
+                )
+            )
+            assertTrue("neuralStemsReady must flip true immediately after initial chunks", engine.snapshotState().deckA.neuralStemsReady)
+
+            engine.setCrossfader(-1.0f)
+            engine.setDeckControlMode(MixerDeckId.DECK_A, DeckControlMode.STEMS)
+            engine.setMuteFxEchoEnabled(MixerDeckId.DECK_A, false)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+
+            val outBlock = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+
+            // 1. Below watermark (0..0.5s), HRM solo reads 2400 Hz neural stem directly
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 0.0f)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.HARMONICS, 1.0f)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 0.0f)
+            engine.seekToMs(MixerDeckId.DECK_A, 100L)
+            repeat(8) { engine.mixBlockZeroAlloc(outBlock) }
+            val belowNeuralHrmRms = rmsOfInterleaved(outBlock)
+            assertTrue("Below watermark must read neural HRM stem cleanly (rms=$belowNeuralHrmRms)", belowNeuralHrmRms > 0.22f)
+
+            // 2. Scrub past watermark (1250 ms >= 1000 ms): unwritten neural file region has 0s,
+            //    so engine MUST fall back to source mix / STFT (not read unwritten zeros!)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 1.0f)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.HARMONICS, 1.0f)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 1.0f)
+            engine.seekToMs(MixerDeckId.DECK_A, 1250L)
+            repeat(10) { engine.mixBlockZeroAlloc(outBlock) }
+            val aboveFallbackFullRms = rmsOfInterleaved(outBlock)
+            assertTrue(
+                "Above watermark must fall back to full source mix instead of reading unwritten stem zeros (rms=$aboveFallbackFullRms)",
+                aboveFallbackFullRms > 0.22f
+            )
+
+            // Above watermark with HRM solo (source is 80 Hz sub-bass -> STFT routes <160 Hz to DRM, not HRM)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 0.0f)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.HARMONICS, 1.0f)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 0.0f)
+            engine.seekToMs(MixerDeckId.DECK_A, 1250L)
+            repeat(10) { engine.mixBlockZeroAlloc(outBlock) }
+            val aboveFallbackHrmSoloRms = rmsOfInterleaved(outBlock)
+            assertTrue(
+                "Above watermark HRM solo falls back to STFT on 80 Hz sub-bass (rms=$aboveFallbackHrmSoloRms)",
+                aboveFallbackHrmSoloRms < 0.06f
+            )
+
+            // 3. Write chunk 2 [watermarkFrames..totalFrames) to offset and advance readyNeuralFrames
+            java.io.RandomAccessFile(hrmFile, "rw").use { raf ->
+                raf.seek(watermarkFrames.toLong() * 4L)
+                raf.write(chunkHrmBytes)
+            }
+            assertTrue(engine.updateNeuralReadyFrames(MixerDeckId.DECK_A, totalFrames, expectedGen))
+            engine.seekToMs(MixerDeckId.DECK_A, 1250L)
+            repeat(12) { engine.mixBlockZeroAlloc(outBlock) }
+            val updatedNeuralHrmRms = rmsOfInterleaved(outBlock)
+            assertTrue(
+                "After updating readyNeuralFrames, region >= 1000ms must immediately play neural HRM stem (rms=$updatedNeuralHrmRms)",
+                updatedNeuralHrmRms > 0.22f
+            )
+
+            // 4. Verify 0-byte hot-path allocation across watermark transition (neural -> STFT fallback)
+            engine.setTestNeuralReadyFrames(MixerDeckId.DECK_A, watermarkFrames)
+            engine.toggleAutoLoop(MixerDeckId.DECK_A, 4)
+            engine.seekToMs(MixerDeckId.DECK_A, 980L)
+            for (i in 0 until 600) {
+                if (engine.deckA.playheadFrame >= totalFrames - 2048) {
+                    engine.seekToMs(MixerDeckId.DECK_A, 950L)
+                }
+                engine.mixBlockZeroAlloc(outBlock)
+            }
+
+            val threadMx = ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean
+            if (threadMx != null && threadMx.isThreadAllocatedMemorySupported) {
+                if (!threadMx.isThreadAllocatedMemoryEnabled) {
+                    threadMx.isThreadAllocatedMemoryEnabled = true
+                }
+                threadMx.currentThreadAllocatedBytes
+                var minAllocated = Long.MAX_VALUE
+                var pass = 0
+                while (pass < 4) {
+                    engine.seekToMs(MixerDeckId.DECK_A, 980L)
+                    val before = threadMx.currentThreadAllocatedBytes
+                    for (block in 0 until 500) {
+                        if (engine.deckA.playheadFrame >= totalFrames - 2048) {
+                            engine.seekToMs(MixerDeckId.DECK_A, 980L)
+                        }
+                        engine.mixBlockZeroAlloc(outBlock)
+                    }
+                    val after = threadMx.currentThreadAllocatedBytes
+                    val delta = (after - before).coerceAtLeast(0L)
+                    if (delta < minAllocated) minAllocated = delta
+                    if (minAllocated == 0L) break
+                    pass++
+                }
+                assertEquals(
+                    "Progressive readyNeuralFrames playback + watermark fallback must allocate 0 heap bytes, measured $minAllocated",
+                    0L,
+                    minAllocated
+                )
+            }
+        } finally {
+            engine.releaseAndWipeAllMemory(extraCacheRoot = tempDir)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun diskPcmChunkStream_mixBlockZeroAlloc_streamsAcrossMultiple16KbChunksWithZeroHeapBytesAndClosesHandles() {
+        assertTrue(
+            "Per-stream buffer must be <= 16 KB",
+            SongMixerBetaEngine.PcmChunkStream.STREAM_CHUNK_BYTES <= 16_384
+        )
+        val tempDir = java.nio.file.Files.createTempDirectory("pcm_chunk_stream_test").toFile()
+        val engine = SongMixerBetaEngine(cacheDir = tempDir)
+        try {
+            val sampleRate = SongMixerBetaEngine.OUTPUT_SAMPLE_RATE
+            val durationSec = 2.0f
+            val totalFrames = (sampleRate * durationSec).toInt() // 96,000 frames >> 4,096 chunk frames
+
+            fun writePcmFile(name: String, samples: ShortArray): java.io.File {
+                val f = java.io.File(tempDir, name)
+                java.io.FileOutputStream(f).use { fos ->
+                    val bb = java.nio.ByteBuffer.allocate(samples.size * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    bb.asShortBuffer().put(samples)
+                    fos.write(bb.array())
+                }
+                return f
+            }
+
+            val mixA = synthMultiBandStereoPcm(durationSeconds = durationSec)
+            val mixB = synthMultiBandStereoPcm(durationSeconds = durationSec)
+            val vocA = synthToneStereoPcm(freqHz = 1100f, durationSeconds = durationSec, amplitude = 0.25f)
+            val drmA = synthRealisticDrumSignalPcm(durationSeconds = durationSec)
+            val hrmA = synthRealisticHarmonicPadPcm(durationSeconds = durationSec)
+
+            val srcA = writePcmFile("deck_a_mix.pcm", mixA)
+            val srcB = writePcmFile("deck_b_mix.pcm", mixB)
+            val vocFile = writePcmFile("deck_a_voc.pcm", vocA)
+            val drmFile = writePcmFile("deck_a_drm.pcm", drmA)
+            val hrmFile = writePcmFile("deck_a_hrm.pcm", hrmA)
+
+            val bars = FloatArray(com.example.model.DeckUiState.MAX_WAVEFORM_BARS) { 0.5f }
+            engine.deckA.attachMappedFile(srcA, totalFrames, "Disk A", 124f, onlineSource = false, waveformBars = bars)
+            val (_, _, genA) = engine.getDeckSourcePcmSnapshot(MixerDeckId.DECK_A)
+            assertTrue(engine.attachNeuralThreeStems(MixerDeckId.DECK_A, vocFile, drmFile, hrmFile, totalFrames, genA, totalFrames))
+            engine.deckB.attachMappedFile(srcB, totalFrames, "Disk B", 122f, onlineSource = false, waveformBars = bars)
+
+            assertTrue("Attached disk PcmChunkStreams must report open", engine.hasAnyOpenPcmStreamsForTest())
+
+            engine.setCrossfader(0.0f)
+            engine.setCrossfaderCurve(CrossfaderCurve.BASS_SWAP)
+            engine.setDeckControlMode(MixerDeckId.DECK_A, DeckControlMode.STEMS)
+            engine.setDeckControlMode(MixerDeckId.DECK_B, DeckControlMode.STEMS)
+            engine.setMuteFxEchoEnabled(MixerDeckId.DECK_A, true)
+            engine.setMuteFxEchoEnabled(MixerDeckId.DECK_B, true)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+            engine.setPlayingForTest(MixerDeckId.DECK_B, true)
+
+            val outBlock = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+            // Warm up across multiple 16 KB chunk boundaries (500 * 512 = 256,000 frames > 96,000)
+            for (i in 0 until 600) {
+                engine.mixBlockZeroAlloc(outBlock)
+            }
+
+            val threadMx = ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean
+            if (threadMx != null && threadMx.isThreadAllocatedMemorySupported) {
+                if (!threadMx.isThreadAllocatedMemoryEnabled) {
+                    threadMx.isThreadAllocatedMemoryEnabled = true
+                }
+                threadMx.currentThreadAllocatedBytes
+                var minAllocated = Long.MAX_VALUE
+                var pass = 0
+                while (pass < 4) {
+                    val before = threadMx.currentThreadAllocatedBytes
+                    for (block in 0 until 500) {
+                        engine.mixBlockZeroAlloc(outBlock)
+                    }
+                    val after = threadMx.currentThreadAllocatedBytes
+                    val delta = (after - before).coerceAtLeast(0L)
+                    if (delta < minAllocated) minAllocated = delta
+                    if (minAllocated == 0L) break
+                    pass++
+                }
+                assertEquals(
+                    "Disk-backed 3-stem + STFT mixing across 16 KB chunks must allocate 0 heap bytes, measured $minAllocated",
+                    0L,
+                    minAllocated
+                )
+            }
+
+            engine.releaseAndWipeAllMemory(extraCacheRoot = tempDir)
+            assertFalse("All PcmChunkStream handles must close after releaseAndWipeAllMemory", engine.hasAnyOpenPcmStreamsForTest())
+            assertFalse("Temp stem file must be deleted on wipe", vocFile.exists())
+            assertFalse("Temp stem file must be deleted on wipe", drmFile.exists())
+            assertFalse("Temp stem file must be deleted on wipe", hrmFile.exists())
+        } finally {
+            engine.releaseAndWipeAllMemory(extraCacheRoot = tempDir)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun downsampleCappedWaveformBars_capsAt96BarsAndNormalizesSafely() {
+        assertEquals(0, SongMixerBetaEngine.downsampleCappedWaveformBars(FloatArray(0), 0).size)
+
+        val shortPeaks = FloatArray(24) { (it + 1) * 0.1f }
+        val shortBars = SongMixerBetaEngine.downsampleCappedWaveformBars(shortPeaks, 24)
+        assertEquals(24, shortBars.size)
+        assertEquals(1.0f, shortBars[23], 0.001f)
+        assertTrue(shortBars.all { it in 0f..1f && it.isFinite() })
+
+        val longPeaks = FloatArray(SongMixerBetaEngine.MAX_TRACK_SECONDS) { idx ->
+            when (idx) {
+                10 -> Float.NaN
+                20 -> Float.POSITIVE_INFINITY
+                240 -> 2.0f
+                else -> 0.5f
+            }
+        }
+        val capped = SongMixerBetaEngine.downsampleCappedWaveformBars(longPeaks, longPeaks.size)
+        assertEquals(com.example.model.DeckUiState.MAX_WAVEFORM_BARS, capped.size)
+        assertTrue("All capped waveform bars must be finite and in 0..1", capped.all { it in 0f..1f && it.isFinite() })
     }
 }
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class SongMixerBetaViewModelLifecycleTest {
 
+    @Test
+    fun lazyInitialization_zeroMemoryBeforeOpen_andFullRamAndTempWipeOnExit() {
+        val app = RuntimeEnvironment.getApplication()
+        val prevCallback = StudioAudioRuntime.onMixerMemoryTrimCallback
+        StudioAudioRuntime.onMixerMemoryTrimCallback = null
+        StudioAudioRuntime.updateUiForeground(true)
+
+        val mixerSubDir = File(app.cacheDir, "song_mixer_beta").apply { mkdirs() }
+        val vocFile = File(app.cacheDir, "deck_a_voc.pcm").apply { writeBytes(ByteArray(128)) }
+        val mixFile = File(app.cacheDir, "mixer_deck_a_123.pcm").apply { writeBytes(ByteArray(128)) }
+        val subMixFile = File(mixerSubDir, "deck_b_hrm.pcm").apply { writeBytes(ByteArray(128)) }
+
+        val modelDir = File(app.filesDir, NeuralStemSeparator.MODEL_DIR_NAME).apply { mkdirs() }
+        val onnxModelFile = File(modelDir, NeuralStemSeparator.MODEL_FILE_NAME).apply {
+            writeBytes(ByteArray(1024) { 0x08.toByte() })
+        }
+
+        val vm = SongMixerBetaViewModel(app)
+        try {
+            // 1. Fresh ViewModel before onMixerOpened(): zero engine / separator allocations
+            assertFalse(
+                "SongMixerBetaEngine must not be allocated before onMixerOpened()",
+                vm.hasActiveEngine()
+            )
+            assertFalse(
+                "NeuralStemSeparator must not be allocated before onMixerOpened()",
+                vm.hasActiveNeuralSeparator()
+            )
+            assertEquals(SongMixerBetaState(), vm.state.value)
+            assertNull(
+                "Memory trim callback must not be registered before onMixerOpened()",
+                StudioAudioRuntime.onMixerMemoryTrimCallback
+            )
+
+            // 2. Opening Song Mixer lazily allocates engine & separator and registers callbacks
+            vm.onMixerOpened()
+            assertTrue("SongMixerBetaEngine must exist after onMixerOpened()", vm.hasActiveEngine())
+            assertTrue(
+                "NeuralStemSeparator must exist after onMixerOpened()",
+                vm.hasActiveNeuralSeparator()
+            )
+            assertNotNull(
+                "Memory trim callback must be registered after onMixerOpened()",
+                StudioAudioRuntime.onMixerMemoryTrimCallback
+            )
+
+            // Mutate ViewModel state away from default
+            vm.setHybridMode(HybridMixerMode.LIVE_FX)
+            vm.updateYouTubeQuery("test track")
+            vm.setCrossfader(0.4f)
+            vm.setAutomixEnabled(true)
+            assertFalse(
+                "State should reflect active mutations before exit",
+                vm.state.value == SongMixerBetaState()
+            )
+
+            // 3. Exiting wipes engine, separator, temp PCM files, callbacks, and state, keeping .onnx
+            vm.exitAndEraseAllRam()
+            assertFalse(
+                "SongMixerBetaEngine must be nullified on exitAndEraseAllRam()",
+                vm.hasActiveEngine()
+            )
+            assertFalse(
+                "NeuralStemSeparator must be nullified on exitAndEraseAllRam()",
+                vm.hasActiveNeuralSeparator()
+            )
+            assertEquals(SongMixerBetaState(), vm.state.value)
+            assertNull(
+                "onMixerMemoryTrimCallback must be cleared on exitAndEraseAllRam()",
+                StudioAudioRuntime.onMixerMemoryTrimCallback
+            )
+            assertFalse(
+                "StudioAudioRuntime.isMixerPlaybackActive must be false after exit",
+                StudioAudioRuntime.isMixerPlaybackActive
+            )
+            assertFalse("Temp stem file deck_a_voc.pcm must be deleted", vocFile.exists())
+            assertFalse("Temp mixer file mixer_deck_a_123.pcm must be deleted", mixFile.exists())
+            assertFalse("Temp subfolder stem file deck_b_hrm.pcm must be deleted", subMixFile.exists())
+            assertTrue(
+                "Downloaded .onnx model in filesDir/ai_models/ must be preserved across exit",
+                onnxModelFile.exists()
+            )
+        } finally {
+            vm.exitAndEraseAllRam()
+            vocFile.delete()
+            mixFile.delete()
+            subMixFile.delete()
+            onnxModelFile.delete()
+            StudioAudioRuntime.onMixerMemoryTrimCallback = prevCallback
+            StudioAudioRuntime.updateUiForeground(false)
+        }
+    }
+}

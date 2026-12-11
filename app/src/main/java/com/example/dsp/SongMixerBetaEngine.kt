@@ -21,9 +21,9 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.ShortBuffer
-import java.nio.channels.FileChannel
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -41,9 +41,11 @@ import kotlin.math.sqrt
  *
  * Key architecture & performance guarantees:
  * - Decodes local audio tracks via built-in Android [MediaExtractor] + [MediaCodec] to a bounded
- *   temporary 48 kHz stereo PCM cache file mapped via read-only `MappedByteBuffer` (0 Java heap
- *   for track audio buffers; stays strictly under the 25 MB Java heap target).
+ *   temporary 48 kHz stereo PCM cache file streamed directly from disk via fixed `<= 16 KB`
+ *   [RandomAccessFile] chunk windows (`0` full-track arrays in Java heap, `0` `mmap` address bloat).
  * - Strictly **0-byte heap allocation** inside the PCM rendering hot path ([mixBlockZeroAlloc]).
+ * - **0% CPU idle parking:** When both decks pause/stop, immediately calls `AudioTrack.pause()` +
+ *   `flush()` and parks the mixer thread on `Condition.await()`.
  * - All DSP parameters are sanitized against `NaN`/`Infinity` and clamped safely.
  * - Attaches the [AudioTrack] session ID to [onAudioSessionChanged] so Studio EQ's hardware
  *   `DynamicsProcessing` engine processes the live mix seamlessly.
@@ -55,6 +57,102 @@ class SongMixerBetaEngine(
 
     enum class StemSlot { DRUMS, HARMONICS, VOCALS }
     enum class EqSlot { LOW, MID, HIGH }
+
+    /**
+     * Zero-heap-allocation fixed-size (`<= 16 KB`) sliding PCM chunk reader backed by
+     * [RandomAccessFile]. Streams 48 kHz stereo 16-bit PCM directly from disk without holding
+     * full songs in JVM heap or reserving `MappedByteBuffer` virtual memory.
+     */
+    internal class PcmChunkStream {
+        private var raf: RandomAccessFile? = null
+        private val byteBuf = ByteArray(STREAM_CHUNK_BYTES) // 16,384 bytes = 4,096 stereo frames
+        private var windowStartFrame: Int = -1
+        private var windowValidFrames: Int = 0
+        private var streamTotalFrames: Int = 0
+
+        val isOpen: Boolean get() = raf != null
+
+        fun attach(openedRaf: RandomAccessFile, totalFrames: Int) {
+            raf = openedRaf
+            streamTotalFrames = totalFrames.coerceAtLeast(0)
+            windowStartFrame = -1
+            windowValidFrames = 0
+        }
+
+        fun detach(): RandomAccessFile? {
+            val prev = raf
+            raf = null
+            streamTotalFrames = 0
+            windowStartFrame = -1
+            windowValidFrames = 0
+            return prev
+        }
+
+        fun readSampleL(frameIndex: Int, validLimitFrames: Int = streamTotalFrames): Float {
+            val limit = min(streamTotalFrames, validLimitFrames).coerceAtLeast(1)
+            val clamped = frameIndex.coerceIn(0, limit - 1)
+            if (!ensureWindow(clamped, limit)) return 0f
+            val byteOff = (clamped - windowStartFrame) shl 2
+            val lo = byteBuf[byteOff].toInt() and 0xFF
+            val hi = byteBuf[byteOff + 1].toInt() shl 8
+            return ((hi or lo).toShort()) * INV_SHORT_MAX
+        }
+
+        fun readSampleR(frameIndex: Int, validLimitFrames: Int = streamTotalFrames): Float {
+            val limit = min(streamTotalFrames, validLimitFrames).coerceAtLeast(1)
+            val clamped = frameIndex.coerceIn(0, limit - 1)
+            if (!ensureWindow(clamped, limit)) return 0f
+            val byteOff = ((clamped - windowStartFrame) shl 2) + 2
+            val lo = byteBuf[byteOff].toInt() and 0xFF
+            val hi = byteBuf[byteOff + 1].toInt() shl 8
+            return ((hi or lo).toShort()) * INV_SHORT_MAX
+        }
+
+        private fun ensureWindow(frameIndex: Int, validLimitFrames: Int): Boolean {
+            val r = raf ?: return false
+            if (windowStartFrame >= 0 &&
+                frameIndex >= windowStartFrame &&
+                frameIndex < windowStartFrame + windowValidFrames
+            ) {
+                return true
+            }
+            val loadStart = if (windowStartFrame >= 0 && frameIndex < windowStartFrame) {
+                (frameIndex - (STREAM_CHUNK_FRAMES - 128)).coerceAtLeast(0)
+            } else {
+                (frameIndex - 16).coerceAtLeast(0)
+            }
+            val framesToRead = min(STREAM_CHUNK_FRAMES, validLimitFrames - loadStart).coerceAtLeast(0)
+            if (framesToRead <= 0) return false
+            val bytesWanted = framesToRead shl 2
+            var bytesRead = 0
+            try {
+                r.seek(loadStart.toLong() * 4L)
+                while (bytesRead < bytesWanted) {
+                    val n = r.read(byteBuf, bytesRead, bytesWanted - bytesRead)
+                    if (n <= 0) break
+                    bytesRead += n
+                }
+            } catch (_: Throwable) {
+                windowStartFrame = -1
+                windowValidFrames = 0
+                return false
+            }
+            val decodedFrames = bytesRead ushr 2
+            if (decodedFrames <= 0) {
+                windowStartFrame = -1
+                windowValidFrames = 0
+                return false
+            }
+            windowStartFrame = loadStart
+            windowValidFrames = decodedFrames
+            return frameIndex >= windowStartFrame && frameIndex < windowStartFrame + windowValidFrames
+        }
+
+        companion object {
+            const val STREAM_CHUNK_FRAMES = 4096 // 16 KB per stream
+            const val STREAM_CHUNK_BYTES = STREAM_CHUNK_FRAMES * 4 // 16,384 bytes (<= 16 KB)
+        }
+    }
 
     /**
      * Zero-allocation stereo 2nd-order RBJ biquad filter with denormal and non-finite guards.
@@ -752,28 +850,23 @@ class SongMixerBetaEngine(
         // Peak meter (0..1)
         @Volatile var peakLevel: Float = 0.0f
 
-        // PCM backing: either mmap ShortBuffer (production) or ShortArray (JVM tests)
-        @Volatile var mappedShortBuffer: ShortBuffer? = null
+        // PCM backing: <=16 KB sliding disk stream (production) or ShortArray (JVM tests)
+        val pcmStream = PcmChunkStream()
         @Volatile var testPcmArray: ShortArray? = null
-        private var mappedRaf: RandomAccessFile? = null
-        private var mappedChannel: FileChannel? = null
+        @Volatile var waveformPreview: FloatArray = DeckUiState.EMPTY_WAVEFORM
         private var cacheFile: File? = null
 
         // Lockstep 3-stem PCM backing (Neural AI output files: VOC, DRM, HRM)
         @Volatile var hasNeuralThreeStems: Boolean = false
         @Volatile var stemFrames: Int = 0
-        @Volatile var stemVocBuffer: ShortBuffer? = null
-        @Volatile var stemDrmBuffer: ShortBuffer? = null
-        @Volatile var stemHrmBuffer: ShortBuffer? = null
+        val readyNeuralFrames = AtomicInteger(0)
+        @Volatile var lastSampleUsedNeural: Boolean = false
+        val stemVocStream = PcmChunkStream()
+        val stemDrmStream = PcmChunkStream()
+        val stemHrmStream = PcmChunkStream()
         @Volatile var testVocArray: ShortArray? = null
         @Volatile var testDrmArray: ShortArray? = null
         @Volatile var testHrmArray: ShortArray? = null
-        private var stemVocRaf: RandomAccessFile? = null
-        private var stemDrmRaf: RandomAccessFile? = null
-        private var stemHrmRaf: RandomAccessFile? = null
-        private var stemVocChannel: FileChannel? = null
-        private var stemDrmChannel: FileChannel? = null
-        private var stemHrmChannel: FileChannel? = null
         private var stemVocFile: File? = null
         private var stemDrmFile: File? = null
         private var stemHrmFile: File? = null
@@ -866,6 +959,7 @@ class SongMixerBetaEngine(
             sweepFilter.resetState()
             stftSeparator.reset()
             lastComputedFilterPos = Float.NaN
+            lastSampleUsedNeural = false
             fastEnv = 0f
             slowEnv = 0f
             echoWriteIdx = 0
@@ -881,14 +975,15 @@ class SongMixerBetaEngine(
             frames: Int,
             title: String,
             bpm: Float,
-            onlineSource: Boolean = false
+            onlineSource: Boolean = false,
+            waveformBars: FloatArray = DeckUiState.EMPTY_WAVEFORM
         ) {
             val raf = RandomAccessFile(file, "r")
-            val ch = raf.channel
-            val byteCount = frames.toLong() * 4L
-            val mapped = ch.map(FileChannel.MapMode.READ_ONLY, 0L, byteCount)
-            mapped.order(ByteOrder.LITTLE_ENDIAN)
-            val shortBuf = mapped.asShortBuffer()
+            val cappedWaveform = if (waveformBars.size <= DeckUiState.MAX_WAVEFORM_BARS) {
+                waveformBars
+            } else {
+                waveformBars.copyOf(DeckUiState.MAX_WAVEFORM_BARS)
+            }
 
             var oldFilesToDelete: List<File?> = emptyList()
             var oldChannelsToClose: List<java.io.Closeable?> = emptyList()
@@ -896,11 +991,10 @@ class SongMixerBetaEngine(
                 val (files, closeables) = detachBackingLocked()
                 oldFilesToDelete = files
                 oldChannelsToClose = closeables
-                mappedRaf = raf
-                mappedChannel = ch
-                mappedShortBuffer = shortBuf
+                pcmStream.attach(raf, frames)
                 testPcmArray = null
                 cacheFile = file
+                waveformPreview = cappedWaveform
                 totalFrames = frames
                 playheadFrame = 0.0
                 trackTitle = title
@@ -930,26 +1024,17 @@ class SongMixerBetaEngine(
             drmFile: File,
             hrmFile: File,
             frames: Int,
-            expectedGeneration: Long
+            expectedGeneration: Long,
+            initialReadyFrames: Int = frames
         ): Boolean {
             if (frames <= 0 || !vocFile.exists() || !drmFile.exists() || !hrmFile.exists()) return false
-            val byteCount = frames.toLong() * 4L
             var vRaf: RandomAccessFile? = null
             var dRaf: RandomAccessFile? = null
             var hRaf: RandomAccessFile? = null
-            var vCh: FileChannel? = null
-            var dCh: FileChannel? = null
-            var hCh: FileChannel? = null
             return try {
                 vRaf = RandomAccessFile(vocFile, "r")
                 dRaf = RandomAccessFile(drmFile, "r")
                 hRaf = RandomAccessFile(hrmFile, "r")
-                vCh = vRaf.channel
-                dCh = dRaf.channel
-                hCh = hRaf.channel
-                val vBuf = vCh.map(FileChannel.MapMode.READ_ONLY, 0L, byteCount).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                val dBuf = dCh.map(FileChannel.MapMode.READ_ONLY, 0L, byteCount).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                val hBuf = hCh.map(FileChannel.MapMode.READ_ONLY, 0L, byteCount).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
 
                 var oldCloseables: List<java.io.Closeable?> = emptyList()
                 var oldFiles: List<File?> = emptyList()
@@ -963,23 +1048,21 @@ class SongMixerBetaEngine(
                         )
                         oldFiles = files
                         oldCloseables = closeables
-                        stemVocRaf = vRaf
-                        stemDrmRaf = dRaf
-                        stemHrmRaf = hRaf
-                        stemVocChannel = vCh
-                        stemDrmChannel = dCh
-                        stemHrmChannel = hCh
-                        stemVocBuffer = vBuf
-                        stemDrmBuffer = dBuf
-                        stemHrmBuffer = hBuf
+                        val safeFrames = min(frames, totalFrames)
+                        stemVocStream.attach(vRaf, safeFrames)
+                        stemDrmStream.attach(dRaf, safeFrames)
+                        stemHrmStream.attach(hRaf, safeFrames)
                         stemVocFile = vocFile
                         stemDrmFile = drmFile
                         stemHrmFile = hrmFile
                         testVocArray = null
                         testDrmArray = null
                         testHrmArray = null
-                        stemFrames = min(frames, totalFrames)
-                        hasNeuralThreeStems = stemFrames > 1
+                        stemFrames = safeFrames
+                        val clampedReady = initialReadyFrames.coerceIn(0, stemFrames)
+                        readyNeuralFrames.set(clampedReady)
+                        hasNeuralThreeStems = stemFrames > 1 && clampedReady > 1
+                        lastSampleUsedNeural = false
                         neuralSwapFadeRemaining = if (hasNeuralThreeStems && isPlaying) NEURAL_SWAP_FADE_FRAMES else 0
                         attached = hasNeuralThreeStems
                     }
@@ -987,13 +1070,35 @@ class SongMixerBetaEngine(
                 if (attached) {
                     closeQuietlyAndDelete(oldCloseables, oldFiles)
                 } else {
-                    closeQuietlyAndDelete(listOf(vCh, vRaf, dCh, dRaf, hCh, hRaf), emptyList())
+                    closeQuietlyAndDelete(listOf(vRaf, dRaf, hRaf), emptyList())
                 }
                 attached
             } catch (_: Throwable) {
-                closeQuietlyAndDelete(listOf(vCh, vRaf, dCh, dRaf, hCh, hRaf), emptyList())
+                closeQuietlyAndDelete(listOf(vRaf, dRaf, hRaf), emptyList())
                 false
             }
+        }
+
+        fun updateReadyNeuralFrames(readyFrames: Int, expectedGeneration: Long): Boolean = synchronized(ioLock) {
+            if (!isLoaded || trackGeneration != expectedGeneration || !hasNeuralThreeStems) return false
+            val clamped = readyFrames.coerceIn(0, stemFrames)
+            val current = readyNeuralFrames.get()
+            if (clamped > current) {
+                readyNeuralFrames.set(clamped)
+            }
+            true
+        }
+
+        fun detachThreeStems(expectedGeneration: Long? = null) {
+            var oldFiles: List<File?> = emptyList()
+            var oldCloseables: List<java.io.Closeable?> = emptyList()
+            synchronized(ioLock) {
+                if (expectedGeneration != null && trackGeneration != expectedGeneration) return
+                val (files, closeables) = detachThreeStemBackingLocked()
+                oldFiles = files
+                oldCloseables = closeables
+            }
+            closeQuietlyAndDelete(oldCloseables, oldFiles)
         }
 
         fun getSourcePcmSnapshot(): Triple<File?, Int, Long> = synchronized(ioLock) {
@@ -1012,7 +1117,7 @@ class SongMixerBetaEngine(
                 oldFilesToDelete = files
                 oldChannelsToClose = closeables
                 testPcmArray = interleavedStereo
-                mappedShortBuffer = null
+                waveformPreview = DeckUiState.EMPTY_WAVEFORM
                 totalFrames = interleavedStereo.size / 2
                 playheadFrame = 0.0
                 trackTitle = title
@@ -1054,10 +1159,12 @@ class SongMixerBetaEngine(
                 testVocArray = vocInterleaved
                 testDrmArray = drmInterleaved
                 testHrmArray = hrmInterleaved
-                mappedShortBuffer = null
+                waveformPreview = DeckUiState.EMPTY_WAVEFORM
                 totalFrames = frames
                 stemFrames = frames
+                readyNeuralFrames.set(frames)
                 hasNeuralThreeStems = frames > 1
+                lastSampleUsedNeural = hasNeuralThreeStems
                 playheadFrame = 0.0
                 trackTitle = title
                 detectedBpm = sanitizeFinite(bpm, 120f).coerceIn(65f, 185f)
@@ -1115,6 +1222,7 @@ class SongMixerBetaEngine(
                 eqMidGain = 1.0f
                 eqHighGain = 1.0f
                 filterPosition = 0.0f
+                waveformPreview = DeckUiState.EMPTY_WAVEFORM
                 trackGeneration++
                 resetDspState()
             }
@@ -1127,15 +1235,11 @@ class SongMixerBetaEngine(
                 add(cacheFile)
                 addAll(stemFiles)
             }
-            val closeables = ArrayList<java.io.Closeable?>(8).apply {
-                add(mappedChannel)
-                add(mappedRaf)
+            val closeables = ArrayList<java.io.Closeable?>(4).apply {
+                add(pcmStream.detach())
                 addAll(stemCloseables)
             }
-            mappedShortBuffer = null
             testPcmArray = null
-            mappedChannel = null
-            mappedRaf = null
             cacheFile = null
             return files to closeables
         }
@@ -1147,28 +1251,21 @@ class SongMixerBetaEngine(
         ): Pair<List<File?>, List<java.io.Closeable?>> {
             hasNeuralThreeStems = false
             stemFrames = 0
-            stemVocBuffer = null
-            stemDrmBuffer = null
-            stemHrmBuffer = null
+            readyNeuralFrames.set(0)
+            lastSampleUsedNeural = false
             testVocArray = null
             testDrmArray = null
             testHrmArray = null
             val closeables = listOf<java.io.Closeable?>(
-                stemVocChannel, stemVocRaf,
-                stemDrmChannel, stemDrmRaf,
-                stemHrmChannel, stemHrmRaf
+                stemVocStream.detach(),
+                stemDrmStream.detach(),
+                stemHrmStream.detach()
             )
             val files = listOf<File?>(
                 stemVocFile?.takeIf { it != keepVocFile },
                 stemDrmFile?.takeIf { it != keepDrmFile },
                 stemHrmFile?.takeIf { it != keepHrmFile }
             )
-            stemVocChannel = null
-            stemDrmChannel = null
-            stemHrmChannel = null
-            stemVocRaf = null
-            stemDrmRaf = null
-            stemHrmRaf = null
             stemVocFile = null
             stemDrmFile = null
             stemHrmFile = null
@@ -1191,51 +1288,57 @@ class SongMixerBetaEngine(
          * Reads a stereo sample pair `(L, R)` normalized to `[-1, +1]` at [frameIndex] with 0 allocations.
          */
         fun readSampleL(frameIndex: Int): Float {
-            val idx = frameIndex.coerceIn(0, totalFrames - 1) shl 1
             val arr = testPcmArray
-            if (arr != null) return arr[idx] * INV_SHORT_MAX
-            val buf = mappedShortBuffer ?: return 0f
-            return buf.get(idx) * INV_SHORT_MAX
+            if (arr != null) {
+                val idx = frameIndex.coerceIn(0, totalFrames - 1) shl 1
+                return arr[idx] * INV_SHORT_MAX
+            }
+            return pcmStream.readSampleL(frameIndex, totalFrames)
         }
 
         fun readSampleR(frameIndex: Int): Float {
-            val idx = (frameIndex.coerceIn(0, totalFrames - 1) shl 1) + 1
             val arr = testPcmArray
-            if (arr != null) return arr[idx] * INV_SHORT_MAX
-            val buf = mappedShortBuffer ?: return 0f
-            return buf.get(idx) * INV_SHORT_MAX
+            if (arr != null) {
+                val idx = (frameIndex.coerceIn(0, totalFrames - 1) shl 1) + 1
+                return arr[idx] * INV_SHORT_MAX
+            }
+            return pcmStream.readSampleR(frameIndex, totalFrames)
         }
 
         fun readStemSampleL(slot: StemSlot, frameIndex: Int, maxFrames: Int): Float {
-            val idx = frameIndex.coerceIn(0, maxFrames - 1) shl 1
             val arr = when (slot) {
                 StemSlot.VOCALS -> testVocArray
                 StemSlot.DRUMS -> testDrmArray
                 StemSlot.HARMONICS -> testHrmArray
             }
-            if (arr != null) return arr[idx] * INV_SHORT_MAX
-            val buf = when (slot) {
-                StemSlot.VOCALS -> stemVocBuffer
-                StemSlot.DRUMS -> stemDrmBuffer
-                StemSlot.HARMONICS -> stemHrmBuffer
-            } ?: return 0f
-            return buf.get(idx) * INV_SHORT_MAX
+            if (arr != null) {
+                val idx = frameIndex.coerceIn(0, maxFrames - 1) shl 1
+                return arr[idx] * INV_SHORT_MAX
+            }
+            val stream = when (slot) {
+                StemSlot.VOCALS -> stemVocStream
+                StemSlot.DRUMS -> stemDrmStream
+                StemSlot.HARMONICS -> stemHrmStream
+            }
+            return stream.readSampleL(frameIndex, maxFrames)
         }
 
         fun readStemSampleR(slot: StemSlot, frameIndex: Int, maxFrames: Int): Float {
-            val idx = (frameIndex.coerceIn(0, maxFrames - 1) shl 1) + 1
             val arr = when (slot) {
                 StemSlot.VOCALS -> testVocArray
                 StemSlot.DRUMS -> testDrmArray
                 StemSlot.HARMONICS -> testHrmArray
             }
-            if (arr != null) return arr[idx] * INV_SHORT_MAX
-            val buf = when (slot) {
-                StemSlot.VOCALS -> stemVocBuffer
-                StemSlot.DRUMS -> stemDrmBuffer
-                StemSlot.HARMONICS -> stemHrmBuffer
-            } ?: return 0f
-            return buf.get(idx) * INV_SHORT_MAX
+            if (arr != null) {
+                val idx = (frameIndex.coerceIn(0, maxFrames - 1) shl 1) + 1
+                return arr[idx] * INV_SHORT_MAX
+            }
+            val stream = when (slot) {
+                StemSlot.VOCALS -> stemVocStream
+                StemSlot.DRUMS -> stemDrmStream
+                StemSlot.HARMONICS -> stemHrmStream
+            }
+            return stream.readSampleR(frameIndex, maxFrames)
         }
 
         fun readInterpolatedStemL(slot: StemSlot, i0: Int, frac: Float, maxFrames: Int): Float {
@@ -1299,7 +1402,8 @@ class SongMixerBetaEngine(
             ),
             activeLoopBeats = activeLoopBeats.takeIf { it > 0 },
             peakLevel = peakLevel,
-            neuralStemsReady = hasNeuralThreeStems
+            neuralStemsReady = hasNeuralThreeStems,
+            waveformPreview = waveformPreview
         )
     }
 
@@ -1356,9 +1460,13 @@ class SongMixerBetaEngine(
     private val cfGainsScratch = FloatArray(4)
 
     private val isThreadRunning = AtomicBoolean(false)
+    @Volatile private var isReleased = false
     private var audioThread: Thread? = null
     private var audioTrack: AudioTrack? = null
     private val trackLock = Any()
+    private val playbackLock = ReentrantLock()
+    private val playbackCondition = playbackLock.newCondition()
+    @Volatile private var isAudioTrackPaused = true
 
     internal fun channelFor(deck: MixerDeckId): DeckChannel =
         if (deck == MixerDeckId.DECK_A) deckA else deckB
@@ -1571,6 +1679,12 @@ class SongMixerBetaEngine(
             var onsetSampleCounter = 0
             val onsetHopFrames = OUTPUT_SAMPLE_RATE / ONSET_ENV_HZ // 480 frames = 10 ms
 
+            // Compact 1-second peak buckets (< 2 KB) downsampled to <= 96 waveform bars on completion
+            val secPeaks = FloatArray(MAX_TRACK_SECONDS)
+            var secPeakCount = 0
+            var secPeakAccum = 0f
+            var secSampleCounter = 0
+
             // Resampler state & small reusable byte write buffer (16 KB)
             var resamplePhase = 0.0
             var prevL = 0f
@@ -1579,7 +1693,7 @@ class SongMixerBetaEngine(
             var writePos = 0
 
             BufferedOutputStream(FileOutputStream(tempFile), 32768).use { fos ->
-                while (!outputEos && outFramesWritten < maxFrames) {
+                while (!outputEos && outFramesWritten < maxFrames && !isReleased) {
                     if (!inputEos) {
                         val inIdx = codec.dequeueInputBuffer(10_000L)
                         if (inIdx >= 0) {
@@ -1644,9 +1758,19 @@ class SongMixerBetaEngine(
                                         }
                                         outFramesWritten++
 
-                                        // Accumulate mono energy for local BPM onset detection
+                                        // Accumulate mono energy for local BPM onset detection + capped waveform preview
+                                        val mono = 0.5f * (outL + outR)
+                                        val absMono = abs(mono)
+                                        if (absMono > secPeakAccum) secPeakAccum = absMono
+                                        secSampleCounter++
+                                        if (secSampleCounter >= OUTPUT_SAMPLE_RATE) {
+                                            if (secPeakCount < MAX_TRACK_SECONDS) {
+                                                secPeaks[secPeakCount++] = secPeakAccum
+                                            }
+                                            secPeakAccum = 0f
+                                            secSampleCounter = 0
+                                        }
                                         if (onsetCount < maxOnsetFrames) {
-                                            val mono = 0.5f * (outL + outR)
                                             onsetAccum += mono * mono
                                             onsetSampleCounter++
                                             if (onsetSampleCounter >= onsetHopFrames) {
@@ -1676,18 +1800,32 @@ class SongMixerBetaEngine(
                 fos.flush()
             }
 
-            if (outFramesWritten <= 0) {
+            if (isReleased || outFramesWritten <= 0) {
                 runCatching { tempFile.delete() }
                 ch.isLoading = false
-                statusMessage = "Audio file contained no decodable PCM frames."
+                if (!isReleased) {
+                    statusMessage = "Audio file contained no decodable PCM frames."
+                }
                 return false
             }
+
+            if (secSampleCounter > 0 && secPeakCount < MAX_TRACK_SECONDS) {
+                secPeaks[secPeakCount++] = secPeakAccum
+            }
+            val waveformBars = downsampleCappedWaveformBars(secPeaks, secPeakCount)
 
             val bpm = knownBpm?.takeIf { it.isFinite() && it in 60f..195f }
                 ?: estimateBpmFromOnsetEnvelope(onsetEnergy, onsetCount)
             val cleanTitle = displayTitle.substringBeforeLast('.').trim().take(48)
                 .ifBlank { if (onlineSource) "YouTube Audio" else "Local Track" }
-            ch.attachMappedFile(tempFile, outFramesWritten, cleanTitle, bpm, onlineSource = onlineSource)
+            ch.attachMappedFile(
+                file = tempFile,
+                frames = outFramesWritten,
+                title = cleanTitle,
+                bpm = bpm,
+                onlineSource = onlineSource,
+                waveformBars = waveformBars
+            )
             statusMessage = "Loaded \"$cleanTitle\" (${String.format(java.util.Locale.US, "%.1f", bpm)} BPM)"
             return true
         } catch (t: Throwable) {
@@ -1738,14 +1876,36 @@ class SongMixerBetaEngine(
         drmFile: File,
         hrmFile: File,
         frames: Int,
-        expectedGeneration: Long
+        expectedGeneration: Long,
+        initialReadyFrames: Int = frames
     ): Boolean = channelFor(deck).attachThreeStemFiles(
         vocFile = vocFile,
         drmFile = drmFile,
         hrmFile = hrmFile,
         frames = frames,
-        expectedGeneration = expectedGeneration
+        expectedGeneration = expectedGeneration,
+        initialReadyFrames = initialReadyFrames
     )
+
+    fun updateNeuralReadyFrames(
+        deck: MixerDeckId,
+        readyFrames: Int,
+        expectedGeneration: Long
+    ): Boolean = channelFor(deck).updateReadyNeuralFrames(readyFrames, expectedGeneration)
+
+    fun clearNeuralThreeStems(
+        deck: MixerDeckId,
+        expectedGeneration: Long? = null
+    ) {
+        channelFor(deck).detachThreeStems(expectedGeneration)
+    }
+
+    internal fun setTestNeuralReadyFrames(deck: MixerDeckId, readyFrames: Int) {
+        val ch = channelFor(deck)
+        synchronized(ch.ioLock) {
+            ch.readyNeuralFrames.set(readyFrames.coerceIn(0, ch.stemFrames))
+        }
+    }
 
     // --- Transport, Cue, Loop, Stem, EQ, Filter & Crossfader Controls ---
 
@@ -1755,7 +1915,7 @@ class SongMixerBetaEngine(
         if (ch.isPlaying) {
             ch.isPlaying = false
             if (!deckA.isPlaying && !deckB.isPlaying) {
-                stopAudioPlaybackLoop()
+                pauseAndParkAudioLoop()
             }
         } else {
             if (ch.playheadFrame >= (ch.totalFrames - 1).coerceAtLeast(0)) {
@@ -1777,12 +1937,13 @@ class SongMixerBetaEngine(
     }
 
     /**
-     * Pauses both decks and stops the `AudioTrack` loop while keeping loaded tracks ready to resume.
+     * Pauses both decks, flushes `AudioTrack`, and parks the mixer thread with 0% CPU
+     * while keeping loaded tracks ready to resume instantaneously.
      */
     fun pauseAllDecks() {
         deckA.isPlaying = false
         deckB.isPlaying = false
-        stopAudioPlaybackLoop()
+        pauseAndParkAudioLoop()
     }
 
     fun setPlayingForTest(deck: MixerDeckId, playing: Boolean) {
@@ -2117,7 +2278,7 @@ class SongMixerBetaEngine(
 
         synchronized(ch.ioLock) {
             val canPlay = ch.isLoaded && ch.isPlaying && ch.totalFrames > 1 &&
-                (ch.testPcmArray != null || ch.mappedShortBuffer != null)
+                (ch.testPcmArray != null || ch.pcmStream.isOpen)
 
             if (!canPlay) {
                 for (i in 0 until frames) {
@@ -2150,6 +2311,11 @@ class SongMixerBetaEngine(
             val stemMode = ch.controlMode == DeckControlMode.STEMS
             val useLockstepThreeStems = stemMode && ch.hasNeuralThreeStems && ch.stemFrames > 1
             val stemMaxFrames = ch.stemFrames
+            val readyNeuralLimit = if (useLockstepThreeStems) {
+                min(stemMaxFrames, ch.readyNeuralFrames.get())
+            } else {
+                0
+            }
             val targetDrums = ch.effectiveStemGain(StemSlot.DRUMS)
             val targetHarm = ch.effectiveStemGain(StemSlot.HARMONICS)
             val targetVocals = ch.effectiveStemGain(StemSlot.VOCALS)
@@ -2176,6 +2342,7 @@ class SongMixerBetaEngine(
             var echoIdx = ch.echoWriteIdx
             var echoEnergy = ch.echoTailEnergy
             var swapFadeRem = ch.neuralSwapFadeRemaining
+            var prevUsedNeural = ch.lastSampleUsedNeural
             var deckPeak = 0f
 
             for (i in 0 until frames) {
@@ -2197,12 +2364,22 @@ class SongMixerBetaEngine(
                 val frac = (pos - i0).toFloat()
                 pos += rate
 
+                val useNeuralForSample = useLockstepThreeStems && i0 < readyNeuralLimit
+                if (useNeuralForSample != prevUsedNeural) {
+                    if (!useNeuralForSample) {
+                        stft.reset()
+                    } else if (i0 > 0) {
+                        swapFadeRem = NEURAL_SWAP_FADE_FRAMES
+                    }
+                    prevUsedNeural = useNeuralForSample
+                }
+
                 var outLowL: Float
                 var outLowR: Float
                 var outRestL: Float
                 var outRestR: Float
 
-                if (useLockstepThreeStems) {
+                if (useNeuralForSample) {
                     // Neural AI 3-Stem Lockstep Streaming (0-byte heap allocation)
                     val prevD = smD
                     val prevH = smH
@@ -2211,13 +2388,13 @@ class SongMixerBetaEngine(
                     smH += (targetHarm - smH) * GAIN_SMOOTH_COEFF
                     smV += (targetVocals - smV) * GAIN_SMOOTH_COEFF
 
-                    val stemIdx = if (i0 < stemMaxFrames) i0 else stemMaxFrames - 1
-                    val vocL = ch.readInterpolatedStemL(StemSlot.VOCALS, stemIdx, frac, stemMaxFrames)
-                    val vocR = ch.readInterpolatedStemR(StemSlot.VOCALS, stemIdx, frac, stemMaxFrames)
-                    val drmL = ch.readInterpolatedStemL(StemSlot.DRUMS, stemIdx, frac, stemMaxFrames)
-                    val drmR = ch.readInterpolatedStemR(StemSlot.DRUMS, stemIdx, frac, stemMaxFrames)
-                    val hrmL = ch.readInterpolatedStemL(StemSlot.HARMONICS, stemIdx, frac, stemMaxFrames)
-                    val hrmR = ch.readInterpolatedStemR(StemSlot.HARMONICS, stemIdx, frac, stemMaxFrames)
+                    val stemIdx = if (i0 < readyNeuralLimit) i0 else readyNeuralLimit - 1
+                    val vocL = ch.readInterpolatedStemL(StemSlot.VOCALS, stemIdx, frac, readyNeuralLimit)
+                    val vocR = ch.readInterpolatedStemR(StemSlot.VOCALS, stemIdx, frac, readyNeuralLimit)
+                    val drmL = ch.readInterpolatedStemL(StemSlot.DRUMS, stemIdx, frac, readyNeuralLimit)
+                    val drmR = ch.readInterpolatedStemR(StemSlot.DRUMS, stemIdx, frac, readyNeuralLimit)
+                    val hrmL = ch.readInterpolatedStemL(StemSlot.HARMONICS, stemIdx, frac, readyNeuralLimit)
+                    val hrmR = ch.readInterpolatedStemR(StemSlot.HARMONICS, stemIdx, frac, readyNeuralLimit)
 
                     var stemOutL = drmL * smD + hrmL * smH + vocL * smV
                     var stemOutR = drmR * smD + hrmR * smH + vocR * smV
@@ -2383,6 +2560,7 @@ class SongMixerBetaEngine(
             ch.echoWriteIdx = echoIdx
             ch.echoTailEnergy = echoEnergy
             ch.neuralSwapFadeRemaining = swapFadeRem
+            ch.lastSampleUsedNeural = prevUsedNeural
             ch.peakLevel = deckPeak.coerceIn(0f, 1f)
         }
     }
@@ -2391,7 +2569,16 @@ class SongMixerBetaEngine(
 
     private fun ensureAudioPlaybackLoopStarted() {
         synchronized(trackLock) {
-            if (isThreadRunning.get()) return
+            val existingTrack = audioTrack
+            if (isThreadRunning.get() && existingTrack != null) {
+                if (isAudioTrackPaused) {
+                    runCatching { existingTrack.play() }
+                    isAudioTrackPaused = false
+                }
+                signalPlaybackThread()
+                return
+            }
+
             val minBuf = AudioTrack.getMinBufferSize(
                 OUTPUT_SAMPLE_RATE,
                 AudioFormat.CHANNEL_OUT_STEREO,
@@ -2427,18 +2614,41 @@ class SongMixerBetaEngine(
             }
 
             runCatching { track.play() }
+            isAudioTrackPaused = false
             isThreadRunning.set(true)
             audioThread = Thread({
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
                 while (isThreadRunning.get()) {
                     if (!deckA.isPlaying && !deckB.isPlaying) {
-                        break
+                        pauseAudioTrackLocked(track)
+                        playbackLock.lock()
+                        try {
+                            while (isThreadRunning.get() && !deckA.isPlaying && !deckB.isPlaying) {
+                                playbackCondition.await()
+                            }
+                        } catch (_: InterruptedException) {
+                            if (!isThreadRunning.get()) break
+                        } finally {
+                            playbackLock.unlock()
+                        }
+                        if (!isThreadRunning.get()) break
+                        synchronized(trackLock) {
+                            if (audioTrack === track && isAudioTrackPaused && (deckA.isPlaying || deckB.isPlaying)) {
+                                runCatching { track.play() }
+                                isAudioTrackPaused = false
+                            }
+                        }
+                        continue
                     }
+
                     mixBlockZeroAlloc(outputPcmBlock, BLOCK_FRAMES)
                     val written = runCatching {
                         track.write(outputPcmBlock, 0, BLOCK_FRAMES * 2, AudioTrack.WRITE_BLOCKING)
                     }.getOrDefault(-1)
-                    if (written < 0) break
+                    if (written < 0) {
+                        if (!isThreadRunning.get()) break
+                        if (deckA.isPlaying || deckB.isPlaying) break
+                    }
                 }
                 isThreadRunning.set(false)
                 synchronized(trackLock) {
@@ -2453,8 +2663,37 @@ class SongMixerBetaEngine(
         }
     }
 
+    private fun pauseAndParkAudioLoop() {
+        synchronized(trackLock) {
+            val track = audioTrack ?: return
+            pauseAudioTrackLocked(track)
+        }
+        signalPlaybackThread()
+    }
+
+    private fun pauseAudioTrackLocked(track: AudioTrack) {
+        synchronized(trackLock) {
+            if (audioTrack === track && !isAudioTrackPaused) {
+                runCatching { track.pause() }
+                runCatching { track.flush() }
+                isAudioTrackPaused = true
+                masterPeakLevel = 0f
+            }
+        }
+    }
+
+    private fun signalPlaybackThread() {
+        playbackLock.lock()
+        try {
+            playbackCondition.signalAll()
+        } finally {
+            playbackLock.unlock()
+        }
+    }
+
     private fun stopAudioPlaybackLoop() {
         isThreadRunning.set(false)
+        signalPlaybackThread()
         val threadToJoin = synchronized(trackLock) {
             val t = audioThread
             audioThread = null
@@ -2462,6 +2701,7 @@ class SongMixerBetaEngine(
             t
         }
         if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
+            threadToJoin.interrupt()
             runCatching { threadToJoin.join(350L) }
         }
     }
@@ -2469,6 +2709,7 @@ class SongMixerBetaEngine(
     private fun releaseAudioTrackLocked() {
         val track = audioTrack ?: return
         audioTrack = null
+        isAudioTrackPaused = true
         runCatching { track.pause() }
         runCatching { track.flush() }
         runCatching { track.release() }
@@ -2478,6 +2719,16 @@ class SongMixerBetaEngine(
         }
         masterPeakLevel = 0f
     }
+
+    internal fun hasAnyOpenPcmStreamsForTest(): Boolean =
+        deckA.pcmStream.isOpen ||
+            deckA.stemVocStream.isOpen ||
+            deckA.stemDrmStream.isOpen ||
+            deckA.stemHrmStream.isOpen ||
+            deckB.pcmStream.isOpen ||
+            deckB.stemVocStream.isOpen ||
+            deckB.stemDrmStream.isOpen ||
+            deckB.stemHrmStream.isOpen
 
     /**
      * Releases idle resources under memory pressure without interrupting active playback.
@@ -2497,6 +2748,7 @@ class SongMixerBetaEngine(
      * Releases all `AudioTrack`, threads, mapped buffers, and temporary PCM/audio cache files cleanly.
      */
     fun release() {
+        isReleased = true
         deckA.isPlaying = false
         deckB.isPlaying = false
         isAutomixing = false
@@ -2515,6 +2767,7 @@ class SongMixerBetaEngine(
      * - Resets crossfader, automix, peak meters, and status state back to neutral.
      */
     fun releaseAndWipeAllMemory(extraCacheRoot: File? = null) {
+        isReleased = true
         deckA.isPlaying = false
         deckB.isPlaying = false
         automixEnabled = false
@@ -2559,6 +2812,34 @@ class SongMixerBetaEngine(
         const val AUTOMIX_OUTRO_TRIGGER_MS = 12_000L
         const val AUTOMIX_DURATION_MS = 8_000.0f
         private const val INV_SHORT_MAX = 1.0f / 32768.0f
+
+        /**
+         * Downsamples per-second streaming decode peaks into a capped `<= 96`-bar preview array.
+         */
+        fun downsampleCappedWaveformBars(secPeaks: FloatArray, secCount: Int): FloatArray {
+            if (secCount <= 0) return DeckUiState.EMPTY_WAVEFORM
+            val barCount = secCount.coerceIn(1, DeckUiState.MAX_WAVEFORM_BARS)
+            val bars = FloatArray(barCount)
+            var globalMax = 0f
+            for (b in 0 until barCount) {
+                val start = (b * secCount) / barCount
+                val end = (((b + 1) * secCount) / barCount).coerceAtLeast(start + 1).coerceAtMost(secCount)
+                var peak = 0f
+                for (i in start until end) {
+                    val v = sanitizeFinite(secPeaks[i], 0f)
+                    if (v > peak) peak = v
+                }
+                bars[b] = peak
+                if (peak > globalMax) globalMax = peak
+            }
+            if (globalMax > 1e-4f) {
+                val inv = 1f / globalMax
+                for (b in 0 until barCount) {
+                    bars[b] = (bars[b] * inv).coerceIn(0f, 1f)
+                }
+            }
+            return bars
+        }
 
         /**
          * Advances normalized vinyl-brake speed factor `[0.0, 1.0]` smoothly over [dtSec] seconds.
