@@ -1625,9 +1625,9 @@ class SongMixerBetaEngineTest {
     @Test
     fun roundRobinSchedulerPolicy_prioritizesWaitingDeckUntilNeuralThresholdThenAlternates() {
         val totalFrames = 48_000 * 120 // 2 minutes
-        val chunkFrames = 253_952 // ~5.29s per chunk; 2 chunks = 507,904 >= 480,000 threshold
+        val chunkFrames = 258_048 // ~5.38s per chunk; 1 chunk >= 48_000 * 5 threshold
 
-        var aFrames = chunkFrames * 3 // ~15.9s -> NEURAL active (~13% / 20%)
+        var aFrames = chunkFrames * 3 // ~16.1s -> NEURAL active
         var aChunks = 3
         var aNeural = true
 
@@ -1664,27 +1664,193 @@ class SongMixerBetaEngineTest {
             } else {
                 bFrames += chunkFrames
                 bChunks++
-                if (bChunks >= 2 && bFrames >= 48_000 * 10) {
+                if (bChunks >= 1 && bFrames >= 48_000 * 5) {
                     bNeural = true
                 }
             }
         }
 
-        // First 2 chunks MUST prioritize DECK_B so it reaches NEURAL threshold quickly,
+        // First chunk MUST prioritize DECK_B so it activates NEURAL in 1 chunk (~5.4 s),
         // then alternate DECK_A <-> DECK_B cleanly.
         assertEquals(
             listOf(
                 MixerDeckId.DECK_B,
-                MixerDeckId.DECK_B,
                 MixerDeckId.DECK_A,
                 MixerDeckId.DECK_B,
                 MixerDeckId.DECK_A,
                 MixerDeckId.DECK_B,
                 MixerDeckId.DECK_A,
-                MixerDeckId.DECK_B
+                MixerDeckId.DECK_B,
+                MixerDeckId.DECK_A
             ),
             order
         )
+    }
+
+    @Test
+    fun mixedRadix7680Fft_pfa3x5_matchesDirectDftAndRoundTripWithinTolerance() {
+        val n = NeuralStemSeparator.MDX_N_FFT
+        assertEquals(7680, n)
+        val re = FloatArray(n)
+        val im = FloatArray(n)
+        val orig = FloatArray(n)
+        // Multi-tone signal hitting arbitrary prime-factor bins (bin 1, 7, 15, 257, 1023, 3071)
+        val bins = intArrayOf(1, 7, 15, 257, 1023, 3071)
+        val amps = floatArrayOf(0.35f, -0.25f, 0.42f, 0.18f, -0.31f, 0.22f)
+        for (i in 0 until n) {
+            var v = 0.0
+            for (b in bins.indices) {
+                v += amps[b] * kotlin.math.cos(2.0 * kotlin.math.PI * bins[b] * i / n.toDouble())
+            }
+            orig[i] = v.toFloat()
+            re[i] = orig[i]
+            im[i] = 0f
+        }
+
+        val fft = NeuralStemSeparator.MixedRadix7680Fft()
+        fft.forwardInPlace(re, im)
+
+        // Spot-check forward bins against exact O(N) direct DFT formula
+        val testBins = intArrayOf(0, 1, 7, 15, 19, 257, 1023, 3071)
+        var maxDftErr = 0f
+        for (k in testBins) {
+            var refRe = 0.0
+            var refIm = 0.0
+            val wStep = -2.0 * kotlin.math.PI * k / n.toDouble()
+            for (i in 0 until n) {
+                val angle = wStep * i
+                refRe += orig[i] * kotlin.math.cos(angle)
+                refIm += orig[i] * kotlin.math.sin(angle)
+            }
+            val errRe = kotlin.math.abs(re[k] - refRe.toFloat()) / n.toFloat()
+            val errIm = kotlin.math.abs(im[k] - refIm.toFloat()) / n.toFloat()
+            val err = maxOf(errRe, errIm)
+            if (err > maxDftErr) maxDftErr = err
+        }
+        assertTrue(
+            "3x5 PFA MixedRadix7680Fft normalized direct DFT error ($maxDftErr) must be < 1e-3f",
+            maxDftErr < 1e-3f
+        )
+
+        // Inverse round-trip verification
+        fft.inverseInPlace(re, im)
+        var maxRoundTripErr = 0f
+        for (i in 0 until n) {
+            val err = kotlin.math.abs(re[i] - orig[i])
+            if (err > maxRoundTripErr) maxRoundTripErr = err
+            assertTrue("Inverse FFT output must be finite", re[i].isFinite() && im[i].isFinite())
+        }
+        assertTrue(
+            "3x5 PFA MixedRadix7680Fft round-trip max error ($maxRoundTripErr) must be < 1e-3f",
+            maxRoundTripErr < 1e-3f
+        )
+    }
+
+    @Test
+    fun songMixerAudioSmoothing_eliminatesCracklingSteps_andStaysZeroAllocInHotPath() {
+        val engine = SongMixerBetaEngine()
+        try {
+            val totalFrames = 48_000 * 4
+            val pcm = ShortArray(totalFrames * 2)
+            // Pure 440 Hz stereo tone at ~0.43 amplitude so sample-to-sample derivative is bounded
+            for (i in 0 until totalFrames) {
+                val s = (kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * i / 48_000.0) * 14_000.0).toInt().toShort()
+                pcm[i * 2] = s
+                pcm[i * 2 + 1] = s
+            }
+            engine.loadTestPcm(MixerDeckId.DECK_A, pcm, "Smooth Tone A")
+            engine.loadTestPcm(MixerDeckId.DECK_B, pcm, "Smooth Tone B")
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+            engine.setPlayingForTest(MixerDeckId.DECK_B, true)
+            engine.setCrossfader(-1.0f)
+
+            val blockFrames = SongMixerBetaEngine.BLOCK_FRAMES
+            val out = ShortArray(blockFrames * 2)
+            // Settle initial playhead micro-fade and filter states
+            repeat(6) { engine.mixBlockZeroAlloc(out) }
+
+            fun maxStepDelta(prevSample: Short, buf: ShortArray, frames: Int): Int {
+                var maxDelta = 0
+                var prev = prevSample.toInt()
+                for (f in 0 until frames) {
+                    val cur = buf[f * 2].toInt()
+                    val d = kotlin.math.abs(cur - prev)
+                    if (d > maxDelta) maxDelta = d
+                    prev = cur
+                }
+                return maxDelta
+            }
+
+            // 1. Sudden stem mute -> unmute (0 -> 1)
+            engine.setDeckControlMode(MixerDeckId.DECK_A, DeckControlMode.STEMS)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 0f)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 0f)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.HARMONICS, 0f)
+            repeat(4) { engine.mixBlockZeroAlloc(out) }
+            val beforeUnmute = out[(blockFrames - 1) * 2]
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 1f)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 1f)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.HARMONICS, 1f)
+            engine.mixBlockZeroAlloc(out)
+            val unmuteDelta = maxStepDelta(beforeUnmute, out, blockFrames)
+            assertTrue("Stem unmute must ramp smoothly without step pop (maxDelta=$unmuteDelta)", unmuteDelta < 4500)
+
+            // 2. Sudden Filter Sweep jump (0.0 -> -0.85 low-pass) + Classic 3-Band EQ jump
+            val beforeFilter = out[(blockFrames - 1) * 2]
+            engine.setDeckControlMode(MixerDeckId.DECK_A, DeckControlMode.CLASSIC_EQ)
+            engine.setClassicEqGain(MixerDeckId.DECK_A, SongMixerBetaEngine.EqSlot.LOW, 1.6f)
+            engine.setClassicEqGain(MixerDeckId.DECK_A, SongMixerBetaEngine.EqSlot.MID, 0.5f)
+            engine.setClassicEqGain(MixerDeckId.DECK_A, SongMixerBetaEngine.EqSlot.HIGH, 1.5f)
+            engine.setFilterPosition(MixerDeckId.DECK_A, -0.85f)
+            engine.mixBlockZeroAlloc(out)
+            val filterDelta = maxStepDelta(beforeFilter, out, blockFrames)
+            assertTrue("Filter sweep + EQ jump must remain click-free (maxDelta=$filterDelta)", filterDelta < 4500)
+
+            // 3. Sudden Crossfader slam (-1.0 -> +1.0)
+            val beforeXfader = out[(blockFrames - 1) * 2]
+            engine.setCrossfader(1.0f)
+            engine.mixBlockZeroAlloc(out)
+            val xfaderDelta = maxStepDelta(beforeXfader, out, blockFrames)
+            assertTrue("Crossfader slam must ramp smoothly without discontinuity (maxDelta=$xfaderDelta)", xfaderDelta < 4500)
+
+            // 4. Seek jump triggers 5ms click-free micro-fade instead of harsh phase discontinuity
+            val beforeSeek = out[(blockFrames - 1) * 2]
+            engine.seekToMs(MixerDeckId.DECK_B, 2_123L)
+            engine.mixBlockZeroAlloc(out)
+            val seekDelta = maxStepDelta(beforeSeek, out, blockFrames)
+            assertTrue("Seek must apply anti-pop micro-fade (maxDelta=$seekDelta)", seekDelta < 5500)
+
+            // 5. Measure strict 0-byte allocation in mixBlockZeroAlloc hot path via ThreadMXBean
+            val threadMx = java.lang.management.ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean
+            if (threadMx != null && threadMx.isThreadAllocatedMemorySupported) {
+                if (!threadMx.isThreadAllocatedMemoryEnabled) {
+                    threadMx.isThreadAllocatedMemoryEnabled = true
+                }
+                // Warmup JIT across 300 blocks
+                repeat(300) {
+                    engine.mixBlockZeroAlloc(out)
+                }
+                threadMx.currentThreadAllocatedBytes
+                var minAlloc = Long.MAX_VALUE
+                for (pass in 0 until 3) {
+                    val beforeBytes = threadMx.currentThreadAllocatedBytes
+                    repeat(100) {
+                        engine.mixBlockZeroAlloc(out)
+                    }
+                    val afterBytes = threadMx.currentThreadAllocatedBytes
+                    val deltaBytes = (afterBytes - beforeBytes).coerceAtLeast(0L)
+                    if (deltaBytes < minAlloc) minAlloc = deltaBytes
+                    if (minAlloc == 0L) break
+                }
+                assertEquals(
+                    "SongMixerBetaEngine.mixBlockZeroAlloc allocated $minAlloc bytes over 100 blocks (must be 0 bytes)",
+                    0L,
+                    minAlloc
+                )
+            }
+        } finally {
+            engine.release()
+        }
     }
 }
 
@@ -1793,7 +1959,7 @@ class SongMixerBetaViewModelLifecycleTest {
             StudioAudioRuntime.updateUiForeground(true)
 
             val cacheSubDir = File(app.cacheDir, "song_mixer_beta").apply { mkdirs() }
-            // 32 seconds at 48 kHz = 1,536,000 frames (~7 chunks of 253,952 frames each)
+            // 32 seconds at 48 kHz = 1,536,000 frames (~6 chunks of 258,048 frames each)
             val totalFrames = 48_000 * 32
             val pcmBytes = ByteArray(totalFrames * 4)
             for (i in 0 until totalFrames) {
@@ -1843,7 +2009,7 @@ class SongMixerBetaViewModelLifecycleTest {
                     outBuf.rewind()
                     onOutput(outBuf)
 
-                    if (deck == MixerDeckId.DECK_A && chunkOrder.count { it == MixerDeckId.DECK_A } == 3) {
+                    if (deck == MixerDeckId.DECK_A && chunkOrder.count { it == MixerDeckId.DECK_A } == 2) {
                         deckANeuralActiveGate.complete(Unit)
                         runBlocking { deckBStartedGate.await() }
                     } else if (deck == MixerDeckId.DECK_B) {
@@ -1876,7 +2042,7 @@ class SongMixerBetaViewModelLifecycleTest {
                     res
                 }
 
-                // Wait until Deck A has completed 2 chunks (NEURAL active) and entered chunk 3
+                // Wait until Deck A has completed 1 chunk (NEURAL active) and entered chunk 2
                 deckANeuralActiveGate.await()
 
                 // Launch Deck B at 0% while Deck A is mid-song
@@ -1917,15 +2083,13 @@ class SongMixerBetaViewModelLifecycleTest {
                 assertTrue(stemsB.drumsFile.exists())
                 assertTrue(stemsB.harmonicsFile.exists())
 
-                // Verify chunk order: first 3 chunks are DECK_A, then DECK_B's first 2 startup chunks are prioritized
-                // before DECK_A resumes, followed by balanced alternation!
+                // Verify chunk order: first 2 chunks are DECK_A, then DECK_B's 1st startup chunk preempts Deck A
+                // to activate NEURAL in 1 chunk (~5.4s), followed by balanced DECK_A <-> DECK_B alternation!
                 assertEquals(MixerDeckId.DECK_A, chunkOrder[0])
                 assertEquals(MixerDeckId.DECK_A, chunkOrder[1])
-                assertEquals(MixerDeckId.DECK_A, chunkOrder[2])
-                assertEquals("Deck B startup chunk 1 must preempt Deck A", MixerDeckId.DECK_B, chunkOrder[3])
-                assertEquals("Deck B startup chunk 2 must preempt Deck A", MixerDeckId.DECK_B, chunkOrder[4])
-                assertEquals("After Deck B reaches NEURAL threshold, Deck A alternates next", MixerDeckId.DECK_A, chunkOrder[5])
-                assertEquals("After Deck A chunk, Deck B alternates next", MixerDeckId.DECK_B, chunkOrder[6])
+                assertEquals("Deck B startup chunk 1 must preempt Deck A", MixerDeckId.DECK_B, chunkOrder[2])
+                assertEquals("After Deck B activates NEURAL in 1 chunk, Deck A alternates next", MixerDeckId.DECK_A, chunkOrder[3])
+                assertEquals("After Deck A chunk, Deck B alternates next", MixerDeckId.DECK_B, chunkOrder[4])
 
                 // Verify full wipe on exit cleans up everything
                 vm.exitAndEraseAllRam()
@@ -1940,6 +2104,122 @@ class SongMixerBetaViewModelLifecycleTest {
                 vm.exitAndEraseAllRam()
                 srcA.delete()
                 srcB.delete()
+                StudioAudioRuntime.onMixerMemoryTrimCallback = prevCallback
+                StudioAudioRuntime.updateUiForeground(false)
+            }
+        }
+    }
+
+    @Test
+    fun progressiveNeural_activatesOnOneChunk_andPrioritizesSeekPlayheadChunkOutOfOrder() = runBlocking {
+        kotlinx.coroutines.withTimeout(30_000L) {
+            val app = RuntimeEnvironment.getApplication()
+            val prevCallback = StudioAudioRuntime.onMixerMemoryTrimCallback
+            StudioAudioRuntime.updateUiForeground(true)
+
+            val cacheSubDir = File(app.cacheDir, "song_mixer_beta").apply { mkdirs() }
+            // 35 seconds at 48 kHz = 1,680,000 frames (~7 chunks of 258,048 frames)
+            val totalFrames = 48_000 * 35
+            val pcmBytes = ByteArray(totalFrames * 4)
+            for (i in 0 until totalFrames) {
+                val s = (kotlin.math.sin(2.0 * kotlin.math.PI * 520.0 * i / 48_000.0) * 16_000.0).toInt().toShort()
+                val off = i * 4
+                pcmBytes[off] = (s.toInt() and 0xFF).toByte()
+                pcmBytes[off + 1] = ((s.toInt() shr 8) and 0xFF).toByte()
+                pcmBytes[off + 2] = pcmBytes[off]
+                pcmBytes[off + 3] = pcmBytes[off + 1]
+            }
+            val srcA = File(cacheSubDir, "test_seek_priority_a.pcm").apply { writeBytes(pcmBytes) }
+
+            val vm = SongMixerBetaViewModel(app)
+            try {
+                vm.onMixerOpened()
+                val sep = vm.getNeuralSeparatorForTest()!!
+                val engine = vm.getEngineForTest()!!
+                sep.testSkipModelValidation = true
+                engine.loadTestPcm(MixerDeckId.DECK_A, ShortArray(totalFrames * 2) { 4000 }, "Seek Priority Track")
+
+                val completedChunks = Collections.synchronizedList(mutableListOf<Int>())
+                val targetSeekChunkIndex = 4
+                val seekTargetFrame = targetSeekChunkIndex * 258_048 + 4_096
+                var stepFramesObserved = 0
+                var firstProgressiveActivationFrames = 0
+                var runnerCallCount = 0
+
+                sep.testChunkRunner = NeuralStemSeparator.ChunkModelRunner { deck, _, inputBuf, dimF, dimT, onOutput ->
+                    runnerCallCount++
+                    val outBuf = ByteBuffer.allocateDirect(4 * dimF * dimT * 4)
+                        .order(ByteOrder.nativeOrder())
+                        .asFloatBuffer()
+                    val dup = inputBuf.duplicate().apply { clear() }
+                    var idx = 0
+                    val totalFloats = 4 * dimF * dimT
+                    while (idx < totalFloats) {
+                        outBuf.put(idx, dup.get(idx) * 0.5f)
+                        idx++
+                    }
+                    outBuf.rewind()
+                    onOutput(outBuf)
+
+                    // While chunk 0 is finishing, user seeks ahead to chunk 4 -> scheduler must pick chunk 4 next!
+                    if (runnerCallCount == 1) {
+                        sep.prioritizePlayheadFrame(deck, seekTargetFrame)
+                    }
+                }
+
+                val job = async {
+                    sep.separatePcmFileToStems(
+                        deck = MixerDeckId.DECK_A,
+                        sourcePcmFile = srcA,
+                        totalFrames = totalFrames,
+                        outputCacheDir = cacheSubDir,
+                        onProgressiveReady = { readyFrames, v, d, h ->
+                            if (firstProgressiveActivationFrames == 0) {
+                                firstProgressiveActivationFrames = readyFrames
+                            }
+                            if (engine.getReadyNeuralFrames(MixerDeckId.DECK_A) == 0) {
+                                engine.attachNeuralThreeStems(MixerDeckId.DECK_A, v, d, h, totalFrames, 1L, readyFrames)
+                            } else {
+                                engine.updateNeuralReadyFrames(MixerDeckId.DECK_A, readyFrames, 1L)
+                            }
+                        },
+                        onChunkRangeReady = { completedChunkIndex, stepFrames, totalChunks, contiguousReadyFrames ->
+                            stepFramesObserved = stepFrames
+                            completedChunks.add(completedChunkIndex)
+                            engine.markNeuralChunkReady(
+                                deck = MixerDeckId.DECK_A,
+                                chunkIndex = completedChunkIndex,
+                                stepFrames = stepFrames,
+                                totalChunks = totalChunks,
+                                contiguousReadyFrames = contiguousReadyFrames,
+                                expectedGeneration = 1L
+                            )
+                        },
+                        onProgress = {}
+                    )
+                }
+
+                val res = job.await()
+                assertTrue("Full out-of-order separation must complete cleanly", res.isSuccess)
+                assertTrue(stepFramesObserved > 0)
+                assertEquals("Initial chunk must be chunk 0", 0, completedChunks[0])
+                assertEquals(
+                    "Seeking ahead must immediately prioritize chunk $targetSeekChunkIndex as the very next chunk",
+                    targetSeekChunkIndex,
+                    completedChunks[1]
+                )
+                assertTrue(
+                    "NEURAL must activate immediately after 1 chunk (~5.4s), got $firstProgressiveActivationFrames frames",
+                    firstProgressiveActivationFrames in (48_000 * 5)..(48_000 * 6)
+                )
+                assertEquals(
+                    "All chunks (0..6) must be completed without skipping any chunk",
+                    (0..6).toSet(),
+                    completedChunks.toSet()
+                )
+            } finally {
+                vm.exitAndEraseAllRam()
+                srcA.delete()
                 StudioAudioRuntime.onMixerMemoryTrimCallback = prevCallback
                 StudioAudioRuntime.updateUiForeground(false)
             }

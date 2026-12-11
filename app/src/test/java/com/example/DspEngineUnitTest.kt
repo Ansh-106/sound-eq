@@ -2151,6 +2151,282 @@ class DspEngineUnitTest {
         }
         dsp.release()
     }
+
+    @Test
+    fun coreTenBandDspEngine_concurrentConfigure_isFinite_clickFree_andZeroAlloc() {
+        val tempDir = java.nio.file.Files.createTempDirectory("core_dsp_lockfree_test").toFile()
+        val engine = CoreTenBandDspEngine(tempDir)
+        try {
+            engine.ensureInitialized()
+            val baseProfile = DeviceProfile.defaultFor(AudioTarget.WIRED_USB).copy(
+                preampDb = -1.0f,
+                bands = listOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+                spatializerEnabled = true,
+                spatialWidth = 1.0f
+            )
+            val hotProfile = baseProfile.copy(
+                preampDb = 0.0f,
+                bands = listOf(6f, 4f, -2f, 3f, 5f, -3f, 2f, 4f, 6f, 5f),
+                lrBalance = 0.45f,
+                spatialWidth = 1.35f
+            )
+            engine.configureFromProfile(baseProfile, bypass = false)
+
+            // 1. Verify smooth bypass wet/dry crossfade mid-stream (no harsh single-sample discontinuity)
+            val frames = 512
+            val pcm = FloatArray(frames * 2)
+            for (i in 0 until frames) {
+                val s = (kotlin.math.sin(2.0 * kotlin.math.PI * 330.0 * i / 48_000.0) * 0.4).toFloat()
+                pcm[i * 2] = s
+                pcm[i * 2 + 1] = s
+            }
+            engine.processStereoInterleaved(pcm, frames)
+            val prevOut = pcm[(frames - 1) * 2]
+
+            engine.configureFromProfile(hotProfile, bypass = true)
+            for (i in 0 until frames) {
+                val s = (kotlin.math.sin(2.0 * kotlin.math.PI * 330.0 * (i + frames) / 48_000.0) * 0.4).toFloat()
+                pcm[i * 2] = s
+                pcm[i * 2 + 1] = s
+            }
+            engine.processStereoInterleaved(pcm, frames)
+            var maxDelta = kotlin.math.abs(pcm[0] - prevOut)
+            for (i in 1 until frames) {
+                val d = kotlin.math.abs(pcm[i * 2] - pcm[(i - 1) * 2])
+                if (d > maxDelta) maxDelta = d
+                assertTrue("Output must be finite during bypass crossfade", pcm[i * 2].isFinite() && pcm[i * 2 + 1].isFinite())
+            }
+            assertTrue("Bypass toggle must crossfade smoothly (maxDelta=$maxDelta)", maxDelta < 0.15f)
+
+            // 2. Concurrent configureFromProfile() from a writer thread during continuous processStereoInterleaved()
+            val stopWriter = java.util.concurrent.atomic.AtomicBoolean(false)
+            val writerErr = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+            val writerThread = Thread {
+                var iter = 0
+                try {
+                    while (!stopWriter.get() && iter < 400) {
+                        val p = if ((iter and 1) == 0) hotProfile else baseProfile
+                        engine.configureFromProfile(p, bypass = (iter % 17 == 0))
+                        iter++
+                    }
+                } catch (t: Throwable) {
+                    writerErr.set(t)
+                }
+            }.apply { start() }
+
+            for (block in 0 until 150) {
+                for (i in 0 until frames) {
+                    val s = (kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * (i + block * frames) / 48_000.0) * 0.35).toFloat()
+                    pcm[i * 2] = s
+                    pcm[i * 2 + 1] = -s
+                }
+                engine.processStereoInterleaved(pcm, frames)
+                for (v in pcm) {
+                    assertTrue("Concurrent DSP output must stay finite and bounded", v.isFinite() && v in -1.0f..1.0f)
+                }
+            }
+            stopWriter.set(true)
+            writerThread.join(5_000L)
+            assertNull("Writer thread must complete cleanly without exception", writerErr.get())
+
+            // 3. Measure strict 0-byte allocation in processStereoInterleaved() via ThreadMXBean
+            engine.configureFromProfile(hotProfile, bypass = false)
+            val threadMx = java.lang.management.ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean
+            if (threadMx != null && threadMx.isThreadAllocatedMemorySupported) {
+                if (!threadMx.isThreadAllocatedMemoryEnabled) {
+                    threadMx.isThreadAllocatedMemoryEnabled = true
+                }
+                repeat(400) { engine.processStereoInterleaved(pcm, frames) }
+                threadMx.currentThreadAllocatedBytes
+                var minBytes = Long.MAX_VALUE
+                for (pass in 0 until 3) {
+                    val before = threadMx.currentThreadAllocatedBytes
+                    repeat(200) { engine.processStereoInterleaved(pcm, frames) }
+                    val after = threadMx.currentThreadAllocatedBytes
+                    val delta = (after - before).coerceAtLeast(0L)
+                    if (delta < minBytes) minBytes = delta
+                    if (minBytes == 0L) break
+                }
+                assertEquals(
+                    "CoreTenBandDspEngine.processStereoInterleaved allocated $minBytes bytes over 200 buffers (must be 0)",
+                    0L,
+                    minBytes
+                )
+            }
+        } finally {
+            engine.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun studioEqPipeline_coalescesContinuousSliderDrags_flushesFinalValue_andDispatchesBypassImmediately() {
+        val pipeline = com.example.audio.StudioEqPipeline
+        val base = DeviceProfile.defaultFor(AudioTarget.WIRED_USB).copy(
+            profileName = "Coalesce Test",
+            bands = listOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
+        )
+        pipeline.resetProfileUpdateThrottleForTest()
+        try {
+            // 1. Wired/Speaker: first dispatch executes immediately at t = 1000 ms
+            val d0 = pipeline.dispatchSynchronizedProfileUpdate(
+                profile = base.copy(bands = listOf(1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)),
+                effectiveTarget = AudioTarget.WIRED_USB,
+                bypass = false,
+                clippingGuard = true,
+                loudnessMatchedBypass = true,
+                audioSessionId = 0,
+                masterX = 0.50f,
+                masterY = 0.50f,
+                lockedNodes = emptySet(),
+                nowUptimeMs = 1_000L
+            )
+            assertTrue("First profile dispatch must execute immediately", d0)
+
+            // Continuous rapid slider drags within 35 ms window are coalesced
+            val d1 = pipeline.dispatchSynchronizedProfileUpdate(
+                profile = base.copy(bands = listOf(3f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)),
+                effectiveTarget = AudioTarget.WIRED_USB,
+                bypass = false,
+                clippingGuard = true,
+                loudnessMatchedBypass = true,
+                audioSessionId = 0,
+                masterX = 0.50f,
+                masterY = 0.50f,
+                lockedNodes = emptySet(),
+                nowUptimeMs = 1_010L
+            )
+            val d2 = pipeline.dispatchSynchronizedProfileUpdate(
+                profile = base.copy(bands = listOf(6f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)),
+                effectiveTarget = AudioTarget.WIRED_USB,
+                bypass = false,
+                clippingGuard = true,
+                loudnessMatchedBypass = true,
+                audioSessionId = 0,
+                masterX = 0.50f,
+                masterY = 0.50f,
+                lockedNodes = emptySet(),
+                nowUptimeMs = 1_020L
+            )
+            assertFalse("Wired slider drag at +10ms must coalesce", d1)
+            assertFalse("Wired slider drag at +20ms must coalesce", d2)
+            assertTrue("Trailing flush must deliver the final coalesced slider value", pipeline.flushPendingProfileUpdateForTest(1_040L))
+
+            // 2. Bypass toggle MUST bypass throttling and dispatch immediately even 5 ms later
+            val dBypass = pipeline.dispatchSynchronizedProfileUpdate(
+                profile = base.copy(bands = listOf(6f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)),
+                effectiveTarget = AudioTarget.WIRED_USB,
+                bypass = true,
+                clippingGuard = true,
+                loudnessMatchedBypass = true,
+                audioSessionId = 0,
+                masterX = 0.50f,
+                masterY = 0.50f,
+                lockedNodes = emptySet(),
+                nowUptimeMs = 1_045L
+            )
+            assertTrue("Bypass toggle must always dispatch immediately", dBypass)
+
+            // 3. Bluetooth: 100 ms throttle window coalesces drags at +50 ms and dispatches at +105 ms
+            val dBt0 = pipeline.dispatchSynchronizedProfileUpdate(
+                profile = base.copy(bands = listOf(2f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)),
+                effectiveTarget = AudioTarget.BLUETOOTH,
+                bypass = false,
+                clippingGuard = true,
+                loudnessMatchedBypass = true,
+                audioSessionId = 0,
+                masterX = 0.50f,
+                masterY = 0.50f,
+                lockedNodes = emptySet(),
+                nowUptimeMs = 2_000L
+            )
+            val dBtCoalesced = pipeline.dispatchSynchronizedProfileUpdate(
+                profile = base.copy(bands = listOf(4f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)),
+                effectiveTarget = AudioTarget.BLUETOOTH,
+                bypass = false,
+                clippingGuard = true,
+                loudnessMatchedBypass = true,
+                audioSessionId = 0,
+                masterX = 0.50f,
+                masterY = 0.50f,
+                lockedNodes = emptySet(),
+                nowUptimeMs = 2_050L
+            )
+            val dBtPassed = pipeline.dispatchSynchronizedProfileUpdate(
+                profile = base.copy(bands = listOf(5f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)),
+                effectiveTarget = AudioTarget.BLUETOOTH,
+                bypass = false,
+                clippingGuard = true,
+                loudnessMatchedBypass = true,
+                audioSessionId = 0,
+                masterX = 0.50f,
+                masterY = 0.50f,
+                lockedNodes = emptySet(),
+                nowUptimeMs = 2_105L
+            )
+            assertTrue("First BT target dispatch must run immediately", dBt0)
+            assertFalse("BT continuous drag at +50ms must coalesce (< 100ms)", dBtCoalesced)
+            assertTrue("BT continuous drag at +105ms must dispatch (>= 100ms)", dBtPassed)
+        } finally {
+            pipeline.resetProfileUpdateThrottleForTest()
+        }
+    }
+
+    @Test
+    fun pahariMusicManifold100M_dolbySynergy_usesProportionalRemapNotFlatClamp() {
+        val tempDir = java.nio.file.Files.createTempDirectory("pahari_dolby_remap_test").toFile()
+        val manifold = com.example.dsp.PahariMusicManifold100M(tempDir)
+        try {
+            manifold.ensureInitialized()
+            val ballad = manifold.queryBySubGenre(
+                subGenre = com.example.dsp.PahariMusicManifold100M.PahariSubGenre.PAHARI_MUJRA_BALLAD,
+                effectiveTarget = AudioTarget.WIRED_USB,
+                dolbySynergyActive = true
+            )
+            val trap = manifold.queryBySubGenre(
+                subGenre = com.example.dsp.PahariMusicManifold100M.PahariSubGenre.MODERN_PAHADI_TRAP,
+                effectiveTarget = AudioTarget.WIRED_USB,
+                dolbySynergyActive = true
+            )
+            val bansuri = manifold.queryBySubGenre(
+                subGenre = com.example.dsp.PahariMusicManifold100M.PahariSubGenre.BANSURI_FOLK_INSTRUMENTAL,
+                effectiveTarget = AudioTarget.WIRED_USB,
+                dolbySynergyActive = true
+            )
+
+            assertEquals(
+                HardwareDspController.remapDolbyWidth(1.20f),
+                ballad.spatialWidth,
+                0.001f
+            )
+            assertEquals(
+                HardwareDspController.remapDolbyWidth(1.34f),
+                trap.spatialWidth,
+                0.001f
+            )
+            assertEquals(
+                HardwareDspController.remapDolbyRoom(0.20f),
+                ballad.spatialRoomSize,
+                0.001f
+            )
+            assertEquals(
+                HardwareDspController.remapDolbyRoom(0.30f),
+                bansuri.spatialRoomSize,
+                0.001f
+            )
+            assertTrue(
+                "Proportional Dolby remap must keep trap width (${trap.spatialWidth}) > ballad width (${ballad.spatialWidth}) instead of flat clamping",
+                trap.spatialWidth > ballad.spatialWidth
+            )
+            assertTrue(
+                "Proportional Dolby remap must keep bansuri room (${bansuri.spatialRoomSize}) > ballad room (${ballad.spatialRoomSize}) instead of flat clamping",
+                bansuri.spatialRoomSize > ballad.spatialRoomSize
+            )
+        } finally {
+            manifold.close()
+            tempDir.deleteRecursively()
+        }
+    }
 }
 
 

@@ -626,4 +626,39 @@ class AuditFixesRegressionRobolectricTest {
             sideAfterOnset != sideBeforeOnset
         )
     }
+
+    @Test
+    fun audioTelemetryMonitor_handlesHzAndMilliHzSamplingRatesIdentically() {
+        val monitorHz = com.example.audio.AudioTelemetryMonitor(app)
+        val monitorMhz = com.example.audio.AudioTelemetryMonitor(app)
+        val monitorFallback = com.example.audio.AudioTelemetryMonitor(app)
+
+        val fft = ByteArray(1024)
+        // Put strong energy at bin 42 (~1.97 kHz at 48 kHz / 1024 FFT)
+        fft[42 * 2] = 110
+        fft[42 * 2 + 1] = 24
+        fft[43 * 2] = 85
+        fft[43 * 2 + 1] = -18
+
+        monitorHz.processFftFrameForTest(fft = fft, samplingRate = 48_000, nowMs = 10_000L)
+        monitorMhz.processFftFrameForTest(fft = fft, samplingRate = 48_000_000, nowMs = 10_000L)
+        monitorFallback.processFftFrameForTest(fft = fft, samplingRate = 500, nowMs = 10_000L)
+
+        val cHz = monitorHz.lastSpectralCentroidHzForTest()
+        val cMhz = monitorMhz.lastSpectralCentroidHzForTest()
+        val cFallback = monitorFallback.lastSpectralCentroidHzForTest()
+
+        assertEquals(
+            "48_000 Hz and 48_000_000 mHz must compute identical spectral centroid (hz=$cHz, mhz=$cMhz)",
+            cHz,
+            cMhz,
+            0.01f
+        )
+        assertEquals(
+            "Invalid low samplingRate (500) must fall back cleanly to 48_000 Hz",
+            cHz,
+            cFallback,
+            0.01f
+        )
+    }
 }

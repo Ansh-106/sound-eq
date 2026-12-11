@@ -527,16 +527,19 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
                 // Submit directly to NeuralStemSeparator's shared chunk-level round-robin scheduler
                 // (never locks across an entire song, so Deck 2 interleaves immediately with Deck 1).
+                var pendingAttachFiles: Triple<File, File, File>? = null
                 val sepResult = activeSep.separatePcmFileToStems(
                     deck = deck,
                     sourcePcmFile = sourceFile,
                     totalFrames = totalFrames,
                     outputCacheDir = app.cacheDir,
+                    initialPlayheadFrame = activeEngine.getDeckPlayheadFrame(deck),
                     onProgressiveReady = { readyFrames, vocFile, drmFile, hrmFile ->
                         if (isExitingAndWiping || engine !== activeEngine) {
                             throw CancellationException("Mixer closed")
                         }
-                        if (!attachedProgressively) {
+                        pendingAttachFiles = Triple(vocFile, drmFile, hrmFile)
+                        if (!attachedProgressively && readyFrames > 1) {
                             val attached = activeEngine.attachNeuralThreeStems(
                                 deck = deck,
                                 vocFile = vocFile,
@@ -557,12 +560,49 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                                 )
                                 syncSnapshot()
                             }
-                        } else {
+                        } else if (attachedProgressively) {
                             activeEngine.updateNeuralReadyFrames(
                                 deck = deck,
                                 readyFrames = readyFrames,
                                 expectedGeneration = expectedGen
                             )
+                        }
+                    },
+                    onChunkRangeReady = { chunkIdx, stepFrames, totalChunks, contiguousReadyFrames ->
+                        if (!isExitingAndWiping && engine === activeEngine) {
+                            if (!attachedProgressively) {
+                                val files = pendingAttachFiles
+                                if (files != null) {
+                                    val attached = activeEngine.attachNeuralThreeStems(
+                                        deck = deck,
+                                        vocFile = files.first,
+                                        drmFile = files.second,
+                                        hrmFile = files.third,
+                                        frames = totalFrames,
+                                        expectedGeneration = expectedGen,
+                                        initialReadyFrames = contiguousReadyFrames,
+                                        initialReadyChunkIndex = chunkIdx,
+                                        chunkStepFrames = stepFrames,
+                                        totalChunks = totalChunks
+                                    )
+                                    if (attached) {
+                                        attachedProgressively = true
+                                        activeEngine.setStatusMessage(
+                                            "Neural 3-Stem AI active on ${deck.label} (streaming remaining...)"
+                                        )
+                                        syncSnapshot()
+                                    }
+                                }
+                            } else {
+                                activeEngine.markNeuralChunkReady(
+                                    deck = deck,
+                                    chunkIndex = chunkIdx,
+                                    stepFrames = stepFrames,
+                                    totalChunks = totalChunks,
+                                    contiguousReadyFrames = contiguousReadyFrames,
+                                    expectedGeneration = expectedGen
+                                )
+                            }
                         }
                     },
                     onProgress = { frac ->
@@ -910,12 +950,16 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun seekToMs(deck: MixerDeckId, positionMs: Long) {
-        engine?.seekToMs(deck, positionMs)
+        val activeEngine = engine ?: return
+        activeEngine.seekToMs(deck, positionMs)
+        neuralSeparator?.prioritizePlayheadFrame(deck, activeEngine.getDeckPlayheadFrame(deck))
         syncSnapshot()
     }
 
     fun scrubRelativeMs(deck: MixerDeckId, deltaMs: Long) {
-        engine?.scrubRelativeMs(deck, deltaMs)
+        val activeEngine = engine ?: return
+        activeEngine.scrubRelativeMs(deck, deltaMs)
+        neuralSeparator?.prioritizePlayheadFrame(deck, activeEngine.getDeckPlayheadFrame(deck))
         syncSnapshot()
     }
 
@@ -985,7 +1029,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun triggerHotCue(deck: MixerDeckId, slotIndex: Int) {
-        engine?.triggerHotCue(deck, slotIndex)
+        val activeEngine = engine ?: return
+        activeEngine.triggerHotCue(deck, slotIndex)
+        neuralSeparator?.prioritizePlayheadFrame(deck, activeEngine.getDeckPlayheadFrame(deck))
         syncSnapshot()
     }
 

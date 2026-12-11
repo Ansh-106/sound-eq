@@ -184,11 +184,19 @@ class SongMixerBetaEngine(
             val alpha = sin(w0) / (2.0 * safeQ.toDouble())
             val a0 = 1.0 + alpha
             val invA0 = 1.0 / a0
-            b0 = (((1.0 - cosW0) * 0.5) * invA0).toFloat()
-            b1 = ((1.0 - cosW0) * invA0).toFloat()
-            b2 = b0
-            a1 = ((-2.0 * cosW0) * invA0).toFloat()
-            a2 = ((1.0 - alpha) * invA0).toFloat()
+            val nb0 = (((1.0 - cosW0) * 0.5) * invA0).toFloat()
+            val nb1 = ((1.0 - cosW0) * invA0).toFloat()
+            val na1 = ((-2.0 * cosW0) * invA0).toFloat()
+            val na2 = ((1.0 - alpha) * invA0).toFloat()
+            if (nb0.isFinite() && nb1.isFinite() && na1.isFinite() && na2.isFinite()) {
+                b0 = nb0
+                b1 = nb1
+                b2 = nb0
+                a1 = na1
+                a2 = na2
+            } else {
+                resetState()
+            }
         }
 
         fun setHighPass(cutoffHz: Float, q: Float, sampleRate: Int = OUTPUT_SAMPLE_RATE) {
@@ -199,11 +207,19 @@ class SongMixerBetaEngine(
             val alpha = sin(w0) / (2.0 * safeQ.toDouble())
             val a0 = 1.0 + alpha
             val invA0 = 1.0 / a0
-            b0 = (((1.0 + cosW0) * 0.5) * invA0).toFloat()
-            b1 = (-(1.0 + cosW0) * invA0).toFloat()
-            b2 = b0
-            a1 = ((-2.0 * cosW0) * invA0).toFloat()
-            a2 = ((1.0 - alpha) * invA0).toFloat()
+            val nb0 = (((1.0 + cosW0) * 0.5) * invA0).toFloat()
+            val nb1 = (-(1.0 + cosW0) * invA0).toFloat()
+            val na1 = ((-2.0 * cosW0) * invA0).toFloat()
+            val na2 = ((1.0 - alpha) * invA0).toFloat()
+            if (nb0.isFinite() && nb1.isFinite() && na1.isFinite() && na2.isFinite()) {
+                b0 = nb0
+                b1 = nb1
+                b2 = nb0
+                a1 = na1
+                a2 = na2
+            } else {
+                resetState()
+            }
         }
 
         fun processLeft(x: Float): Float {
@@ -860,6 +876,8 @@ class SongMixerBetaEngine(
         @Volatile var hasNeuralThreeStems: Boolean = false
         @Volatile var stemFrames: Int = 0
         val readyNeuralFrames = AtomicInteger(0)
+        @Volatile var neuralChunkStepFrames: Int = 0
+        @Volatile var neuralChunkReadyFlags: BooleanArray? = null
         @Volatile var lastSampleUsedNeural: Boolean = false
         val stemVocStream = PcmChunkStream()
         val stemDrmStream = PcmChunkStream()
@@ -883,10 +901,30 @@ class SongMixerBetaEngine(
         var fastEnv: Float = 0f
         var slowEnv: Float = 0f
 
-        // Smoothed stem gains for click-free Mute/Solo & Mute FX echo trigger
+        // Per-sample smoothed DSP parameters (~13.9 ms one-pole) for click-free control changes
+        var smoothParamsInitialized: Boolean = false
         var smoothDrumsGain: Float = 1.0f
         var smoothHarmonicsGain: Float = 1.0f
         var smoothVocalsGain: Float = 1.0f
+        var smoothEqLowGain: Float = 1.0f
+        var smoothEqMidGain: Float = 1.0f
+        var smoothEqHighGain: Float = 1.0f
+        var smoothFilterPos: Float = 0.0f
+        var smoothFilterWet: Float = 0.0f
+        private var lastSweepModeSign: Int = 0 // -1 LPF, 0 off, +1 HPF
+
+        // 5 ms micro-fade state for click-free play/pause, seek, hot-cue, and loop wrap transitions
+        @Volatile var jumpFadeRemaining: Int = 0
+        @Volatile var pauseFadeRemaining: Int = 0
+        @Volatile var playStartFadeRemaining: Int = 0
+        var lastOutLowL: Float = 0f
+        var lastOutLowR: Float = 0f
+        var lastOutRestL: Float = 0f
+        var lastOutRestR: Float = 0f
+        var dcTailLowL: Float = 0f
+        var dcTailLowR: Float = 0f
+        var dcTailRestL: Float = 0f
+        var dcTailRestR: Float = 0f
 
         // Short circular echo delay buffer for smooth Mute FX echo tail (250 ms stereo)
         val echoBufferL = FloatArray(ECHO_DELAY_FRAMES)
@@ -925,16 +963,21 @@ class SongMixerBetaEngine(
             }.coerceIn(0f, MAX_STEM_GAIN)
         }
 
-        fun updateSweepFilterIfNeeded(): Boolean {
-            val pos = sanitizeFinite(filterPosition, 0f).coerceIn(-1f, 1f)
+        fun updateSweepFilterForPosition(smoothedPos: Float): Boolean {
+            val pos = sanitizeFinite(smoothedPos, 0f).coerceIn(-1f, 1f)
             if (abs(pos) < FILTER_DEADZONE) {
-                if (lastComputedFilterPos != 0f) {
+                if (smoothFilterWet < 1e-4f && lastSweepModeSign != 0) {
                     sweepFilter.resetState()
+                    lastSweepModeSign = 0
                     lastComputedFilterPos = 0f
                 }
                 return false
             }
-            if (pos != lastComputedFilterPos) {
+            val modeSign = if (pos < 0f) -1 else 1
+            if (lastSweepModeSign != 0 && lastSweepModeSign != modeSign) {
+                sweepFilter.resetState()
+            }
+            if (lastComputedFilterPos.isNaN() || abs(pos - lastComputedFilterPos) > 0.0004f || lastSweepModeSign != modeSign) {
                 if (pos < 0f) {
                     val norm = ((-pos - FILTER_DEADZONE) / (1f - FILTER_DEADZONE)).coerceIn(0f, 1f)
                     // Logarithmic sweep from 18,000 Hz down to 120 Hz
@@ -949,8 +992,32 @@ class SongMixerBetaEngine(
                     sweepFilter.setHighPass(cutoff, q)
                 }
                 lastComputedFilterPos = pos
+                lastSweepModeSign = modeSign
             }
             return true
+        }
+
+        fun armMicroFadeJump() {
+            dcTailLowL = lastOutLowL
+            dcTailLowR = lastOutLowR
+            dcTailRestL = lastOutRestL
+            dcTailRestR = lastOutRestR
+            jumpFadeRemaining = MICRO_FADE_FRAMES
+        }
+
+        fun armPauseMicroFade() {
+            dcTailLowL = lastOutLowL
+            dcTailLowR = lastOutLowR
+            dcTailRestL = lastOutRestL
+            dcTailRestR = lastOutRestR
+            pauseFadeRemaining = if (
+                abs(dcTailLowL) > 1e-5f || abs(dcTailLowR) > 1e-5f ||
+                abs(dcTailRestL) > 1e-5f || abs(dcTailRestR) > 1e-5f
+            ) {
+                MICRO_FADE_FRAMES
+            } else {
+                0
+            }
         }
 
         fun resetDspState() {
@@ -959,7 +1026,22 @@ class SongMixerBetaEngine(
             sweepFilter.resetState()
             stftSeparator.reset()
             lastComputedFilterPos = Float.NaN
+            lastSweepModeSign = 0
             lastSampleUsedNeural = false
+            smoothParamsInitialized = false
+            smoothFilterPos = 0f
+            smoothFilterWet = 0f
+            jumpFadeRemaining = 0
+            pauseFadeRemaining = 0
+            playStartFadeRemaining = 0
+            lastOutLowL = 0f
+            lastOutLowR = 0f
+            lastOutRestL = 0f
+            lastOutRestR = 0f
+            dcTailLowL = 0f
+            dcTailLowR = 0f
+            dcTailRestL = 0f
+            dcTailRestR = 0f
             fastEnv = 0f
             slowEnv = 0f
             echoWriteIdx = 0
@@ -1025,7 +1107,10 @@ class SongMixerBetaEngine(
             hrmFile: File,
             frames: Int,
             expectedGeneration: Long,
-            initialReadyFrames: Int = frames
+            initialReadyFrames: Int = frames,
+            initialReadyChunkIndex: Int = -1,
+            chunkStepFrames: Int = 0,
+            totalChunks: Int = 0
         ): Boolean {
             if (frames <= 0 || !vocFile.exists() || !drmFile.exists() || !hrmFile.exists()) return false
             var vRaf: RandomAccessFile? = null
@@ -1061,7 +1146,18 @@ class SongMixerBetaEngine(
                         stemFrames = safeFrames
                         val clampedReady = initialReadyFrames.coerceIn(0, stemFrames)
                         readyNeuralFrames.set(clampedReady)
-                        hasNeuralThreeStems = stemFrames > 1 && clampedReady > 1
+                        if (chunkStepFrames > 0 && totalChunks > 0) {
+                            val flags = BooleanArray(totalChunks)
+                            if (initialReadyChunkIndex in 0 until totalChunks) {
+                                flags[initialReadyChunkIndex] = true
+                            }
+                            neuralChunkStepFrames = chunkStepFrames
+                            neuralChunkReadyFlags = flags
+                        } else {
+                            neuralChunkStepFrames = 0
+                            neuralChunkReadyFlags = null
+                        }
+                        hasNeuralThreeStems = stemFrames > 1 && (clampedReady > 1 || initialReadyChunkIndex >= 0)
                         lastSampleUsedNeural = false
                         neuralSwapFadeRemaining = if (hasNeuralThreeStems && isPlaying) NEURAL_SWAP_FADE_FRAMES else 0
                         attached = hasNeuralThreeStems
@@ -1085,6 +1181,30 @@ class SongMixerBetaEngine(
             val current = readyNeuralFrames.get()
             if (clamped > current) {
                 readyNeuralFrames.set(clamped)
+            }
+            true
+        }
+
+        fun markNeuralChunkReady(
+            chunkIndex: Int,
+            stepFrames: Int,
+            totalChunks: Int,
+            contiguousReadyFrames: Int,
+            expectedGeneration: Long
+        ): Boolean = synchronized(ioLock) {
+            if (!isLoaded || trackGeneration != expectedGeneration || !hasNeuralThreeStems) return false
+            val clamped = contiguousReadyFrames.coerceIn(0, stemFrames)
+            if (clamped > readyNeuralFrames.get()) {
+                readyNeuralFrames.set(clamped)
+            }
+            if (stepFrames > 0 && totalChunks > 0 && chunkIndex in 0 until totalChunks) {
+                var flags = neuralChunkReadyFlags
+                if (flags == null || flags.size != totalChunks) {
+                    flags = BooleanArray(totalChunks)
+                    neuralChunkReadyFlags = flags
+                }
+                neuralChunkStepFrames = stepFrames
+                flags[chunkIndex] = true
             }
             true
         }
@@ -1252,6 +1372,8 @@ class SongMixerBetaEngine(
             hasNeuralThreeStems = false
             stemFrames = 0
             readyNeuralFrames.set(0)
+            neuralChunkStepFrames = 0
+            neuralChunkReadyFlags = null
             lastSampleUsedNeural = false
             testVocArray = null
             testDrmArray = null
@@ -1458,6 +1580,14 @@ class SongMixerBetaEngine(
 
     // Pre-allocated crossfader gain pair scratch array [gainA, gainB, lowGainA, lowGainB]
     private val cfGainsScratch = FloatArray(4)
+
+    // Per-sample smoothed crossfader & master duck gains (0-alloc, ~13.9 ms one-pole)
+    private var crossfaderSmoothInitialized: Boolean = false
+    private var smoothCfGainA: Float = 0.7071f
+    private var smoothCfGainB: Float = 0.7071f
+    private var smoothCfLowGainA: Float = 0.7071f
+    private var smoothCfLowGainB: Float = 0.7071f
+    private var smoothMasterDuck: Float = 1.0f
 
     private val isThreadRunning = AtomicBoolean(false)
     @Volatile private var isReleased = false
@@ -1877,14 +2007,20 @@ class SongMixerBetaEngine(
         hrmFile: File,
         frames: Int,
         expectedGeneration: Long,
-        initialReadyFrames: Int = frames
+        initialReadyFrames: Int = frames,
+        initialReadyChunkIndex: Int = -1,
+        chunkStepFrames: Int = 0,
+        totalChunks: Int = 0
     ): Boolean = channelFor(deck).attachThreeStemFiles(
         vocFile = vocFile,
         drmFile = drmFile,
         hrmFile = hrmFile,
         frames = frames,
         expectedGeneration = expectedGeneration,
-        initialReadyFrames = initialReadyFrames
+        initialReadyFrames = initialReadyFrames,
+        initialReadyChunkIndex = initialReadyChunkIndex,
+        chunkStepFrames = chunkStepFrames,
+        totalChunks = totalChunks
     )
 
     fun updateNeuralReadyFrames(
@@ -1892,6 +2028,26 @@ class SongMixerBetaEngine(
         readyFrames: Int,
         expectedGeneration: Long
     ): Boolean = channelFor(deck).updateReadyNeuralFrames(readyFrames, expectedGeneration)
+
+    fun markNeuralChunkReady(
+        deck: MixerDeckId,
+        chunkIndex: Int,
+        stepFrames: Int,
+        totalChunks: Int,
+        contiguousReadyFrames: Int,
+        expectedGeneration: Long
+    ): Boolean = channelFor(deck).markNeuralChunkReady(
+        chunkIndex = chunkIndex,
+        stepFrames = stepFrames,
+        totalChunks = totalChunks,
+        contiguousReadyFrames = contiguousReadyFrames,
+        expectedGeneration = expectedGeneration
+    )
+
+    fun getDeckPlayheadFrame(deck: MixerDeckId): Int {
+        val ch = channelFor(deck)
+        return ch.playheadFrame.toInt().coerceIn(0, (ch.totalFrames - 1).coerceAtLeast(0))
+    }
 
     fun clearNeuralThreeStems(
         deck: MixerDeckId,
@@ -1916,6 +2072,7 @@ class SongMixerBetaEngine(
         val ch = channelFor(deck)
         if (!ch.isLoaded) return
         if (ch.isPlaying) {
+            ch.armPauseMicroFade()
             ch.isPlaying = false
             if (!deckA.isPlaying && !deckB.isPlaying) {
                 pauseAndParkAudioLoop()
@@ -1924,6 +2081,8 @@ class SongMixerBetaEngine(
             if (ch.playheadFrame >= (ch.totalFrames - 1).coerceAtLeast(0)) {
                 ch.playheadFrame = 0.0
             }
+            ch.pauseFadeRemaining = 0
+            ch.playStartFadeRemaining = MICRO_FADE_FRAMES
             ch.isPlaying = true
             ensureAudioPlaybackLoopStarted()
         }
@@ -1944,6 +2103,8 @@ class SongMixerBetaEngine(
      * while keeping loaded tracks ready to resume instantaneously.
      */
     fun pauseAllDecks() {
+        if (deckA.isPlaying) deckA.armPauseMicroFade()
+        if (deckB.isPlaying) deckB.armPauseMicroFade()
         deckA.isPlaying = false
         deckB.isPlaying = false
         pauseAndParkAudioLoop()
@@ -1952,6 +2113,12 @@ class SongMixerBetaEngine(
     fun setPlayingForTest(deck: MixerDeckId, playing: Boolean) {
         val ch = channelFor(deck)
         if (!ch.isLoaded) return
+        if (playing && !ch.isPlaying) {
+            ch.pauseFadeRemaining = 0
+            ch.playStartFadeRemaining = MICRO_FADE_FRAMES
+        } else if (!playing && ch.isPlaying) {
+            ch.armPauseMicroFade()
+        }
         ch.isPlaying = playing
     }
 
@@ -1961,6 +2128,7 @@ class SongMixerBetaEngine(
         val targetFrame = ((positionMs.coerceAtLeast(0L) * OUTPUT_SAMPLE_RATE.toLong()) / 1000L)
             .toDouble()
             .coerceIn(0.0, (ch.totalFrames - 1).toDouble())
+        ch.armMicroFadeJump()
         ch.playheadFrame = targetFrame
         ch.stftSeparator.reset()
     }
@@ -1972,6 +2140,7 @@ class SongMixerBetaEngine(
         val ch = channelFor(deck)
         if (!ch.isLoaded || ch.totalFrames <= 0) return
         val deltaFrames = (deltaMs.coerceIn(-10_000L, 10_000L) * OUTPUT_SAMPLE_RATE.toLong()) / 1000.0
+        ch.armMicroFadeJump()
         ch.playheadFrame = (ch.playheadFrame + deltaFrames).coerceIn(0.0, (ch.totalFrames - 1).toDouble())
         ch.stftSeparator.reset()
     }
@@ -1995,6 +2164,7 @@ class SongMixerBetaEngine(
     fun setDeckControlMode(deck: MixerDeckId, mode: DeckControlMode) {
         val ch = channelFor(deck)
         if (ch.controlMode != mode) {
+            ch.armMicroFadeJump()
             ch.controlMode = mode
             ch.stftSeparator.reset()
         }
@@ -2239,10 +2409,26 @@ class SongMixerBetaEngine(
 
         val effectiveCurve = if (isAutomixing) activeAutomixCurve else crossfaderCurve
         computeCrossfaderGainsZeroAlloc(crossfader, effectiveCurve, cfGainsScratch)
-        val gainA = cfGainsScratch[0]
-        val gainB = cfGainsScratch[1]
-        val lowGainA = cfGainsScratch[2]
-        val lowGainB = cfGainsScratch[3]
+        val targetGainA = cfGainsScratch[0]
+        val targetGainB = cfGainsScratch[1]
+        val targetLowGainA = cfGainsScratch[2]
+        val targetLowGainB = cfGainsScratch[3]
+        val targetMasterDuck = sanitizeFinite(duckGain, 1.0f).coerceIn(0.15f, 1.0f)
+
+        if (!crossfaderSmoothInitialized) {
+            smoothCfGainA = targetGainA
+            smoothCfGainB = targetGainB
+            smoothCfLowGainA = targetLowGainA
+            smoothCfLowGainB = targetLowGainB
+            smoothMasterDuck = targetMasterDuck
+            crossfaderSmoothInitialized = true
+        }
+
+        var smGainA = smoothCfGainA
+        var smGainB = smoothCfGainB
+        var smLowGainA = smoothCfLowGainA
+        var smLowGainB = smoothCfLowGainB
+        var smDuck = smoothMasterDuck
 
         val aLowL = deckA.blockLowL
         val aLowR = deckA.blockLowR
@@ -2253,12 +2439,17 @@ class SongMixerBetaEngine(
         val bRestL = deckB.blockRestL
         val bRestR = deckB.blockRestR
 
-        val masterDuck = sanitizeFinite(duckGain, 1.0f).coerceIn(0.15f, 1.0f)
         var peak = 0f
         var outIdx = 0
         for (i in 0 until frames) {
-            val rawL = (aLowL[i] * lowGainA + aRestL[i] * gainA + bLowL[i] * lowGainB + bRestL[i] * gainB) * masterDuck
-            val rawR = (aLowR[i] * lowGainA + aRestR[i] * gainA + bLowR[i] * lowGainB + bRestR[i] * gainB) * masterDuck
+            smGainA += (targetGainA - smGainA) * GAIN_SMOOTH_COEFF
+            smGainB += (targetGainB - smGainB) * GAIN_SMOOTH_COEFF
+            smLowGainA += (targetLowGainA - smLowGainA) * GAIN_SMOOTH_COEFF
+            smLowGainB += (targetLowGainB - smLowGainB) * GAIN_SMOOTH_COEFF
+            smDuck += (targetMasterDuck - smDuck) * GAIN_SMOOTH_COEFF
+
+            val rawL = (aLowL[i] * smLowGainA + aRestL[i] * smGainA + bLowL[i] * smLowGainB + bRestL[i] * smGainB) * smDuck
+            val rawR = (aLowR[i] * smLowGainA + aRestR[i] * smGainA + bLowR[i] * smLowGainB + bRestR[i] * smGainB) * smDuck
 
             val limL = softClipSample(rawL)
             val limR = softClipSample(rawR)
@@ -2270,6 +2461,11 @@ class SongMixerBetaEngine(
             outInterleavedPcm[outIdx++] = (limL * 32767.0f).toInt().coerceIn(-32768, 32767).toShort()
             outInterleavedPcm[outIdx++] = (limR * 32767.0f).toInt().coerceIn(-32768, 32767).toShort()
         }
+        smoothCfGainA = smGainA
+        smoothCfGainB = smGainB
+        smoothCfLowGainA = smLowGainA
+        smoothCfLowGainB = smLowGainB
+        smoothMasterDuck = smDuck
         masterPeakLevel = peak
     }
 
@@ -2284,13 +2480,50 @@ class SongMixerBetaEngine(
                 (ch.testPcmArray != null || ch.pcmStream.isOpen)
 
             if (!canPlay) {
-                for (i in 0 until frames) {
-                    dstLowL[i] = 0f
-                    dstLowR[i] = 0f
-                    dstRestL[i] = 0f
-                    dstRestR[i] = 0f
+                var pFade = ch.pauseFadeRemaining
+                if (pFade > 0) {
+                    val invMicro = 1.0f / MICRO_FADE_FRAMES.toFloat()
+                    var peakFade = 0f
+                    for (i in 0 until frames) {
+                        if (pFade > 0) {
+                            val env = pFade.toFloat() * invMicro
+                            val lLow = ch.dcTailLowL * env
+                            val rLow = ch.dcTailLowR * env
+                            val lRest = ch.dcTailRestL * env
+                            val rRest = ch.dcTailRestR * env
+                            dstLowL[i] = lLow
+                            dstLowR[i] = rLow
+                            dstRestL[i] = lRest
+                            dstRestR[i] = rRest
+                            val sp = max(abs(lLow + lRest), abs(rLow + rRest))
+                            if (sp > peakFade) peakFade = sp
+                            pFade--
+                        } else {
+                            dstLowL[i] = 0f
+                            dstLowR[i] = 0f
+                            dstRestL[i] = 0f
+                            dstRestR[i] = 0f
+                        }
+                    }
+                    ch.pauseFadeRemaining = pFade
+                    ch.lastOutLowL = dstLowL[frames - 1]
+                    ch.lastOutLowR = dstLowR[frames - 1]
+                    ch.lastOutRestL = dstRestL[frames - 1]
+                    ch.lastOutRestR = dstRestR[frames - 1]
+                    ch.peakLevel = peakFade.coerceIn(0f, 1f)
+                } else {
+                    for (i in 0 until frames) {
+                        dstLowL[i] = 0f
+                        dstLowR[i] = 0f
+                        dstRestL[i] = 0f
+                        dstRestR[i] = 0f
+                    }
+                    ch.lastOutLowL = 0f
+                    ch.lastOutLowR = 0f
+                    ch.lastOutRestL = 0f
+                    ch.lastOutRestR = 0f
+                    ch.peakLevel = 0f
                 }
-                ch.peakLevel = 0f
                 return
             }
 
@@ -2319,16 +2552,32 @@ class SongMixerBetaEngine(
             } else {
                 0
             }
+            val chunkMask = if (useLockstepThreeStems) ch.neuralChunkReadyFlags else null
+            val chunkStep = if (useLockstepThreeStems) ch.neuralChunkStepFrames else 0
+
             val targetDrums = ch.effectiveStemGain(StemSlot.DRUMS)
             val targetHarm = ch.effectiveStemGain(StemSlot.HARMONICS)
             val targetVocals = ch.effectiveStemGain(StemSlot.VOCALS)
             val muteFxOn = ch.muteFxEchoEnabled
 
-            val eqLow = sanitizeFinite(ch.eqLowGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
-            val eqMid = sanitizeFinite(ch.eqMidGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
-            val eqHigh = sanitizeFinite(ch.eqHighGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
+            val targetEqLow = sanitizeFinite(ch.eqLowGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
+            val targetEqMid = sanitizeFinite(ch.eqMidGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
+            val targetEqHigh = sanitizeFinite(ch.eqHighGain, 1f).coerceIn(0f, MAX_STEM_GAIN)
+            val targetFilterPos = sanitizeFinite(ch.filterPosition, 0f).coerceIn(-1f, 1f)
 
-            val sweepActive = ch.updateSweepFilterIfNeeded()
+            if (!ch.smoothParamsInitialized) {
+                ch.smoothDrumsGain = targetDrums
+                ch.smoothHarmonicsGain = targetHarm
+                ch.smoothVocalsGain = targetVocals
+                ch.smoothEqLowGain = targetEqLow
+                ch.smoothEqMidGain = targetEqMid
+                ch.smoothEqHighGain = targetEqHigh
+                ch.smoothFilterPos = targetFilterPos
+                ch.smoothFilterWet = if (abs(targetFilterPos) >= FILTER_DEADZONE) 1.0f else 0.0f
+                ch.updateSweepFilterForPosition(targetFilterPos)
+                ch.smoothParamsInitialized = true
+            }
+
             val lowSplit = ch.lowSplitFilter
             val highSplit = ch.highSplitFilter
             val sweep = ch.sweepFilter
@@ -2342,14 +2591,33 @@ class SongMixerBetaEngine(
             var smD = ch.smoothDrumsGain
             var smH = ch.smoothHarmonicsGain
             var smV = ch.smoothVocalsGain
+            var smEqL = ch.smoothEqLowGain
+            var smEqM = ch.smoothEqMidGain
+            var smEqH = ch.smoothEqHighGain
+            var smFilterPos = ch.smoothFilterPos
+            var smFilterWet = ch.smoothFilterWet
+            var sweepActive = ch.updateSweepFilterForPosition(smFilterPos)
             var echoIdx = ch.echoWriteIdx
             var echoEnergy = ch.echoTailEnergy
             var swapFadeRem = ch.neuralSwapFadeRemaining
             var prevUsedNeural = ch.lastSampleUsedNeural
+            var jumpFadeRem = ch.jumpFadeRemaining
+            var startFadeRem = ch.playStartFadeRemaining
+            var lastLowL = ch.lastOutLowL
+            var lastLowR = ch.lastOutLowR
+            var lastRestL = ch.lastOutRestL
+            var lastRestR = ch.lastOutRestR
             var deckPeak = 0f
+            val invMicroFade = 1.0f / MICRO_FADE_FRAMES.toFloat()
 
             for (i in 0 until frames) {
                 if (loopActive && pos >= loopEnd) {
+                    // 5 ms crossfade across loop wrap boundary to prevent DC pop
+                    ch.dcTailLowL = lastLowL
+                    ch.dcTailLowR = lastLowR
+                    ch.dcTailRestL = lastRestL
+                    ch.dcTailRestR = lastRestR
+                    jumpFadeRem = MICRO_FADE_FRAMES
                     pos = loopStart + ((pos - loopStart) % loopSpan)
                 }
                 if (pos >= total - 1) {
@@ -2360,6 +2628,10 @@ class SongMixerBetaEngine(
                         dstRestL[rem] = 0f
                         dstRestR[rem] = 0f
                     }
+                    lastLowL = 0f
+                    lastLowR = 0f
+                    lastRestL = 0f
+                    lastRestR = 0f
                     break
                 }
 
@@ -2367,7 +2639,18 @@ class SongMixerBetaEngine(
                 val frac = (pos - i0).toFloat()
                 pos += rate
 
-                val useNeuralForSample = useLockstepThreeStems && i0 < readyNeuralLimit
+                var sampleNeuralLimit = 0
+                if (useLockstepThreeStems) {
+                    if (i0 < readyNeuralLimit) {
+                        sampleNeuralLimit = readyNeuralLimit
+                    } else if (chunkMask != null && chunkStep > 0) {
+                        val cIdx = i0 / chunkStep
+                        if (cIdx >= 0 && cIdx < chunkMask.size && chunkMask[cIdx]) {
+                            sampleNeuralLimit = min(stemMaxFrames, (cIdx + 1) * chunkStep)
+                        }
+                    }
+                }
+                val useNeuralForSample = sampleNeuralLimit > 0
                 if (useNeuralForSample != prevUsedNeural) {
                     if (!useNeuralForSample) {
                         stft.reset()
@@ -2391,13 +2674,13 @@ class SongMixerBetaEngine(
                     smH += (targetHarm - smH) * GAIN_SMOOTH_COEFF
                     smV += (targetVocals - smV) * GAIN_SMOOTH_COEFF
 
-                    val stemIdx = if (i0 < readyNeuralLimit) i0 else readyNeuralLimit - 1
-                    val vocL = ch.readInterpolatedStemL(StemSlot.VOCALS, stemIdx, frac, readyNeuralLimit)
-                    val vocR = ch.readInterpolatedStemR(StemSlot.VOCALS, stemIdx, frac, readyNeuralLimit)
-                    val drmL = ch.readInterpolatedStemL(StemSlot.DRUMS, stemIdx, frac, readyNeuralLimit)
-                    val drmR = ch.readInterpolatedStemR(StemSlot.DRUMS, stemIdx, frac, readyNeuralLimit)
-                    val hrmL = ch.readInterpolatedStemL(StemSlot.HARMONICS, stemIdx, frac, readyNeuralLimit)
-                    val hrmR = ch.readInterpolatedStemR(StemSlot.HARMONICS, stemIdx, frac, readyNeuralLimit)
+                    val stemIdx = if (i0 < sampleNeuralLimit) i0 else sampleNeuralLimit - 1
+                    val vocL = ch.readInterpolatedStemL(StemSlot.VOCALS, stemIdx, frac, sampleNeuralLimit)
+                    val vocR = ch.readInterpolatedStemR(StemSlot.VOCALS, stemIdx, frac, sampleNeuralLimit)
+                    val drmL = ch.readInterpolatedStemL(StemSlot.DRUMS, stemIdx, frac, sampleNeuralLimit)
+                    val drmR = ch.readInterpolatedStemR(StemSlot.DRUMS, stemIdx, frac, sampleNeuralLimit)
+                    val hrmL = ch.readInterpolatedStemL(StemSlot.HARMONICS, stemIdx, frac, sampleNeuralLimit)
+                    val hrmR = ch.readInterpolatedStemR(StemSlot.HARMONICS, stemIdx, frac, sampleNeuralLimit)
 
                     var stemOutL = drmL * smD + hrmL * smH + vocL * smV
                     var stemOutR = drmR * smD + hrmR * smH + vocR * smV
@@ -2517,7 +2800,11 @@ class SongMixerBetaEngine(
                             }
                         }
                     } else {
-                        // Classic 3-Band DJ EQ mode (Low / Mid / High kill & boost)
+                        // Classic 3-Band DJ EQ mode (Low / Mid / High kill & boost with per-sample smoothing)
+                        smEqL += (targetEqLow - smEqL) * GAIN_SMOOTH_COEFF
+                        smEqM += (targetEqMid - smEqM) * GAIN_SMOOTH_COEFF
+                        smEqH += (targetEqHigh - smEqH) * GAIN_SMOOTH_COEFF
+
                         val lowL = lowSplit.processLeft(inL)
                         val lowR = lowSplit.processRight(inR)
                         val highL = highSplit.processLeft(inL)
@@ -2525,30 +2812,68 @@ class SongMixerBetaEngine(
                         val midL = inL - lowL - highL
                         val midR = inR - lowR - highR
 
-                        outLowL = lowL * eqLow
-                        outLowR = lowR * eqLow
-                        outRestL = midL * eqMid + highL * eqHigh
-                        outRestR = midR * eqMid + highR * eqHigh
+                        outLowL = lowL * smEqL
+                        outLowR = lowR * smEqL
+                        outRestL = midL * smEqM + highL * smEqH
+                        outRestR = midR * smEqM + highR * smEqH
                     }
                 }
 
-                if (sweepActive) {
+                // Per-sample smoothed resonant LPF/HPF filter sweep (coefficients updated every 16 samples)
+                smFilterPos += (targetFilterPos - smFilterPos) * GAIN_SMOOTH_COEFF
+                val targetWet = if (abs(smFilterPos) >= FILTER_DEADZONE) 1.0f else 0.0f
+                smFilterWet += (targetWet - smFilterWet) * FILTER_WET_SMOOTH_COEFF
+                if ((i and 15) == 0) {
+                    ch.smoothFilterWet = smFilterWet
+                    sweepActive = ch.updateSweepFilterForPosition(smFilterPos)
+                }
+
+                if (sweepActive || smFilterWet > 1e-4f) {
                     val combinedL = outLowL + outRestL
                     val combinedR = outLowR + outRestR
                     val filtL = sweep.processLeft(combinedL)
                     val filtR = sweep.processRight(combinedR)
-                    // Preserve low/rest ratio safely when filter is active
-                    val lowShare = if (ch.filterPosition > 0.15f) 0.15f else 0.50f
-                    outLowL = filtL * lowShare
-                    outLowR = filtR * lowShare
-                    outRestL = filtL * (1f - lowShare)
-                    outRestR = filtR * (1f - lowShare)
+                    val lowShare = 0.50f - 0.35f * (smFilterPos / 0.15f).coerceIn(0f, 1f)
+                    val wetLowL = filtL * lowShare
+                    val wetLowR = filtR * lowShare
+                    val wetRestL = filtL * (1f - lowShare)
+                    val wetRestR = filtR * (1f - lowShare)
+                    val dry = 1.0f - smFilterWet
+                    outLowL = outLowL * dry + wetLowL * smFilterWet
+                    outLowR = outLowR * dry + wetLowR * smFilterWet
+                    outRestL = outRestL * dry + wetRestL * smFilterWet
+                    outRestR = outRestR * dry + wetRestR * smFilterWet
+                }
+
+                // 5 ms click-free crossfade on seek / scrub / hot-cue / loop wrap
+                if (jumpFadeRem > 0) {
+                    val fadeIn = 1.0f - (jumpFadeRem.toFloat() * invMicroFade)
+                    val fadeOut = 1.0f - fadeIn
+                    outLowL = ch.dcTailLowL * fadeOut + outLowL * fadeIn
+                    outLowR = ch.dcTailLowR * fadeOut + outLowR * fadeIn
+                    outRestL = ch.dcTailRestL * fadeOut + outRestL * fadeIn
+                    outRestR = ch.dcTailRestR * fadeOut + outRestR * fadeIn
+                    jumpFadeRem--
+                }
+
+                // 5 ms micro-fade-in on transport play start
+                if (startFadeRem > 0) {
+                    val env = 1.0f - (startFadeRem.toFloat() * invMicroFade)
+                    outLowL *= env
+                    outLowR *= env
+                    outRestL *= env
+                    outRestR *= env
+                    startFadeRem--
                 }
 
                 dstLowL[i] = outLowL
                 dstLowR[i] = outLowR
                 dstRestL[i] = outRestL
                 dstRestR[i] = outRestR
+                lastLowL = outLowL
+                lastLowR = outLowR
+                lastRestL = outRestL
+                lastRestR = outRestR
 
                 val samplePeak = max(abs(outLowL + outRestL), abs(outLowR + outRestR))
                 if (samplePeak > deckPeak) deckPeak = samplePeak
@@ -2560,10 +2885,21 @@ class SongMixerBetaEngine(
             ch.smoothDrumsGain = smD
             ch.smoothHarmonicsGain = smH
             ch.smoothVocalsGain = smV
+            ch.smoothEqLowGain = smEqL
+            ch.smoothEqMidGain = smEqM
+            ch.smoothEqHighGain = smEqH
+            ch.smoothFilterPos = smFilterPos
+            ch.smoothFilterWet = smFilterWet
             ch.echoWriteIdx = echoIdx
             ch.echoTailEnergy = echoEnergy
             ch.neuralSwapFadeRemaining = swapFadeRem
             ch.lastSampleUsedNeural = prevUsedNeural
+            ch.jumpFadeRemaining = jumpFadeRem
+            ch.playStartFadeRemaining = startFadeRem
+            ch.lastOutLowL = lastLowL
+            ch.lastOutLowR = lastLowR
+            ch.lastOutRestL = lastRestL
+            ch.lastOutRestR = lastRestR
             ch.peakLevel = deckPeak.coerceIn(0f, 1f)
         }
     }
@@ -2587,7 +2923,8 @@ class SongMixerBetaEngine(
                 AudioFormat.CHANNEL_OUT_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(BLOCK_FRAMES * 4)
-            val bufferBytes = max(minBuf, BLOCK_FRAMES * 4 * 4)
+            // ~100 ms stereo 16-bit headroom (or 4x minBufferSize) to eliminate AudioTrack underruns
+            val bufferBytes = max(minBuf * 4, (OUTPUT_SAMPLE_RATE * 4) / 10)
 
             val track = runCatching {
                 AudioTrack.Builder()
@@ -2620,9 +2957,16 @@ class SongMixerBetaEngine(
             isAudioTrackPaused = false
             isThreadRunning.set(true)
             audioThread = Thread({
-                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
                 while (isThreadRunning.get()) {
                     if (!deckA.isPlaying && !deckB.isPlaying) {
+                        // Drain 5 ms pause micro-fade block before pausing AudioTrack so pause never pops
+                        if (deckA.pauseFadeRemaining > 0 || deckB.pauseFadeRemaining > 0) {
+                            mixBlockZeroAlloc(outputPcmBlock, BLOCK_FRAMES)
+                            runCatching {
+                                track.write(outputPcmBlock, 0, BLOCK_FRAMES * 2, AudioTrack.WRITE_BLOCKING)
+                            }
+                        }
                         pauseAudioTrackLocked(track)
                         playbackLock.lock()
                         try {
@@ -2779,6 +3123,7 @@ class SongMixerBetaEngine(
         automixProgress = 0.0f
         automixElapsedMs = 0.0f
         crossfader = 0.0f
+        crossfaderSmoothInitialized = false
         masterPeakLevel = 0.0f
         duckGain = 1.0f
         statusMessage = null
@@ -2809,7 +3154,9 @@ class SongMixerBetaEngine(
         const val CROSSOVER_HIGH_HZ = 3400.0f
         const val ECHO_DELAY_FRAMES = 12_000 // 250 ms at 48 kHz
         const val MUTE_FX_FEEDBACK = 0.42f
-        const val GAIN_SMOOTH_COEFF = 0.006f
+        const val GAIN_SMOOTH_COEFF = 0.0015f // ~13.9 ms one-pole smoother at 48 kHz
+        const val FILTER_WET_SMOOTH_COEFF = 0.0035f // ~6 ms filter bypass crossfade at 48 kHz
+        const val MICRO_FADE_FRAMES = 240 // 5.0 ms anti-pop micro-fade at 48 kHz
         const val NEURAL_SWAP_FADE_FRAMES = 256
         const val ONSET_ENV_HZ = 100
         const val AUTOMIX_OUTRO_TRIGGER_MS = 12_000L

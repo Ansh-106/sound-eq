@@ -4,7 +4,6 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
-import ai.onnxruntime.providers.NNAPIFlags
 import android.app.ActivityManager
 import android.content.Context
 import com.example.data.YouTubeAudioSearchClient
@@ -36,7 +35,6 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.security.MessageDigest
 import java.util.Arrays
-import java.util.EnumSet
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -166,6 +164,20 @@ class NeuralStemSeparator(private val context: Context) {
     internal fun hasActiveTaskForTest(deck: MixerDeckId): Boolean = synchronized(schedulerLock) {
         val idx = deckIndex(deck)
         activeTasks[idx] != null || pendingTasks[idx] != null
+    }
+
+    /**
+     * Immediately prioritizes separating the chunk containing [frameIndex] (and subsequent chunks
+     * ahead of the playhead) when the user seeks, scrubs, or triggers a hot cue on [deck].
+     */
+    fun prioritizePlayheadFrame(deck: MixerDeckId, frameIndex: Int) {
+        val safeFrame = frameIndex.coerceAtLeast(0)
+        synchronized(schedulerLock) {
+            val idx = deckIndex(deck)
+            activeTasks[idx]?.priorityPlayheadFrame = safeFrame
+            pendingTasks[idx]?.priorityPlayheadFrame = safeFrame
+        }
+        schedulerWakeSignal.trySend(Unit)
     }
 
     /**
@@ -430,7 +442,9 @@ class NeuralStemSeparator(private val context: Context) {
         sourcePcmFile: File,
         totalFrames: Int,
         outputCacheDir: File = appContext.cacheDir,
+        initialPlayheadFrame: Int = 0,
         onProgressiveReady: (suspend (readyFrames: Int, vocFile: File, drmFile: File, hrmFile: File) -> Unit)? = null,
+        onChunkRangeReady: ((completedChunkIndex: Int, stepFrames: Int, totalChunks: Int, contiguousReadyFrames: Int) -> Unit)? = null,
         onProgress: (Float) -> Unit
     ): Result<SeparatedStemFiles> = withContext(Dispatchers.IO) {
         if (!sourcePcmFile.exists() || !sourcePcmFile.isFile || totalFrames <= 0) {
@@ -464,8 +478,13 @@ class NeuralStemSeparator(private val context: Context) {
             finalDrm = File(outputCacheDir, "${prefix}_drm.pcm"),
             finalHrm = File(outputCacheDir, "${prefix}_hrm.pcm"),
             onProgressiveReady = onProgressiveReady,
+            onChunkRangeReady = onChunkRangeReady,
             onProgress = onProgress
-        )
+        ).apply {
+            if (initialPlayheadFrame > 0) {
+                priorityPlayheadFrame = initialPlayheadFrame.coerceIn(0, (totalFrames - 1).coerceAtLeast(0))
+            }
+        }
 
         enqueueTaskAndStartWorker(task)
 
@@ -618,13 +637,14 @@ class NeuralStemSeparator(private val context: Context) {
                         ?: ChunkScratchBuffers(
                             dimF = dimF,
                             dimT = dimT,
-                            workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+                            workerCount = 4
                         ).also { scratch = it }
 
                     if (!task.filesInitialized) {
                         task.openFilesAndPreallocate()
                         task.onProgress(0.02f)
                     }
+                    task.ensureChunkGrid(activeScratch.stepSamples)
 
                     val chunkCompletedNormally = processSingleChunkForTask(task, activeScratch, customRunner)
 
@@ -635,7 +655,7 @@ class NeuralStemSeparator(private val context: Context) {
                             inFlightTask = null
                         }
                         cleanupTaskFilesAndFail(task, CancellationException("Deck separation cancelled"))
-                    } else if (!chunkCompletedNormally || task.writtenFrames >= task.totalFrames) {
+                    } else if (!chunkCompletedNormally || task.isAllChunksCompleted()) {
                         task.closeRafsQuietly()
                         task.onProgress(1.0f)
                         synchronized(schedulerLock) {
@@ -714,7 +734,7 @@ class NeuralStemSeparator(private val context: Context) {
         scratch: ChunkScratchBuffers,
         customRunner: ChunkModelRunner?
     ): Boolean {
-        if (task.cancelled.get() || task.writtenFrames >= task.totalFrames) return false
+        if (task.cancelled.get() || task.isAllChunksCompleted()) return false
 
         val dimF = scratch.dimF
         val dimT = scratch.dimT
@@ -724,10 +744,16 @@ class NeuralStemSeparator(private val context: Context) {
         val chunkSamples = scratch.chunkSamples
         val marginSamples = scratch.marginSamples
         val stepSamples = scratch.stepSamples
-        val planeStride = dimF * dimT
 
-        val readStart = (task.chunkStart - marginSamples).coerceAtLeast(0)
-        val validLeadMargin = task.chunkStart - readStart
+        val chunkIdx = task.pickNextChunkIndex()
+        if (chunkIdx < 0) return false
+        val chunkStartFrame = chunkIdx * stepSamples
+        val chunkTargetEnd = min(task.totalFrames, chunkStartFrame + stepSamples)
+        val chunkExpectedWrite = (chunkTargetEnd - chunkStartFrame).coerceAtLeast(0)
+        if (chunkExpectedWrite <= 0) return false
+
+        val readStart = (chunkStartFrame - marginSamples).coerceAtLeast(0)
+        val validLeadMargin = chunkStartFrame - readStart
         val framesToRead = min(chunkSamples, task.totalFrames - readStart)
         if (framesToRead <= 0) return false
 
@@ -747,7 +773,7 @@ class NeuralStemSeparator(private val context: Context) {
             padZero++
         }
 
-        // 1. Parallel Forward STFT across 2-4 Dispatchers.Default workers into [1, 4, dimF, dimT]
+        // 1. Parallel Forward STFT across 4 Dispatchers.Default workers into [1, 4, dimF, dimT]
         buildPaddedSignal(scratch.mixL, framesToRead, pad, scratch.paddedL)
         buildPaddedSignal(scratch.mixR, framesToRead, pad, scratch.paddedR)
         parallelForwardStft(scratch)
@@ -764,8 +790,6 @@ class NeuralStemSeparator(private val context: Context) {
                 dimF = dimF,
                 dimT = dimT
             ) { outFb ->
-                // Note: runBlocking or inline? We want async Dispatchers.Default inside suspend, so copy or run outside?
-                // Even cleaner: copy output or run inverse STFT synchronously when inside callback if small, or capture!
                 scratch.copyOutputFrom(outFb)
             }
             parallelInverseStft(scratch, scratch.copiedOutBuffer!!, framesToRead)
@@ -783,7 +807,7 @@ class NeuralStemSeparator(private val context: Context) {
                             ?: throw IllegalStateException("Unexpected ONNX output tensor type")
                         val fb = outTensor.floatBuffer
                         // Copy tensor float buffer quickly inside inferenceLock so native result closes immediately,
-                        // allowing Inverse STFT to run across Dispatchers.Default workers cleanly outside JNI lock.
+                        // allowing Inverse STFT to run across 4 Dispatchers.Default workers outside JNI lock.
                         scratch.copyOutputFrom(fb)
                     }
                 }
@@ -824,15 +848,9 @@ class NeuralStemSeparator(private val context: Context) {
             outHrmR = scratch.mixR
         )
 
-        // 6. Write interior step region directly at frame byte offset in pre-allocated files
-        val remainingGlobal = task.totalFrames - task.writtenFrames
+        // 6. Write interior step region directly at this chunk's exact frame byte offset
         val availableValid = (framesToRead - validLeadMargin).coerceAtLeast(0)
-        val stepTarget = if (task.writtenFrames + stepSamples >= task.totalFrames) {
-            remainingGlobal
-        } else {
-            min(stepSamples, remainingGlobal)
-        }
-        val writeCount = min(stepTarget, availableValid)
+        val writeCount = min(chunkExpectedWrite, availableValid)
         if (writeCount <= 0) return false
 
         val rafVoc = task.rafVoc ?: return false
@@ -843,7 +861,7 @@ class NeuralStemSeparator(private val context: Context) {
             rafVoc = rafVoc,
             rafDrm = rafDrm,
             rafHrm = rafHrm,
-            byteOffset = task.writtenFrames.toLong() * 4L,
+            byteOffset = chunkStartFrame.toLong() * 4L,
             vocL = scratch.vocL,
             vocR = scratch.vocR,
             drmL = scratch.drmL,
@@ -857,19 +875,19 @@ class NeuralStemSeparator(private val context: Context) {
             bufHrm = scratch.outHrmBytes
         )
 
-        task.writtenFrames += writeCount
-        task.chunkStart += writeCount
-        task.chunksCompleted++
+        task.markChunkCompleted(chunkIdx, writeCount)
 
         if (!task.cancelled.get()) {
+            // Activate progressive NEURAL playback after just 1 chunk (~5.4 seconds)
             if (!task.progressiveActivated &&
-                ((task.chunksCompleted >= 2 && task.writtenFrames >= task.activationThresholdFrames) ||
-                    task.writtenFrames >= task.totalFrames)
+                (task.chunksCompleted >= 1 || task.writtenFrames >= task.totalFrames)
             ) {
                 task.progressiveActivated = true
-                task.onProgressiveReady?.invoke(task.writtenFrames, task.finalVoc, task.finalDrm, task.finalHrm)
+                task.onProgressiveReady?.invoke(task.contiguousReadyFrames, task.finalVoc, task.finalDrm, task.finalHrm)
+                task.onChunkRangeReady?.invoke(chunkIdx, stepSamples, task.totalChunks, task.contiguousReadyFrames)
             } else if (task.progressiveActivated) {
-                task.onProgressiveReady?.invoke(task.writtenFrames, task.finalVoc, task.finalDrm, task.finalHrm)
+                task.onProgressiveReady?.invoke(task.contiguousReadyFrames, task.finalVoc, task.finalDrm, task.finalHrm)
+                task.onChunkRangeReady?.invoke(chunkIdx, stepSamples, task.totalChunks, task.contiguousReadyFrames)
             }
 
             val progress = (task.writtenFrames.toFloat() / task.totalFrames.toFloat()).coerceIn(0f, 0.99f)
@@ -1081,42 +1099,26 @@ class NeuralStemSeparator(private val context: Context) {
                 val availMb = (availMemBytes / (1024L * 1024L)).coerceAtLeast(0L)
                 throw IllegalStateException("Low device RAM ($availMb MB free) — skipping ONNX")
             }
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
             var session: OrtSession? = null
             try {
                 val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
 
-                // Tier 1: Android NNAPI (FP16 NPU/GPU, only if supported)
+                // Tier 1: Pure ARM NEON XNNPACK (4..6 threads, pre-packed weights, zero NNAPI NPU<->CPU hops)
                 session = buildBaseSessionOptions(threads).use { opts ->
-                    var nnapiEnabled = false
+                    var xnnpackEnabled = false
                     runCatching {
-                        opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
-                        nnapiEnabled = true
+                        opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                        xnnpackEnabled = true
                     }
-                    if (nnapiEnabled) {
+                    if (xnnpackEnabled) {
                         runCatching { env.createSession(modelFile.absolutePath, opts) }.getOrNull()
                     } else {
                         null
                     }
                 }
 
-                // Tier 2: ARM NEON XNNPACK execution provider with pre-packed weights + multi-thread intra-op
-                if (session == null) {
-                    session = buildBaseSessionOptions(threads).use { opts ->
-                        var xnnpackEnabled = false
-                        runCatching {
-                            opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                            xnnpackEnabled = true
-                        }
-                        if (xnnpackEnabled) {
-                            runCatching { env.createSession(modelFile.absolutePath, opts) }.getOrNull()
-                        } else {
-                            null
-                        }
-                    }
-                }
-
-                // Tier 3: Standard CPU fallback with pre-packed weights + 2..4 threads
+                // Tier 2: Standard CPU fallback with pre-packed weights + 4..6 intra-op threads
                 if (session == null) {
                     session = buildBaseSessionOptions(threads).use { opts ->
                         env.createSession(modelFile.absolutePath, opts)
@@ -1176,7 +1178,7 @@ class NeuralStemSeparator(private val context: Context) {
         val hop = MDX_HOP_SIZE
         val nFft = MDX_N_FFT
         val chunkSamples = dimT * hop
-        val marginSamples = 4 * hop
+        val marginSamples = 2 * hop // 2048 samples (~42.7 ms overlap margin)
         val stepSamples = (chunkSamples - 2 * marginSamples).coerceAtLeast(hop * 16)
 
         val stftWorkers = Array(workerCount.coerceIn(1, 4)) { StftWorkerScratch() }
@@ -1241,6 +1243,7 @@ class NeuralStemSeparator(private val context: Context) {
         val finalDrm: File,
         val finalHrm: File,
         val onProgressiveReady: (suspend (readyFrames: Int, vocFile: File, drmFile: File, hrmFile: File) -> Unit)?,
+        val onChunkRangeReady: ((completedChunkIndex: Int, stepFrames: Int, totalChunks: Int, contiguousReadyFrames: Int) -> Unit)?,
         val onProgress: (Float) -> Unit
     ) {
         val cancelled = AtomicBoolean(false)
@@ -1254,11 +1257,56 @@ class NeuralStemSeparator(private val context: Context) {
         var rafHrm: RandomAccessFile? = null
         var filesInitialized: Boolean = false
 
+        var chunkStepSamples: Int = 0
+        var totalChunks: Int = 0
+        var chunkDone: BooleanArray = BooleanArray(0)
         var writtenFrames: Int = 0
-        var chunkStart: Int = 0
+        var contiguousReadyFrames: Int = 0
         var chunksCompleted: Int = 0
         var progressiveActivated: Boolean = false
-        val activationThresholdFrames: Int = min(totalFrames, SongMixerBetaEngine.OUTPUT_SAMPLE_RATE * 10)
+        @Volatile var priorityPlayheadFrame: Int = -1
+        val activationThresholdFrames: Int = min(totalFrames, SongMixerBetaEngine.OUTPUT_SAMPLE_RATE * 5)
+
+        fun ensureChunkGrid(stepSamples: Int) {
+            if (totalChunks > 0 && chunkStepSamples == stepSamples) return
+            chunkStepSamples = stepSamples.coerceAtLeast(1)
+            totalChunks = ((totalFrames + chunkStepSamples - 1) / chunkStepSamples).coerceAtLeast(1)
+            chunkDone = BooleanArray(totalChunks)
+        }
+
+        fun pickNextChunkIndex(): Int {
+            if (totalChunks <= 0) return -1
+            val prioFrame = priorityPlayheadFrame
+            if (prioFrame >= 0) {
+                val startChunk = (prioFrame / chunkStepSamples).coerceIn(0, totalChunks - 1)
+                var c = startChunk
+                while (c < totalChunks) {
+                    if (!chunkDone[c]) return c
+                    c++
+                }
+            }
+            var c = 0
+            while (c < totalChunks) {
+                if (!chunkDone[c]) return c
+                c++
+            }
+            return -1
+        }
+
+        fun markChunkCompleted(chunkIdx: Int, writeCount: Int) {
+            if (chunkIdx in chunkDone.indices && !chunkDone[chunkIdx]) {
+                chunkDone[chunkIdx] = true
+                chunksCompleted++
+                writtenFrames = (writtenFrames + writeCount).coerceAtMost(totalFrames)
+                var contig = 0
+                while (contig < totalChunks && chunkDone[contig]) {
+                    contig++
+                }
+                contiguousReadyFrames = min(totalFrames, contig * chunkStepSamples)
+            }
+        }
+
+        fun isAllChunksCompleted(): Boolean = totalChunks > 0 && chunksCompleted >= totalChunks
 
         fun openFilesAndPreallocate() {
             if (filesInitialized) return
@@ -1303,7 +1351,7 @@ class NeuralStemSeparator(private val context: Context) {
         fun toProgressState(): DeckChunkProgressState = DeckChunkProgressState(
             deck = deck,
             totalFrames = totalFrames,
-            readyNeuralFrames = if (progressiveActivated) writtenFrames else 0,
+            readyNeuralFrames = if (progressiveActivated) max(contiguousReadyFrames, writtenFrames) else 0,
             chunksCompleted = chunksCompleted,
             neuralActive = progressiveActivated
         )
@@ -1425,29 +1473,36 @@ class NeuralStemSeparator(private val context: Context) {
     internal class MixedRadix7680Fft {
         private val gRe = FloatArray(MDX_N_FFT)
         private val gIm = FloatArray(MDX_N_FFT)
+        // Reusable 15-element per-worker scratch for Good-Thomas 3x5 PFA (0 per-call allocation)
+        private val tRe = FloatArray(RADIX_15)
+        private val tIm = FloatArray(RADIX_15)
 
         fun forwardInPlace(re: FloatArray, im: FloatArray) {
-            // 1. 15-pt DFT along q for each p, followed by twiddle multiply exp(-2pi i * p * kq / 7680)
+            // 1. Fast Good-Thomas 3x5 Prime-Factor 15-pt DFT along q for each p,
+            //    followed by twiddle multiply exp(-2pi i * p * kq / 7680).
+            //    Input map:  q = (5*q1 + 3*q2) mod 15   (q1 in 0..2, q2 in 0..4)
+            //    Output map: k = (10*k1 + 6*k2) mod 15  (k1 in 0..2, k2 in 0..4)
+            //    Zero inter-stage twiddles between radix-3 and radix-5!
             for (p in 0 until RADIX_512) {
-                for (kq in 0 until RADIX_15) {
-                    var sumRe = 0.0f
-                    var sumIm = 0.0f
-                    val dftRow = kq * RADIX_15
-                    for (q in 0 until RADIX_15) {
-                        val inIdx = q * RADIX_512 + p
-                        val xRe = re[inIdx]
-                        val xIm = im[inIdx]
-                        val c = dft15Cos[dftRow + q]
-                        val s = dft15Sin[dftRow + q]
-                        sumRe += xRe * c - xIm * s
-                        sumIm += xRe * s + xIm * c
-                    }
-                    val gIdx = kq * RADIX_512 + p
-                    val wC = twCos[gIdx]
-                    val wS = twSin[gIdx]
-                    gRe[gIdx] = sumRe * wC - sumIm * wS
-                    gIm[gIdx] = sumRe * wS + sumIm * wC
-                }
+                // Stage 1A: Five unrolled 3-point DFTs (for q2 = 0..4)
+                // q2 = 0: q = (0, 5, 10) -> store t[0..2] at (k1 * 5 + 0)
+                runDft3Pfa(re, im, p, 0, 5, 10, 0)
+                // q2 = 1: q = (3, 8, 13) -> store at (k1 * 5 + 1)
+                runDft3Pfa(re, im, p, 3, 8, 13, 1)
+                // q2 = 2: q = (6, 11, 1) -> store at (k1 * 5 + 2)
+                runDft3Pfa(re, im, p, 6, 11, 1, 2)
+                // q2 = 3: q = (9, 14, 4) -> store at (k1 * 5 + 3)
+                runDft3Pfa(re, im, p, 9, 14, 4, 3)
+                // q2 = 4: q = (12, 2, 7) -> store at (k1 * 5 + 4)
+                runDft3Pfa(re, im, p, 12, 2, 7, 4)
+
+                // Stage 1B: Three unrolled 5-point DFTs (for k1 = 0..2) + 7680-pt twiddle store
+                // k1 = 0: k = (0, 6, 12, 3, 9)
+                runDft5PfaAndTwiddle(p, 0, 0, 6, 12, 3, 9)
+                // k1 = 1: k = (10, 1, 7, 13, 4)
+                runDft5PfaAndTwiddle(p, 5, 10, 1, 7, 13, 4)
+                // k1 = 2: k = (5, 11, 2, 8, 14)
+                runDft5PfaAndTwiddle(p, 10, 5, 11, 2, 8, 14)
             }
 
             // 2. 512-pt Radix-2 FFT along p for each kq slice
@@ -1464,6 +1519,100 @@ class NeuralStemSeparator(private val context: Context) {
                     im[outBase + kq] = gIm[gIdx]
                 }
             }
+        }
+
+        private fun runDft3Pfa(
+            re: FloatArray,
+            im: FloatArray,
+            p: Int,
+            qA: Int,
+            qB: Int,
+            qC: Int,
+            q2Col: Int
+        ) {
+            val i0 = qA * RADIX_512 + p
+            val i1 = qB * RADIX_512 + p
+            val i2 = qC * RADIX_512 + p
+            val x0r = re[i0]
+            val x0i = im[i0]
+            val x1r = re[i1]
+            val x1i = im[i1]
+            val x2r = re[i2]
+            val x2i = im[i2]
+
+            val sr = x1r + x2r
+            val si = x1i + x2i
+            val dr = x1r - x2r
+            val di = x1i - x2i
+
+            val halfSr = x0r - 0.5f * sr
+            val halfSi = x0i - 0.5f * si
+            val c3Di = SIN_2PI_3 * di
+            val c3Dr = SIN_2PI_3 * dr
+
+            tRe[q2Col] = x0r + sr
+            tIm[q2Col] = x0i + si
+            tRe[5 + q2Col] = halfSr + c3Di
+            tIm[5 + q2Col] = halfSi - c3Dr
+            tRe[10 + q2Col] = halfSr - c3Di
+            tIm[10 + q2Col] = halfSi + c3Dr
+        }
+
+        private fun runDft5PfaAndTwiddle(
+            p: Int,
+            rowBase: Int,
+            k0: Int,
+            k1: Int,
+            k2: Int,
+            k3: Int,
+            k4: Int
+        ) {
+            val z0r = tRe[rowBase]
+            val z0i = tIm[rowBase]
+            val z1r = tRe[rowBase + 1]
+            val z1i = tIm[rowBase + 1]
+            val z2r = tRe[rowBase + 2]
+            val z2i = tIm[rowBase + 2]
+            val z3r = tRe[rowBase + 3]
+            val z3i = tIm[rowBase + 3]
+            val z4r = tRe[rowBase + 4]
+            val z4i = tIm[rowBase + 4]
+
+            val a1r = z1r + z4r
+            val a1i = z1i + z4i
+            val b1r = z1r - z4r
+            val b1i = z1i - z4i
+
+            val a2r = z2r + z3r
+            val a2i = z2i + z3i
+            val b2r = z2r - z3r
+            val b2i = z2i - z3i
+
+            // k_5 = 0
+            storeTwiddled(k0 * RADIX_512 + p, z0r + a1r + a2r, z0i + a1i + a2i)
+
+            // k_5 = 1 & 4
+            val m1r = z0r + COS_2PI_5 * a1r + COS_4PI_5 * a2r
+            val m1i = z0i + COS_2PI_5 * a1i + COS_4PI_5 * a2i
+            val n1r = SIN_2PI_5 * b1i + SIN_4PI_5 * b2i
+            val n1i = SIN_2PI_5 * b1r + SIN_4PI_5 * b2r
+            storeTwiddled(k1 * RADIX_512 + p, m1r + n1r, m1i - n1i)
+            storeTwiddled(k4 * RADIX_512 + p, m1r - n1r, m1i + n1i)
+
+            // k_5 = 2 & 3
+            val m2r = z0r + COS_4PI_5 * a1r + COS_2PI_5 * a2r
+            val m2i = z0i + COS_4PI_5 * a1i + COS_2PI_5 * a2i
+            val n2r = SIN_4PI_5 * b1i - SIN_2PI_5 * b2i
+            val n2i = SIN_4PI_5 * b1r - SIN_2PI_5 * b2r
+            storeTwiddled(k2 * RADIX_512 + p, m2r + n2r, m2i - n2i)
+            storeTwiddled(k3 * RADIX_512 + p, m2r - n2r, m2i + n2i)
+        }
+
+        private fun storeTwiddled(gIdx: Int, yRe: Float, yIm: Float) {
+            val wC = twCos[gIdx]
+            val wS = twSin[gIdx]
+            gRe[gIdx] = yRe * wC - yIm * wS
+            gIm[gIdx] = yRe * wS + yIm * wC
         }
 
         fun inverseInPlace(re: FloatArray, im: FloatArray) {
@@ -1524,6 +1673,11 @@ class NeuralStemSeparator(private val context: Context) {
             private const val RADIX_512 = 512
             private const val RADIX_15 = 15
             private const val INV_MDX_N_FFT = 1.0f / MDX_N_FFT.toFloat()
+            private const val SIN_2PI_3 = 0.8660254037844386f
+            private const val COS_2PI_5 = 0.30901699437494745f
+            private const val SIN_2PI_5 = 0.9510565162951535f
+            private const val COS_4PI_5 = -0.8090169943749474f
+            private const val SIN_4PI_5 = 0.5877852522924731f
 
             private val bitRev512 = IntArray(RADIX_512).also { arr ->
                 for (i in 0 until RADIX_512) {
@@ -1546,22 +1700,6 @@ class NeuralStemSeparator(private val context: Context) {
                 val step512 = (2.0 * PI) / RADIX_512.toDouble()
                 for (m in 0 until RADIX_512 / 2) {
                     arr[m] = (-sin(step512 * m.toDouble())).toFloat()
-                }
-            }
-            private val dft15Cos = FloatArray(RADIX_15 * RADIX_15).also { arr ->
-                val step15 = (2.0 * PI) / RADIX_15.toDouble()
-                for (kq in 0 until RADIX_15) {
-                    for (q in 0 until RADIX_15) {
-                        arr[kq * RADIX_15 + q] = cos(step15 * (kq * q).toDouble()).toFloat()
-                    }
-                }
-            }
-            private val dft15Sin = FloatArray(RADIX_15 * RADIX_15).also { arr ->
-                val step15 = (2.0 * PI) / RADIX_15.toDouble()
-                for (kq in 0 until RADIX_15) {
-                    for (q in 0 until RADIX_15) {
-                        arr[kq * RADIX_15 + q] = (-sin(step15 * (kq * q).toDouble())).toFloat()
-                    }
                 }
             }
             private val twCos = FloatArray(MDX_N_FFT).also { arr ->
@@ -1802,9 +1940,9 @@ class NeuralStemSeparator(private val context: Context) {
         val neuralActive: Boolean
     ) {
         val activationThresholdFrames: Int
-            get() = min(totalFrames, SongMixerBetaEngine.OUTPUT_SAMPLE_RATE * 10)
+            get() = min(totalFrames, SongMixerBetaEngine.OUTPUT_SAMPLE_RATE * 5)
 
         val belowNeuralThreshold: Boolean
-            get() = !neuralActive && readyNeuralFrames < activationThresholdFrames
+            get() = !neuralActive && chunksCompleted < 1 && readyNeuralFrames < activationThresholdFrames
     }
 }

@@ -217,10 +217,117 @@ object StudioEqPipeline {
 
     private val dspSyncLock = Any()
 
+    const val PROFILE_UPDATE_THROTTLE_WIRED_MS = 35L
+    const val PROFILE_UPDATE_THROTTLE_BT_MS = 100L
+
+    private data class PendingProfileDispatch(
+        val profile: DeviceProfile,
+        val effectiveTarget: AudioTarget,
+        val bypass: Boolean,
+        val clippingGuard: Boolean,
+        val loudnessMatchedBypass: Boolean,
+        val audioSessionId: Int,
+        val masterX: Float,
+        val masterY: Float,
+        val lockedNodes: Set<String>
+    )
+
+    private val profileFlushExecutor: java.util.concurrent.ScheduledExecutorService by lazy {
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "StudioEqProfileFlush").apply { isDaemon = true }
+        }
+    }
+
+    @Volatile
+    var lastProfileDispatchUptimeMs: Long = 0L
+        private set
+
+    @Volatile
+    var profileUpdatesCoalescedCount: Long = 0L
+        private set
+
+    @Volatile
+    var profileUpdatesDispatchedCount: Long = 0L
+        private set
+
+    private var pendingProfileDispatch: PendingProfileDispatch? = null
+    private var pendingFlushFuture: java.util.concurrent.ScheduledFuture<*>? = null
+    private var lastProfBypass: Boolean? = null
+    private var lastProfTarget: AudioTarget? = null
+    private var lastProfSessionId: Int = Int.MIN_VALUE
+    private var lastProfAiEnabled: Boolean? = null
+    private var lastProfIsCar: Boolean? = null
+    private var lastProfDeviceName: String? = null
+    private var lastProfProfileName: String? = null
+    private var lastProfMasterDsp: MasterDspMode? = null
+    private var lastProfBetaDsp: com.example.model.BetaDspMode? = null
+    private var lastProfSpatialMode: SpatialRenderMode? = null
+    private var lastProfSepEnabled: Boolean? = null
+    private var lastProfSepMode: SoundSeparationMode? = null
+    private var lastProfClippingGuard: Boolean? = null
+    private var lastProfLoudnessMatched: Boolean? = null
+    private var lastProfMasterX: Float = Float.NaN
+    private var lastProfMasterY: Float = Float.NaN
+
+    fun resetProfileUpdateThrottleForTest() {
+        synchronized(dspSyncLock) {
+            pendingFlushFuture?.cancel(false)
+            pendingFlushFuture = null
+            pendingProfileDispatch = null
+            lastProfileDispatchUptimeMs = 0L
+            profileUpdatesCoalescedCount = 0L
+            profileUpdatesDispatchedCount = 0L
+            lastProfBypass = null
+            lastProfTarget = null
+            lastProfSessionId = Int.MIN_VALUE
+            lastProfAiEnabled = null
+            lastProfIsCar = null
+            lastProfDeviceName = null
+            lastProfProfileName = null
+            lastProfMasterDsp = null
+            lastProfBetaDsp = null
+            lastProfSpatialMode = null
+            lastProfSepEnabled = null
+            lastProfSepMode = null
+            lastProfClippingGuard = null
+            lastProfLoudnessMatched = null
+            lastProfMasterX = Float.NaN
+            lastProfMasterY = Float.NaN
+        }
+    }
+
+    /** Flushes any coalesced trailing slider update immediately (used by trailing timer and deterministic tests). */
+    fun flushPendingProfileUpdateForTest(nowUptimeMs: Long = safeUptimeMillis()): Boolean {
+        synchronized(dspSyncLock) {
+            val pending = pendingProfileDispatch ?: return false
+            pendingFlushFuture?.cancel(false)
+            pendingFlushFuture = null
+            pendingProfileDispatch = null
+            executeSynchronizedProfileUpdateLocked(
+                profile = pending.profile,
+                effectiveTarget = pending.effectiveTarget,
+                bypass = pending.bypass,
+                clippingGuard = pending.clippingGuard,
+                loudnessMatchedBypass = pending.loudnessMatchedBypass,
+                audioSessionId = pending.audioSessionId,
+                masterX = pending.masterX,
+                masterY = pending.masterY,
+                lockedNodes = pending.lockedNodes,
+                nowUptimeMs = nowUptimeMs
+            )
+            return true
+        }
+    }
+
     /**
      * Single synchronized Layer-3 DSP dispatch path for full profile updates.
      * Prevents `applyProfile(...)` and the 12.5 Hz `[FLOW]` motion loop from competing
      * or overwriting each other's independent Left/Right Post-EQ state.
+     *
+     * Coalesces rapid continuous slider drags to max ~28 Hz (`35 ms`) on wired/speaker
+     * and 10 Hz (`100 ms`) on Bluetooth with a trailing flush so final slider values are
+     * never lost, while ALWAYS dispatching bypass toggles and discrete/structural changes
+     * immediately.
      */
     fun dispatchSynchronizedProfileUpdate(
         profile: DeviceProfile,
@@ -231,45 +338,157 @@ object StudioEqPipeline {
         audioSessionId: Int,
         masterX: Float,
         masterY: Float,
-        lockedNodes: Set<String>
-    ) {
+        lockedNodes: Set<String>,
+        nowUptimeMs: Long = safeUptimeMillis(),
+        forceImmediate: Boolean = false
+    ): Boolean {
         synchronized(dspSyncLock) {
-            val dsp = StudioAudioRuntime.hardwareDsp
             val liveDev = StudioAudioRuntime.liveOutputDevice.value
             val normDevName = com.example.dsp.DeviceMediaAgent.normalizeDeviceKey(liveDev.deviceName)
             val isCar = _snapshot.value.deviceCategory100M == DeviceCategory100M.CAR_AUDIO ||
                 (!com.example.dsp.DeviceMediaAgent.hasSpeakerPriorityToken(normDevName) &&
                     com.example.dsp.DeviceMediaAgent.hasExplicitCarAudioToken(normDevName, liveDev.bluetoothDeviceClass))
-            dsp.isCarAudioRoute = isCar
-
             val aiEnabled = _snapshot.value.aiAccessEnabled && StudioAudioRuntime.aiAccessEnabled
-            if (aiEnabled && !bypass && profile.soundSeparationEnabled &&
-                StudioAudioRuntime.instrumentDecoder.dominantInstrumentConfidence <
-                com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE
-            ) {
-                StudioAudioRuntime.instrumentDecoder.applyGenreFallbackWhenSilentZeroAlloc(
-                    soundSeparationMode = profile.effectiveSoundSeparationMode,
-                    masterX = masterX,
-                    masterY = masterY
-                )
+            val isBluetooth = (effectiveTarget == AudioTarget.BLUETOOTH) ||
+                (effectiveTarget == AudioTarget.AUTO &&
+                    (StudioAudioRuntime.isBluetoothOutputActive() || StudioAudioRuntime.isBluetoothOutputKind(_snapshot.value.outputKind)))
+            val minIntervalMs = if (isBluetooth) PROFILE_UPDATE_THROTTLE_BT_MS else PROFILE_UPDATE_THROTTLE_WIRED_MS
+
+            val masterJump = if (lastProfMasterX.isNaN() || lastProfMasterY.isNaN()) {
+                true
+            } else {
+                kotlin.math.hypot(masterX - lastProfMasterX, masterY - lastProfMasterY) >= 0.15f
             }
-            dsp.updateDecodedInstrumentWeightsZeroAlloc(
-                decoder = StudioAudioRuntime.instrumentDecoder,
-                aiAccessEnabled = aiEnabled,
-                soundSeparationEnabled = profile.soundSeparationEnabled && !bypass
-            )
-            dsp.applyProfile(
+            val structuralChanged = (lastProfileDispatchUptimeMs == 0L) ||
+                (lastProfBypass != bypass) ||
+                (lastProfTarget != effectiveTarget) ||
+                (lastProfSessionId != audioSessionId) ||
+                (lastProfAiEnabled != aiEnabled) ||
+                (lastProfIsCar != isCar) ||
+                (lastProfDeviceName != liveDev.deviceName) ||
+                (lastProfProfileName != profile.profileName) ||
+                (lastProfMasterDsp != profile.masterDsp) ||
+                (lastProfBetaDsp != profile.betaDsp) ||
+                (lastProfSpatialMode != profile.spatialMode) ||
+                (lastProfSepEnabled != profile.soundSeparationEnabled) ||
+                (lastProfSepMode != profile.effectiveSoundSeparationMode) ||
+                (lastProfClippingGuard != clippingGuard) ||
+                (lastProfLoudnessMatched != loudnessMatchedBypass) ||
+                masterJump
+
+            val elapsedMs = nowUptimeMs - lastProfileDispatchUptimeMs
+            if (!forceImmediate && !structuralChanged && elapsedMs in 0L until minIntervalMs) {
+                pendingProfileDispatch = PendingProfileDispatch(
+                    profile = profile,
+                    effectiveTarget = effectiveTarget,
+                    bypass = bypass,
+                    clippingGuard = clippingGuard,
+                    loudnessMatchedBypass = loudnessMatchedBypass,
+                    audioSessionId = audioSessionId,
+                    masterX = masterX,
+                    masterY = masterY,
+                    lockedNodes = lockedNodes
+                )
+                profileUpdatesCoalescedCount++
+                val existing = pendingFlushFuture
+                if (existing == null || existing.isDone || existing.isCancelled) {
+                    val delayMs = (minIntervalMs - elapsedMs).coerceAtLeast(1L)
+                    pendingFlushFuture = runCatching {
+                        profileFlushExecutor.schedule(
+                            { flushPendingProfileUpdateForTest() },
+                            delayMs,
+                            java.util.concurrent.TimeUnit.MILLISECONDS
+                        )
+                    }.getOrNull()
+                }
+                return false
+            }
+
+            pendingFlushFuture?.cancel(false)
+            pendingFlushFuture = null
+            pendingProfileDispatch = null
+            executeSynchronizedProfileUpdateLocked(
                 profile = profile,
                 effectiveTarget = effectiveTarget,
                 bypass = bypass,
                 clippingGuard = clippingGuard,
                 loudnessMatchedBypass = loudnessMatchedBypass,
                 audioSessionId = audioSessionId,
-                masterXOverride = masterX,
-                masterYOverride = masterY,
-                lockedNodes = lockedNodes
+                masterX = masterX,
+                masterY = masterY,
+                lockedNodes = lockedNodes,
+                nowUptimeMs = nowUptimeMs
+            )
+            return true
+        }
+    }
+
+    private fun executeSynchronizedProfileUpdateLocked(
+        profile: DeviceProfile,
+        effectiveTarget: AudioTarget,
+        bypass: Boolean,
+        clippingGuard: Boolean,
+        loudnessMatchedBypass: Boolean,
+        audioSessionId: Int,
+        masterX: Float,
+        masterY: Float,
+        lockedNodes: Set<String>,
+        nowUptimeMs: Long
+    ) {
+        val dsp = StudioAudioRuntime.hardwareDsp
+        val liveDev = StudioAudioRuntime.liveOutputDevice.value
+        val normDevName = com.example.dsp.DeviceMediaAgent.normalizeDeviceKey(liveDev.deviceName)
+        val isCar = _snapshot.value.deviceCategory100M == DeviceCategory100M.CAR_AUDIO ||
+            (!com.example.dsp.DeviceMediaAgent.hasSpeakerPriorityToken(normDevName) &&
+                com.example.dsp.DeviceMediaAgent.hasExplicitCarAudioToken(normDevName, liveDev.bluetoothDeviceClass))
+        dsp.isCarAudioRoute = isCar
+
+        val aiEnabled = _snapshot.value.aiAccessEnabled && StudioAudioRuntime.aiAccessEnabled
+        if (aiEnabled && !bypass && profile.soundSeparationEnabled &&
+            StudioAudioRuntime.instrumentDecoder.dominantInstrumentConfidence <
+            com.example.dsp.InstrumentPositionDecoder.CONFIDENCE_GATE
+        ) {
+            StudioAudioRuntime.instrumentDecoder.applyGenreFallbackWhenSilentZeroAlloc(
+                soundSeparationMode = profile.effectiveSoundSeparationMode,
+                masterX = masterX,
+                masterY = masterY
             )
         }
+        dsp.updateDecodedInstrumentWeightsZeroAlloc(
+            decoder = StudioAudioRuntime.instrumentDecoder,
+            aiAccessEnabled = aiEnabled,
+            soundSeparationEnabled = profile.soundSeparationEnabled && !bypass
+        )
+        dsp.applyProfile(
+            profile = profile,
+            effectiveTarget = effectiveTarget,
+            bypass = bypass,
+            clippingGuard = clippingGuard,
+            loudnessMatchedBypass = loudnessMatchedBypass,
+            audioSessionId = audioSessionId,
+            masterXOverride = masterX,
+            masterYOverride = masterY,
+            lockedNodes = lockedNodes
+        )
+
+        lastProfileDispatchUptimeMs = nowUptimeMs
+        profileUpdatesDispatchedCount++
+        lastProfBypass = bypass
+        lastProfTarget = effectiveTarget
+        lastProfSessionId = audioSessionId
+        lastProfAiEnabled = aiEnabled
+        lastProfIsCar = isCar
+        lastProfDeviceName = liveDev.deviceName
+        lastProfProfileName = profile.profileName
+        lastProfMasterDsp = profile.masterDsp
+        lastProfBetaDsp = profile.betaDsp
+        lastProfSpatialMode = profile.spatialMode
+        lastProfSepEnabled = profile.soundSeparationEnabled
+        lastProfSepMode = profile.effectiveSoundSeparationMode
+        lastProfClippingGuard = clippingGuard
+        lastProfLoudnessMatched = loudnessMatchedBypass
+        lastProfMasterX = masterX
+        lastProfMasterY = masterY
     }
 
     const val BLUETOOTH_FLOW_TICK_INTERVAL_MS = 220L

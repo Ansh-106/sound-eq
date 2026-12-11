@@ -37,6 +37,8 @@ import com.example.model.AudioTarget
 import com.example.model.MasterOrbitMode
 import com.example.model.SpeakerCoordinate
 import com.example.model.SpeakerNode
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * Universal Multi-Brand Core Audio Foreground Service (API 23 -> 37+).
@@ -74,9 +76,30 @@ class StudioAudioService : Service() {
     private var spatializerStateListener: Any? = null
     private var audioPlaybackCallback: Any? = null
 
+    private val dolbyExecutorLock = Any()
+    private var dolbyRefreshExecutor: ExecutorService? = null
+
+    private fun dispatchDolbyAtmosRefreshAsync() {
+        val executor = synchronized(dolbyExecutorLock) {
+            val existing = dolbyRefreshExecutor
+            if (existing != null && !existing.isShutdown) {
+                existing
+            } else {
+                Executors.newSingleThreadExecutor { runnable ->
+                    Thread(runnable, "StudioEqDolbyRefresh").apply { isDaemon = true }
+                }.also { dolbyRefreshExecutor = it }
+            }
+        }
+        runCatching {
+            executor.execute {
+                runCatching { StudioAudioRuntime.refreshDolbyAtmosState(applicationContext) }
+            }
+        }
+    }
+
     private val dolbySettingsObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
-            StudioAudioRuntime.refreshDolbyAtmosState(applicationContext)
+            dispatchDolbyAtmosRefreshAsync()
         }
     }
 
@@ -341,6 +364,10 @@ class StudioAudioService : Service() {
         telemetryMonitor?.stopAndRelease()
         telemetryMonitor = null
         unregisterSystemCallbacks()
+        synchronized(dolbyExecutorLock) {
+            runCatching { dolbyRefreshExecutor?.shutdownNow() }
+            dolbyRefreshExecutor = null
+        }
         StudioAudioRuntime.updateServiceRunning(false)
         StudioAudioRuntime.clearLiveMeters()
         if (!StudioAudioRuntime.isUiForeground.value) {
@@ -486,11 +513,11 @@ class StudioAudioService : Service() {
                 if (sp != null) {
                     val listener = object : Spatializer.OnSpatializerStateChangedListener {
                         override fun onSpatializerEnabledChanged(spat: Spatializer, enabled: Boolean) {
-                            StudioAudioRuntime.refreshDolbyAtmosState(applicationContext)
+                            dispatchDolbyAtmosRefreshAsync()
                         }
 
                         override fun onSpatializerAvailableChanged(spat: Spatializer, available: Boolean) {
-                            StudioAudioRuntime.refreshDolbyAtmosState(applicationContext)
+                            dispatchDolbyAtmosRefreshAsync()
                         }
                     }
                     sp.addOnSpatializerStateChangedListener({ r -> mainHandler.post(r) }, listener)

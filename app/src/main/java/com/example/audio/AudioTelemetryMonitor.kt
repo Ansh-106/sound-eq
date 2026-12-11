@@ -71,6 +71,9 @@ class AudioTelemetryMonitor(private val context: Context) {
         attachedSessionId = if (running) sessionId else -1
     }
 
+    @androidx.annotation.VisibleForTesting
+    internal fun lastSpectralCentroidHzForTest(): Float = lastSpectralCentroidHz
+
     private fun safeUptimeMillis(): Long = try {
         android.os.SystemClock.uptimeMillis()
     } catch (_: Throwable) {
@@ -318,7 +321,11 @@ class AudioTelemetryMonitor(private val context: Context) {
             var totalMagSum = 0f
             var maxBandEnergy = 0.05f
             var minBandEnergy = 2.2f
-            val sampleRateHz = if (samplingRate > 1000) samplingRate / 1000f else 48_000f
+            val sampleRateHz = when {
+                samplingRate > 200_000 -> samplingRate / 1000f
+                samplingRate in 8_000..192_000 -> samplingRate.toFloat()
+                else -> 48_000f
+            }
             val hzPerBin = (sampleRateHz / fft.size.coerceAtLeast(2).toFloat()).coerceIn(10f, 500f)
             val maxUpper = min(half - 1, 220)
             for (band in 0 until 7) {

@@ -325,14 +325,14 @@ class PahariMusicManifold100M(private val bankDir: File) : Closeable {
             PahariSubGenre.BANSURI_FOLK_INSTRUMENTAL -> 1.24f
         }
 
-        val spatialWidth = if (dolbySynergyActive) rawWidth.coerceAtMost(1.08f) else rawWidth
+        val spatialWidth = if (dolbySynergyActive) HardwareDspController.remapDolbyWidth(rawWidth) else rawWidth
         val spatialDepth = when (subGenre) {
             PahariSubGenre.BANSURI_FOLK_INSTRUMENTAL -> 0.56f
             PahariSubGenre.MODERN_PAHADI_TRAP -> 0.50f
             else -> 0.44f
         }
-        val spatialRoom = if (dolbySynergyActive) rawRoom.coerceAtMost(0.12f) else rawRoom
-        val msImagerWidth = if (dolbySynergyActive) rawMsWidth.coerceAtMost(1.08f) else rawMsWidth
+        val spatialRoom = if (dolbySynergyActive) HardwareDspController.remapDolbyRoom(rawRoom) else rawRoom
+        val msImagerWidth = if (dolbySynergyActive) HardwareDspController.remapDolbyWidth(rawMsWidth) else rawMsWidth
 
         val vocalCenterFocus = when (subGenre) {
             PahariSubGenre.PAHARI_MUJRA_BALLAD -> 0.88f
