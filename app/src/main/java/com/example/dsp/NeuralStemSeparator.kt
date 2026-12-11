@@ -10,9 +10,15 @@ import android.content.Context
 import com.example.data.YouTubeAudioSearchClient
 import com.example.model.MixerDeckId
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -29,9 +35,12 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.security.MessageDigest
+import java.util.Arrays
 import java.util.EnumSet
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -72,6 +81,8 @@ class NeuralStemSeparator(private val context: Context) {
 
     private val appContext = context.applicationContext
     private val sessionLock = Any()
+    private val inferenceLock = ReentrantLock()
+    private val pendingCloseAfterChunk = AtomicBoolean(false)
 
     @Volatile
     private var ortEnv: OrtEnvironment? = null
@@ -90,6 +101,33 @@ class NeuralStemSeparator(private val context: Context) {
 
     @Volatile
     private var createdHttpClient: OkHttpClient? = null
+
+    // --- Shared Chunk-Level Round-Robin Scheduler State ---
+    private val schedulerLock = Any()
+    private val schedulerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val schedulerWakeSignal = Channel<Unit>(Channel.CONFLATED)
+    private var schedulerWorkerJob: Job? = null
+    private val activeTasks = arrayOfNulls<DeckSeparationTask>(2)
+    private val pendingTasks = arrayOfNulls<DeckSeparationTask>(2)
+    private var inFlightTask: DeckSeparationTask? = null
+    private var lastExecutedDeck: MixerDeckId? = null
+
+    internal fun interface ChunkModelRunner {
+        fun inferChunk(
+            deck: MixerDeckId,
+            modelFile: File,
+            inputBuffer: FloatBuffer,
+            dimF: Int,
+            dimT: Int,
+            onOutputFloatBuffer: (FloatBuffer) -> Unit
+        )
+    }
+
+    @Volatile
+    internal var testChunkRunner: ChunkModelRunner? = null
+
+    @Volatile
+    internal var testSkipModelValidation: Boolean = false
 
     private fun getOrCreateModelHttpClient(): OkHttpClient =
         createdHttpClient ?: synchronized(sessionLock) {
@@ -117,6 +155,17 @@ class NeuralStemSeparator(private val context: Context) {
 
     fun hasActiveNativeSession(): Boolean = synchronized(sessionLock) {
         ortSession != null || ortEnv != null
+    }
+
+    internal fun hasActiveOrPendingTasks(): Boolean = synchronized(schedulerLock) {
+        activeTasks[0] != null || activeTasks[1] != null ||
+            pendingTasks[0] != null || pendingTasks[1] != null ||
+            inFlightTask != null
+    }
+
+    internal fun hasActiveTaskForTest(deck: MixerDeckId): Boolean = synchronized(schedulerLock) {
+        val idx = deckIndex(deck)
+        activeTasks[idx] != null || pendingTasks[idx] != null
     }
 
     /**
@@ -164,9 +213,73 @@ class NeuralStemSeparator(private val context: Context) {
 
     /**
      * Closes and nullifies `OrtSession` and `OrtEnvironment` native handles immediately to reclaim
-     * all ONNX Runtime native arenas on exit or memory pressure.
+     * all ONNX Runtime native arenas on exit or memory pressure. Cancels any queued separation tasks
+     * without blocking the calling thread if an inference call is currently in flight.
      */
     fun closeNativeHandles() {
+        val toCleanup = mutableListOf<DeckSeparationTask>()
+        synchronized(schedulerLock) {
+            for (i in 0..1) {
+                activeTasks[i]?.let { t ->
+                    t.cancelled.set(true)
+                    if (inFlightTask !== t) {
+                        activeTasks[i] = null
+                        toCleanup.add(t)
+                    }
+                }
+                pendingTasks[i]?.let { t ->
+                    t.cancelled.set(true)
+                    pendingTasks[i] = null
+                    toCleanup.add(t)
+                }
+            }
+            pendingCloseAfterChunk.set(true)
+        }
+        for (t in toCleanup) {
+            cleanupTaskFilesAndFail(t, CancellationException("Neural separator closed"))
+        }
+        schedulerWakeSignal.trySend(Unit)
+
+        if (inferenceLock.tryLock()) {
+            try {
+                closeOrtObjectsLocked()
+                pendingCloseAfterChunk.set(false)
+            } finally {
+                inferenceLock.unlock()
+            }
+        } else {
+            shutdownHttpClientOnly()
+        }
+    }
+
+    private fun closeNativeHandlesIfIdle() {
+        if (hasActiveOrPendingTasks()) return
+        if (inferenceLock.tryLock()) {
+            try {
+                if (!hasActiveOrPendingTasks()) {
+                    closeOrtObjectsLocked()
+                    pendingCloseAfterChunk.set(false)
+                }
+            } finally {
+                inferenceLock.unlock()
+            }
+        }
+    }
+
+    private fun shutdownHttpClientOnly() {
+        val clientToClose: OkHttpClient?
+        synchronized(sessionLock) {
+            clientToClose = createdHttpClient
+            createdHttpClient = null
+        }
+        if (clientToClose != null) {
+            runCatching { clientToClose.dispatcher.cancelAll() }
+            runCatching { clientToClose.connectionPool.evictAll() }
+            runCatching { clientToClose.dispatcher.executorService.shutdownNow() }
+        }
+    }
+
+    private fun closeOrtObjectsLocked() {
         val clientToClose: OkHttpClient?
         synchronized(sessionLock) {
             runCatching { ortSession?.close() }
@@ -302,15 +415,15 @@ class NeuralStemSeparator(private val context: Context) {
     }
 
     /**
-     * Runs chunked ONNX MDX-Net vocal extraction + residual instrumental Drum/Harmonic decomposition
-     * on [sourcePcmFile] (48 kHz stereo 16-bit interleaved PCM of length [totalFrames] frames),
-     * pre-allocates the 3 stem PCM files (`deck_a_voc.pcm`, `deck_a_drm.pcm`, `deck_a_hrm.pcm`
-     * or `deck_b_*`) at `totalFrames * 4` bytes, and writes each separated chunk directly to its
-     * file offset as soon as it completes.
+     * Submits [sourcePcmFile] for chunk-level round-robin ONNX MDX-Net vocal extraction + residual
+     * instrumental Drum/Harmonic decomposition into `deck_a_*.pcm` or `deck_b_*.pcm`.
      *
-     * Calls [onProgressiveReady] as soon as the first ~10 seconds (`min(totalFrames, 48000 * 10)`)
-     * are written and after every subsequent chunk so `NEURAL` mode activates immediately while
-     * remaining chunks finish in the background. Peak RAM remains strictly <= 1 GB.
+     * Both decks share ONE `OrtSession` and ONE worker loop on [Dispatchers.IO], processing
+     * 1 chunk at a time:
+     * - If one deck already has `NEURAL` active and the other is still below its 10-second
+     *   `NEURAL` activation threshold, the waiting deck's startup chunks are prioritized.
+     * - Otherwise both decks alternate 1 chunk each (`DECK_A` -> `DECK_B` -> `DECK_A`...).
+     * - Native `OrtSession` & `OrtEnvironment` handles auto-release only when both decks finish.
      */
     suspend fun separatePcmFileToStems(
         deck: MixerDeckId,
@@ -324,334 +437,640 @@ class NeuralStemSeparator(private val context: Context) {
             return@withContext Result.failure(IllegalArgumentException("Source deck PCM file is missing or empty"))
         }
         val modelFile = getModelFile()
-        if (!modelFile.exists() || modelFile.length() < MIN_VALID_MODEL_BYTES) {
+        if (!testSkipModelValidation && (!modelFile.exists() || modelFile.length() < MIN_VALID_MODEL_BYTES)) {
             return@withContext Result.failure(IllegalStateException("Neural AI model not downloaded"))
         }
         if (!outputCacheDir.exists()) outputCacheDir.mkdirs()
 
-        val prefix = if (deck == MixerDeckId.DECK_A) "deck_a" else "deck_b"
-        val finalVoc = File(outputCacheDir, "${prefix}_voc.pcm")
-        val finalDrm = File(outputCacheDir, "${prefix}_drm.pcm")
-        val finalHrm = File(outputCacheDir, "${prefix}_hrm.pcm")
-        runCatching { if (finalVoc.exists()) finalVoc.delete() }
-        runCatching { if (finalDrm.exists()) finalDrm.delete() }
-        runCatching { if (finalHrm.exists()) finalHrm.delete() }
-
-        val totalBytes = totalFrames.toLong() * 4L
-
-        try {
+        if (testChunkRunner == null) {
             val (availMemBytes, isLowMem) = getMemoryAvailability()
             if (isLowMem || availMemBytes < MIN_REQUIRED_AVAIL_RAM_BYTES) {
-                closeNativeHandles()
+                closeNativeHandlesIfIdle()
                 val availMb = (availMemBytes / (1024L * 1024L)).coerceAtLeast(0L)
                 return@withContext Result.failure(
                     IllegalStateException("Low device RAM ($availMb MB free) — using STFT stems")
                 )
             }
+        }
 
-            val session = try {
-                ensureSessionLocked(modelFile)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                closeNativeHandles()
-                return@withContext Result.failure(
-                    IllegalStateException("ONNX init failed (${t::class.java.simpleName}) — using STFT stems", t)
-                )
+        val prefix = if (deck == MixerDeckId.DECK_A) "deck_a" else "deck_b"
+        val task = DeckSeparationTask(
+            deck = deck,
+            sourcePcmFile = sourcePcmFile,
+            modelFile = modelFile,
+            totalFrames = totalFrames,
+            outputCacheDir = outputCacheDir,
+            finalVoc = File(outputCacheDir, "${prefix}_voc.pcm"),
+            finalDrm = File(outputCacheDir, "${prefix}_drm.pcm"),
+            finalHrm = File(outputCacheDir, "${prefix}_hrm.pcm"),
+            onProgressiveReady = onProgressiveReady,
+            onProgress = onProgress
+        )
+
+        enqueueTaskAndStartWorker(task)
+
+        try {
+            task.deferred.await()
+        } catch (ce: CancellationException) {
+            cancelSpecificTask(task, ce)
+            throw ce
+        }
+    }
+
+    private fun deckIndex(deck: MixerDeckId): Int = if (deck == MixerDeckId.DECK_A) 0 else 1
+
+    private fun enqueueTaskAndStartWorker(task: DeckSeparationTask) {
+        val idx = deckIndex(task.deck)
+        var oldToCleanup: DeckSeparationTask? = null
+        synchronized(schedulerLock) {
+            pendingCloseAfterChunk.set(false)
+            // Cancel any prior pending task for this deck immediately
+            pendingTasks[idx]?.let { oldPending ->
+                oldPending.cancelled.set(true)
+                pendingTasks[idx] = null
+                oldToCleanup = oldPending
             }
-            val env = synchronized(sessionLock) { ortEnv }
-                ?: return@withContext Result.failure(IllegalStateException("OrtEnvironment unavailable"))
-
-            val dimF = cachedDimF.coerceIn(1024, MDX_HALF_BINS)
-            val dimT = cachedDimT.coerceIn(64, 512)
-            val hop = MDX_HOP_SIZE
-            val nFft = MDX_N_FFT
-            val pad = nFft / 2
-
-            // Centered dimT STFT frames span (dimT - 1) * hop samples; plus 1 hop for trailing frame = dimT * hop
-            val chunkSamples = dimT * hop
-            val marginSamples = 4 * hop // 4096 samples (~85 ms) overlap-crossfade margin per side
-            val stepSamples = (chunkSamples - 2 * marginSamples).coerceAtLeast(hop * 16)
-
-            // Pre-allocated single-chunk sequential FFT scratch arrays (reused across every chunk)
-            val fft = MixedRadix7680Fft()
-            val fftReL = FloatArray(nFft)
-            val fftImL = FloatArray(nFft)
-            val fftReR = FloatArray(nFft)
-            val fftImR = FloatArray(nFft)
-
-            val mdxWindow = FloatArray(nFft).also { win ->
-                val twoPiOverN = (2.0 * PI) / nFft.toDouble()
-                for (n in 0 until nFft) {
-                    win[n] = (0.5 * (1.0 - cos(twoPiOverN * n.toDouble()))).toFloat()
+            val currentActive = activeTasks[idx]
+            if (currentActive == null) {
+                activeTasks[idx] = task
+            } else {
+                currentActive.cancelled.set(true)
+                if (inFlightTask === currentActive) {
+                    // Worker will retire & delete old files right after current chunk, then promote pendingTasks[idx]
+                    pendingTasks[idx] = task
+                } else {
+                    activeTasks[idx] = task
+                    oldToCleanup = currentActive
                 }
             }
-            val windowSq = FloatArray(nFft) { i -> mdxWindow[i] * mdxWindow[i] }
+            if (schedulerWorkerJob?.isActive != true) {
+                schedulerWorkerJob = schedulerScope.launch {
+                    runRoundRobinWorkerLoop()
+                }
+            }
+        }
+        oldToCleanup?.let { cleanupTaskFilesAndFail(it, CancellationException("Replaced by newer deck task")) }
+        schedulerWakeSignal.trySend(Unit)
+    }
 
-            // Minimal chunk buffers: mixL/mixR are reused in-place for instL/instR and then hrmL/hrmR
-            val mixL = FloatArray(chunkSamples)
-            val mixR = FloatArray(chunkSamples)
-            val vocL = FloatArray(chunkSamples)
-            val vocR = FloatArray(chunkSamples)
-            val drmL = FloatArray(chunkSamples)
-            val drmR = FloatArray(chunkSamples)
-            val olaNorm = FloatArray(chunkSamples)
+    private fun cancelSpecificTask(task: DeckSeparationTask, cause: CancellationException) {
+        task.cancelled.set(true)
+        val idx = deckIndex(task.deck)
+        var cleanupNow = false
+        synchronized(schedulerLock) {
+            if (pendingTasks[idx] === task) {
+                pendingTasks[idx] = null
+                cleanupNow = true
+            } else if (activeTasks[idx] === task && inFlightTask !== task) {
+                activeTasks[idx] = null
+                pendingTasks[idx]?.let { next ->
+                    activeTasks[idx] = next
+                    pendingTasks[idx] = null
+                }
+                cleanupNow = true
+            }
+        }
+        if (cleanupNow) {
+            cleanupTaskFilesAndFail(task, cause)
+        } else {
+            // In-flight chunk will observe task.cancelled == true immediately after completing,
+            // clean up files, and release deferred. Still cancel deferred so await() exits promptly.
+            task.deferred.cancel(cause)
+        }
+        schedulerWakeSignal.trySend(Unit)
+    }
 
-            val paddedL = FloatArray(chunkSamples + nFft)
-            val paddedR = FloatArray(chunkSamples + nFft)
+    private fun cleanupTaskFilesAndFail(task: DeckSeparationTask, failure: Throwable) {
+        task.closeRafsQuietly()
+        runCatching { if (task.finalVoc.exists()) task.finalVoc.delete() }
+        runCatching { if (task.finalDrm.exists()) task.finalDrm.delete() }
+        runCatching { if (task.finalHrm.exists()) task.finalHrm.delete() }
+        if (task.completed.compareAndSet(false, true)) {
+            if (failure is CancellationException) {
+                task.deferred.cancel(failure)
+            } else {
+                task.deferred.complete(Result.failure(failure))
+            }
+        }
+    }
 
-            val tensorElementCount = 4 * dimF * dimT
-            val inputDirectBuffer = ByteBuffer.allocateDirect(tensorElementCount * 4)
-                .order(ByteOrder.nativeOrder())
-                .asFloatBuffer()
-            val inputShape = longArrayOf(1L, 4L, dimF.toLong(), dimT.toLong())
-            val planeStride = dimF * dimT
+    private fun promotePendingTasksLocked() {
+        for (i in 0..1) {
+            if (activeTasks[i] == null && pendingTasks[i] != null) {
+                activeTasks[i] = pendingTasks[i]
+                pendingTasks[i] = null
+            }
+        }
+    }
 
-            // Reusable write byte buffers (32 KB each)
-            val ioBufSize = 32 * 1024
-            val readByteBuf = ByteArray(ioBufSize)
-            val outVocBytes = ByteArray(ioBufSize)
-            val outDrmBytes = ByteArray(ioBufSize)
-            val outHrmBytes = ByteArray(ioBufSize)
+    private fun selectNextTaskLocked(): DeckSeparationTask? {
+        promotePendingTasksLocked()
+        val taskA = activeTasks[0]?.takeUnless { it.cancelled.get() }
+        val taskB = activeTasks[1]?.takeUnless { it.cancelled.get() }
+        val pickedDeck = selectNextDeckRoundRobin(
+            taskA = taskA?.toProgressState(),
+            taskB = taskB?.toProgressState(),
+            lastExecutedDeck = lastExecutedDeck
+        ) ?: return null
+        return if (pickedDeck == MixerDeckId.DECK_A) taskA else taskB
+    }
 
-            // Instrumental -> DRM + HRM splitter (reused across chunks)
-            val instSplitter = InstrumentalSplitter(SongMixerBetaEngine.OUTPUT_SAMPLE_RATE)
-            val activationThresholdFrames = min(totalFrames, SongMixerBetaEngine.OUTPUT_SAMPLE_RATE * 10)
+    private suspend fun runRoundRobinWorkerLoop() {
+        var scratch: ChunkScratchBuffers? = null
+        try {
+            while (true) {
+                val task: DeckSeparationTask? = synchronized(schedulerLock) {
+                    // Clean up any cancelled non-in-flight tasks
+                    for (i in 0..1) {
+                        val t = activeTasks[i]
+                        if (t != null && t.cancelled.get()) {
+                            activeTasks[i] = null
+                            cleanupTaskFilesAndFail(t, CancellationException("Deck separation cancelled"))
+                        }
+                    }
+                    val next = selectNextTaskLocked()
+                    inFlightTask = next
+                    if (next != null) {
+                        lastExecutedDeck = next.deck
+                    }
+                    next
+                }
 
-            onProgress(0.02f)
+                if (task == null) {
+                    // Exit worker cleanly when no work remains so scratch buffers & native handles release
+                    break
+                }
 
-            RandomAccessFile(sourcePcmFile, "r").use { raf ->
-                RandomAccessFile(finalVoc, "rw").use { rafVoc ->
-                    RandomAccessFile(finalDrm, "rw").use { rafDrm ->
-                        RandomAccessFile(finalHrm, "rw").use { rafHrm ->
-                            // Pre-allocate full stem files up front so SongMixerBetaEngine can mmap once
-                            rafVoc.setLength(totalBytes)
-                            rafDrm.setLength(totalBytes)
-                            rafHrm.setLength(totalBytes)
+                try {
+                    val customRunner = testChunkRunner
+                    if (customRunner == null) {
+                        val (availMemBytes, isLowMem) = getMemoryAvailability()
+                        if (isLowMem || availMemBytes < MIN_REQUIRED_AVAIL_RAM_BYTES) {
+                            val availMb = (availMemBytes / (1024L * 1024L)).coerceAtLeast(0L)
+                            throw IllegalStateException("Low device RAM ($availMb MB free) — using STFT stems")
+                        }
+                        ensureSessionLocked(task.modelFile)
+                    }
 
-                            var writtenFrames = 0
-                            var chunkStart = 0
-                            var chunksCompleted = 0
-                            var progressiveActivated = false
+                    val dimF = cachedDimF.coerceIn(1024, MDX_HALF_BINS)
+                    val dimT = cachedDimT.coerceIn(64, 512)
+                    val activeScratch = scratch?.takeIf { it.dimF == dimF && it.dimT == dimT }
+                        ?: ChunkScratchBuffers(
+                            dimF = dimF,
+                            dimT = dimT,
+                            workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+                        ).also { scratch = it }
 
-                            while (writtenFrames < totalFrames) {
-                                currentCoroutineContext().ensureActive()
+                    if (!task.filesInitialized) {
+                        task.openFilesAndPreallocate()
+                        task.onProgress(0.02f)
+                    }
 
-                                val readStart = (chunkStart - marginSamples).coerceAtLeast(0)
-                                val validLeadMargin = chunkStart - readStart
-                                val framesToRead = min(chunkSamples, totalFrames - readStart)
+                    val chunkCompletedNormally = processSingleChunkForTask(task, activeScratch, customRunner)
 
-                                readPcmChunkLocked(
-                                    raf = raf,
-                                    startFrame = readStart,
-                                    frameCount = framesToRead,
-                                    dstL = mixL,
-                                    dstR = mixR,
-                                    byteScratch = readByteBuf
+                    if (task.cancelled.get() || pendingCloseAfterChunk.get()) {
+                        synchronized(schedulerLock) {
+                            val idx = deckIndex(task.deck)
+                            if (activeTasks[idx] === task) activeTasks[idx] = null
+                            inFlightTask = null
+                        }
+                        cleanupTaskFilesAndFail(task, CancellationException("Deck separation cancelled"))
+                    } else if (!chunkCompletedNormally || task.writtenFrames >= task.totalFrames) {
+                        task.closeRafsQuietly()
+                        task.onProgress(1.0f)
+                        synchronized(schedulerLock) {
+                            val idx = deckIndex(task.deck)
+                            if (activeTasks[idx] === task) activeTasks[idx] = null
+                            inFlightTask = null
+                        }
+                        if (task.completed.compareAndSet(false, true)) {
+                            task.deferred.complete(
+                                Result.success(
+                                    SeparatedStemFiles(
+                                        vocalsFile = task.finalVoc,
+                                        drumsFile = task.finalDrm,
+                                        harmonicsFile = task.finalHrm,
+                                        totalFrames = task.totalFrames,
+                                        usedNeuralOnnx = true
+                                    )
                                 )
-                                for (i in framesToRead until chunkSamples) {
-                                    mixL[i] = 0f
-                                    mixR[i] = 0f
-                                }
-
-                                // 1. Sequential Forward STFT into [1, 4, dimF, dimT] FloatBuffer
-                                buildPaddedSignal(mixL, framesToRead, pad, paddedL)
-                                buildPaddedSignal(mixR, framesToRead, pad, paddedR)
-
-                                for (t in 0 until dimT) {
-                                    val frameBase = t * hop
-                                    for (n in 0 until nFft) {
-                                        val w = mdxWindow[n]
-                                        fftReL[n] = paddedL[frameBase + n] * w
-                                        fftImL[n] = 0f
-                                        fftReR[n] = paddedR[frameBase + n] * w
-                                        fftImR[n] = 0f
-                                    }
-                                    fft.forwardInPlace(fftReL, fftImL)
-                                    fft.forwardInPlace(fftReR, fftImR)
-
-                                    for (f in 0 until dimF) {
-                                        val idx0 = f * dimT + t
-                                        inputDirectBuffer.put(idx0, fftReL[f])
-                                        inputDirectBuffer.put(planeStride + idx0, fftImL[f])
-                                        inputDirectBuffer.put(2 * planeStride + idx0, fftReR[f])
-                                        inputDirectBuffer.put(3 * planeStride + idx0, fftImR[f])
-                                    }
-                                }
-
-                                // 2. Run ONNX MDX-Net inference on this single chunk & close native tensors immediately
-                                inputDirectBuffer.rewind()
-                                try {
-                                    OnnxTensor.createTensor(env, inputDirectBuffer, inputShape).use { inTensor ->
-                                        val inputs = mapOf(cachedInputName to inTensor)
-                                        session.run(inputs).use { result ->
-                                            val outTensor = result[0] as? OnnxTensor
-                                                ?: throw IllegalStateException("Unexpected ONNX output tensor type")
-                                            val fb = outTensor.floatBuffer
-
-                                            // 3. Sequential Inverse STFT + COLA synthesis normalization
-                                            for (i in 0 until framesToRead) {
-                                                vocL[i] = 0f
-                                                vocR[i] = 0f
-                                                olaNorm[i] = 0f
-                                            }
-
-                                            for (t in 0 until dimT) {
-                                                for (k in 0 until nFft) {
-                                                    fftReL[k] = 0f
-                                                    fftImL[k] = 0f
-                                                    fftReR[k] = 0f
-                                                    fftImR[k] = 0f
-                                                }
-                                                for (f in 0 until dimF) {
-                                                    val idx0 = f * dimT + t
-                                                    val lr = sanitizeFinite(fb.get(idx0))
-                                                    val li = sanitizeFinite(fb.get(planeStride + idx0))
-                                                    val rr = sanitizeFinite(fb.get(2 * planeStride + idx0))
-                                                    val ri = sanitizeFinite(fb.get(3 * planeStride + idx0))
-                                                    fftReL[f] = lr
-                                                    fftImL[f] = li
-                                                    fftReR[f] = rr
-                                                    fftImR[f] = ri
-                                                    if (f in 1 until MDX_HALF_BINS - 1) {
-                                                        val conj = nFft - f
-                                                        fftReL[conj] = lr
-                                                        fftImL[conj] = -li
-                                                        fftReR[conj] = rr
-                                                        fftImR[conj] = -ri
-                                                    }
-                                                }
-                                                fft.inverseInPlace(fftReL, fftImL)
-                                                fft.inverseInPlace(fftReR, fftImR)
-
-                                                val outStart = t * hop - pad
-                                                for (n in 0 until nFft) {
-                                                    val dst = outStart + n
-                                                    if (dst in 0 until framesToRead) {
-                                                        val w = mdxWindow[n]
-                                                        vocL[dst] += fftReL[n] * w
-                                                        vocR[dst] += fftReR[n] * w
-                                                        olaNorm[dst] += windowSq[n]
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } catch (ce: CancellationException) {
-                                    throw ce
-                                } catch (t: Throwable) {
-                                    closeNativeHandles()
-                                    throw IllegalStateException("ONNX inference failed (${t::class.java.simpleName})", t)
-                                }
-
-                                // 4. Normalize vocal stem & overwrite mixL/mixR in-place with inst = mix - vocals
-                                for (i in 0 until framesToRead) {
-                                    val norm = olaNorm[i]
-                                    val vL = if (norm > 1e-6f) (vocL[i] / norm).coerceIn(-1.2f, 1.2f) else 0f
-                                    val vR = if (norm > 1e-6f) (vocR[i] / norm).coerceIn(-1.2f, 1.2f) else 0f
-                                    vocL[i] = vL
-                                    vocR[i] = vR
-                                    mixL[i] = (mixL[i] - vL).coerceIn(-1.2f, 1.2f)
-                                    mixR[i] = (mixR[i] - vR).coerceIn(-1.2f, 1.2f)
-                                }
-
-                                // 5. Split vocal-free instrumental (mixL/mixR) into drmL/drmR and in-place hrm (mixL/mixR)
-                                instSplitter.splitChunk(
-                                    instL = mixL,
-                                    instR = mixR,
-                                    frameCount = framesToRead,
-                                    outDrmL = drmL,
-                                    outDrmR = drmR,
-                                    outHrmL = mixL,
-                                    outHrmR = mixR
-                                )
-
-                                // 6. Write interior step region directly at frame byte offset in pre-allocated files
-                                val remainingGlobal = totalFrames - writtenFrames
-                                val availableValid = (framesToRead - validLeadMargin).coerceAtLeast(0)
-                                val stepTarget = if (writtenFrames + stepSamples >= totalFrames) {
-                                    remainingGlobal
-                                } else {
-                                    min(stepSamples, remainingGlobal)
-                                }
-                                val writeCount = min(stepTarget, availableValid)
-                                if (writeCount <= 0) break
-
-                                writeStemChunkAtOffset(
-                                    rafVoc = rafVoc,
-                                    rafDrm = rafDrm,
-                                    rafHrm = rafHrm,
-                                    byteOffset = writtenFrames.toLong() * 4L,
-                                    vocL = vocL,
-                                    vocR = vocR,
-                                    drmL = drmL,
-                                    drmR = drmR,
-                                    hrmL = mixL,
-                                    hrmR = mixR,
-                                    offset = validLeadMargin,
-                                    count = writeCount,
-                                    bufVoc = outVocBytes,
-                                    bufDrm = outDrmBytes,
-                                    bufHrm = outHrmBytes
-                                )
-
-                                writtenFrames += writeCount
-                                chunkStart += writeCount
-                                chunksCompleted++
-
-                                if (!progressiveActivated &&
-                                    ((chunksCompleted >= 2 && writtenFrames >= activationThresholdFrames) || writtenFrames >= totalFrames)
-                                ) {
-                                    progressiveActivated = true
-                                    onProgressiveReady?.invoke(writtenFrames, finalVoc, finalDrm, finalHrm)
-                                } else if (progressiveActivated) {
-                                    onProgressiveReady?.invoke(writtenFrames, finalVoc, finalDrm, finalHrm)
-                                }
-
-                                val progress = (writtenFrames.toFloat() / totalFrames.toFloat()).coerceIn(0f, 0.99f)
-                                onProgress(progress)
-                            }
+                            )
+                        }
+                    } else {
+                        synchronized(schedulerLock) {
+                            inFlightTask = null
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    synchronized(schedulerLock) {
+                        val idx = deckIndex(task.deck)
+                        if (activeTasks[idx] === task) activeTasks[idx] = null
+                        inFlightTask = null
+                    }
+                    cleanupTaskFilesAndFail(task, ce)
+                } catch (t: Throwable) {
+                    synchronized(schedulerLock) {
+                        val idx = deckIndex(task.deck)
+                        if (activeTasks[idx] === task) activeTasks[idx] = null
+                        inFlightTask = null
+                    }
+                    cleanupTaskFilesAndFail(task, t)
+                } finally {
+                    if (pendingCloseAfterChunk.get()) {
+                        inferenceLock.lock()
+                        try {
+                            closeOrtObjectsLocked()
+                            pendingCloseAfterChunk.set(false)
+                        } finally {
+                            inferenceLock.unlock()
                         }
                     }
                 }
             }
-
-            onProgress(1.0f)
-
-            Result.success(
-                SeparatedStemFiles(
-                    vocalsFile = finalVoc,
-                    drumsFile = finalDrm,
-                    harmonicsFile = finalHrm,
-                    totalFrames = totalFrames,
-                    usedNeuralOnnx = true
-                )
-            )
-        } catch (ce: CancellationException) {
-            runCatching { finalVoc.delete() }
-            runCatching { finalDrm.delete() }
-            runCatching { finalHrm.delete() }
-            throw ce
-        } catch (t: Throwable) {
-            runCatching { finalVoc.delete() }
-            runCatching { finalDrm.delete() }
-            runCatching { finalHrm.delete() }
-            Result.failure(t)
         } finally {
-            // Auto-release ONNX native handles immediately after separation finishes, fails, or cancels
-            closeNativeHandles()
+            synchronized(schedulerLock) {
+                inFlightTask = null
+                if (!hasActiveOrPendingTasks()) {
+                    schedulerWorkerJob = null
+                }
+            }
+            scratch = null
+            if (!hasActiveOrPendingTasks()) {
+                inferenceLock.lock()
+                try {
+                    if (!hasActiveOrPendingTasks()) {
+                        closeOrtObjectsLocked()
+                        pendingCloseAfterChunk.set(false)
+                    }
+                } finally {
+                    inferenceLock.unlock()
+                }
+            }
         }
     }
 
-    private fun buildBaseSessionOptions(): OrtSession.SessionOptions =
+    private suspend fun processSingleChunkForTask(
+        task: DeckSeparationTask,
+        scratch: ChunkScratchBuffers,
+        customRunner: ChunkModelRunner?
+    ): Boolean {
+        if (task.cancelled.get() || task.writtenFrames >= task.totalFrames) return false
+
+        val dimF = scratch.dimF
+        val dimT = scratch.dimT
+        val hop = MDX_HOP_SIZE
+        val nFft = MDX_N_FFT
+        val pad = nFft / 2
+        val chunkSamples = scratch.chunkSamples
+        val marginSamples = scratch.marginSamples
+        val stepSamples = scratch.stepSamples
+        val planeStride = dimF * dimT
+
+        val readStart = (task.chunkStart - marginSamples).coerceAtLeast(0)
+        val validLeadMargin = task.chunkStart - readStart
+        val framesToRead = min(chunkSamples, task.totalFrames - readStart)
+        if (framesToRead <= 0) return false
+
+        val rafSrc = task.rafSrc ?: return false
+        readPcmChunkLocked(
+            raf = rafSrc,
+            startFrame = readStart,
+            frameCount = framesToRead,
+            dstL = scratch.mixL,
+            dstR = scratch.mixR,
+            byteScratch = scratch.readByteBuf
+        )
+        var padZero = framesToRead
+        while (padZero < chunkSamples) {
+            scratch.mixL[padZero] = 0f
+            scratch.mixR[padZero] = 0f
+            padZero++
+        }
+
+        // 1. Parallel Forward STFT across 2-4 Dispatchers.Default workers into [1, 4, dimF, dimT]
+        buildPaddedSignal(scratch.mixL, framesToRead, pad, scratch.paddedL)
+        buildPaddedSignal(scratch.mixR, framesToRead, pad, scratch.paddedR)
+        parallelForwardStft(scratch)
+
+        if (task.cancelled.get()) return false
+
+        // 2. Run ONNX MDX-Net inference on this single chunk under inferenceLock + parallel Inverse STFT
+        scratch.inputDirectBuffer.rewind()
+        if (customRunner != null) {
+            customRunner.inferChunk(
+                deck = task.deck,
+                modelFile = task.modelFile,
+                inputBuffer = scratch.inputDirectBuffer,
+                dimF = dimF,
+                dimT = dimT
+            ) { outFb ->
+                // Note: runBlocking or inline? We want async Dispatchers.Default inside suspend, so copy or run outside?
+                // Even cleaner: copy output or run inverse STFT synchronously when inside callback if small, or capture!
+                scratch.copyOutputFrom(outFb)
+            }
+            parallelInverseStft(scratch, scratch.copiedOutBuffer!!, framesToRead)
+        } else {
+            inferenceLock.lock()
+            try {
+                if (task.cancelled.get() || pendingCloseAfterChunk.get()) return false
+                val session = ensureSessionLocked(task.modelFile)
+                val env = synchronized(sessionLock) { ortEnv }
+                    ?: throw IllegalStateException("OrtEnvironment unavailable")
+                OnnxTensor.createTensor(env, scratch.inputDirectBuffer, scratch.inputShape).use { inTensor ->
+                    val inputs = mapOf(cachedInputName to inTensor)
+                    session.run(inputs).use { result ->
+                        val outTensor = result[0] as? OnnxTensor
+                            ?: throw IllegalStateException("Unexpected ONNX output tensor type")
+                        val fb = outTensor.floatBuffer
+                        // Copy tensor float buffer quickly inside inferenceLock so native result closes immediately,
+                        // allowing Inverse STFT to run across Dispatchers.Default workers cleanly outside JNI lock.
+                        scratch.copyOutputFrom(fb)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                pendingCloseAfterChunk.set(true)
+                throw IllegalStateException("ONNX inference failed (${t::class.java.simpleName})", t)
+            } finally {
+                inferenceLock.unlock()
+            }
+            parallelInverseStft(scratch, scratch.copiedOutBuffer!!, framesToRead)
+        }
+
+        if (task.cancelled.get()) return false
+
+        // 4. Normalize vocal stem & overwrite mixL/mixR in-place with inst = mix - vocals
+        var i = 0
+        while (i < framesToRead) {
+            val norm = scratch.olaNorm[i]
+            val vL = if (norm > 1e-6f) (scratch.vocL[i] / norm).coerceIn(-1.2f, 1.2f) else 0f
+            val vR = if (norm > 1e-6f) (scratch.vocR[i] / norm).coerceIn(-1.2f, 1.2f) else 0f
+            scratch.vocL[i] = vL
+            scratch.vocR[i] = vR
+            scratch.mixL[i] = (scratch.mixL[i] - vL).coerceIn(-1.2f, 1.2f)
+            scratch.mixR[i] = (scratch.mixR[i] - vR).coerceIn(-1.2f, 1.2f)
+            i++
+        }
+
+        // 5. Split vocal-free instrumental into drmL/drmR and in-place hrm (mixL/mixR)
+        task.instSplitter.splitChunk(
+            instL = scratch.mixL,
+            instR = scratch.mixR,
+            frameCount = framesToRead,
+            outDrmL = scratch.drmL,
+            outDrmR = scratch.drmR,
+            outHrmL = scratch.mixL,
+            outHrmR = scratch.mixR
+        )
+
+        // 6. Write interior step region directly at frame byte offset in pre-allocated files
+        val remainingGlobal = task.totalFrames - task.writtenFrames
+        val availableValid = (framesToRead - validLeadMargin).coerceAtLeast(0)
+        val stepTarget = if (task.writtenFrames + stepSamples >= task.totalFrames) {
+            remainingGlobal
+        } else {
+            min(stepSamples, remainingGlobal)
+        }
+        val writeCount = min(stepTarget, availableValid)
+        if (writeCount <= 0) return false
+
+        val rafVoc = task.rafVoc ?: return false
+        val rafDrm = task.rafDrm ?: return false
+        val rafHrm = task.rafHrm ?: return false
+
+        writeStemChunkAtOffset(
+            rafVoc = rafVoc,
+            rafDrm = rafDrm,
+            rafHrm = rafHrm,
+            byteOffset = task.writtenFrames.toLong() * 4L,
+            vocL = scratch.vocL,
+            vocR = scratch.vocR,
+            drmL = scratch.drmL,
+            drmR = scratch.drmR,
+            hrmL = scratch.mixL,
+            hrmR = scratch.mixR,
+            offset = validLeadMargin,
+            count = writeCount,
+            bufVoc = scratch.outVocBytes,
+            bufDrm = scratch.outDrmBytes,
+            bufHrm = scratch.outHrmBytes
+        )
+
+        task.writtenFrames += writeCount
+        task.chunkStart += writeCount
+        task.chunksCompleted++
+
+        if (!task.cancelled.get()) {
+            if (!task.progressiveActivated &&
+                ((task.chunksCompleted >= 2 && task.writtenFrames >= task.activationThresholdFrames) ||
+                    task.writtenFrames >= task.totalFrames)
+            ) {
+                task.progressiveActivated = true
+                task.onProgressiveReady?.invoke(task.writtenFrames, task.finalVoc, task.finalDrm, task.finalHrm)
+            } else if (task.progressiveActivated) {
+                task.onProgressiveReady?.invoke(task.writtenFrames, task.finalVoc, task.finalDrm, task.finalHrm)
+            }
+
+            val progress = (task.writtenFrames.toFloat() / task.totalFrames.toFloat()).coerceIn(0f, 0.99f)
+            task.onProgress(progress)
+        }
+        return true
+    }
+
+    internal suspend fun parallelForwardStft(scratch: ChunkScratchBuffers) {
+        val dimT = scratch.dimT
+        val dimF = scratch.dimF
+        val hop = MDX_HOP_SIZE
+        val nFft = MDX_N_FFT
+        val planeStride = dimF * dimT
+        val workerCount = scratch.stftWorkers.size
+        val mdxWindow = scratch.mdxWindow
+        val paddedL = scratch.paddedL
+        val paddedR = scratch.paddedR
+        val inputDirectBuffer = scratch.inputDirectBuffer
+
+        coroutineScope {
+            val jobs = ArrayList<kotlinx.coroutines.Deferred<Unit>>(workerCount)
+            for (w in 0 until workerCount) {
+                val tStart = (w * dimT) / workerCount
+                val tEnd = ((w + 1) * dimT) / workerCount
+                if (tStart < tEnd) {
+                    jobs.add(
+                        async(Dispatchers.Default) {
+                            val worker = scratch.stftWorkers[w]
+                            val reL = worker.fftReL
+                            val imL = worker.fftImL
+                            val reR = worker.fftReR
+                            val imR = worker.fftImR
+                            val fft = worker.fft
+                            var t = tStart
+                            while (t < tEnd) {
+                                val frameBase = t * hop
+                                var n = 0
+                                while (n < nFft) {
+                                    val win = mdxWindow[n]
+                                    reL[n] = paddedL[frameBase + n] * win
+                                    imL[n] = 0f
+                                    reR[n] = paddedR[frameBase + n] * win
+                                    imR[n] = 0f
+                                    n++
+                                }
+                                fft.forwardInPlace(reL, imL)
+                                fft.forwardInPlace(reR, imR)
+                                var f = 0
+                                while (f < dimF) {
+                                    val idx0 = f * dimT + t
+                                    inputDirectBuffer.put(idx0, reL[f])
+                                    inputDirectBuffer.put(planeStride + idx0, imL[f])
+                                    inputDirectBuffer.put(2 * planeStride + idx0, reR[f])
+                                    inputDirectBuffer.put(3 * planeStride + idx0, imR[f])
+                                    f++
+                                }
+                                t++
+                            }
+                        }
+                    )
+                }
+            }
+            jobs.awaitAll()
+        }
+    }
+
+    internal suspend fun parallelInverseStft(
+        scratch: ChunkScratchBuffers,
+        outFb: FloatBuffer,
+        framesToRead: Int
+    ) {
+        val dimT = scratch.dimT
+        val dimF = scratch.dimF
+        val hop = MDX_HOP_SIZE
+        val nFft = MDX_N_FFT
+        val pad = nFft / 2
+        val planeStride = dimF * dimT
+        val workerCount = scratch.stftWorkers.size
+        val mdxWindow = scratch.mdxWindow
+        val windowSq = scratch.windowSq
+
+        val sliceStarts = IntArray(workerCount)
+        val sliceLens = IntArray(workerCount)
+
+        coroutineScope {
+            val jobs = ArrayList<kotlinx.coroutines.Deferred<Unit>>(workerCount)
+            for (w in 0 until workerCount) {
+                val tStart = (w * dimT) / workerCount
+                val tEnd = ((w + 1) * dimT) / workerCount
+                if (tStart < tEnd) {
+                    val sStart = max(0, tStart * hop - pad)
+                    val sEnd = min(framesToRead, (tEnd - 1) * hop - pad + nFft)
+                    val sLen = (sEnd - sStart).coerceAtLeast(0)
+                    sliceStarts[w] = sStart
+                    sliceLens[w] = sLen
+                    if (sLen > 0) {
+                        jobs.add(
+                            async(Dispatchers.Default) {
+                                val worker = scratch.stftWorkers[w]
+                                worker.ensureOlaCapacity(sLen)
+                                val reL = worker.fftReL
+                                val imL = worker.fftImL
+                                val reR = worker.fftReR
+                                val imR = worker.fftImR
+                                val fft = worker.fft
+                                val lVocL = worker.localVocL
+                                val lVocR = worker.localVocR
+                                val lOla = worker.localOlaNorm
+
+                                var t = tStart
+                                while (t < tEnd) {
+                                    var k = 0
+                                    while (k < nFft) {
+                                        reL[k] = 0f
+                                        imL[k] = 0f
+                                        reR[k] = 0f
+                                        imR[k] = 0f
+                                        k++
+                                    }
+                                    var f = 0
+                                    while (f < dimF) {
+                                        val idx0 = f * dimT + t
+                                        val lr = sanitizeFinite(outFb.get(idx0))
+                                        val li = sanitizeFinite(outFb.get(planeStride + idx0))
+                                        val rr = sanitizeFinite(outFb.get(2 * planeStride + idx0))
+                                        val ri = sanitizeFinite(outFb.get(3 * planeStride + idx0))
+                                        reL[f] = lr
+                                        imL[f] = li
+                                        reR[f] = rr
+                                        imR[f] = ri
+                                        if (f in 1 until MDX_HALF_BINS - 1) {
+                                            val conj = nFft - f
+                                            reL[conj] = lr
+                                            imL[conj] = -li
+                                            reR[conj] = rr
+                                            imR[conj] = -ri
+                                        }
+                                        f++
+                                    }
+                                    fft.inverseInPlace(reL, imL)
+                                    fft.inverseInPlace(reR, imR)
+
+                                    val outStart = t * hop - pad
+                                    var n = 0
+                                    while (n < nFft) {
+                                        val dst = outStart + n
+                                        if (dst in sStart until sEnd) {
+                                            val localIdx = dst - sStart
+                                            val win = mdxWindow[n]
+                                            lVocL[localIdx] += reL[n] * win
+                                            lVocR[localIdx] += reR[n] * win
+                                            lOla[localIdx] += windowSq[n]
+                                        }
+                                        n++
+                                    }
+                                    t++
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+            jobs.awaitAll()
+        }
+
+        // Race-free merge of per-worker overlap slices into vocL / vocR / olaNorm
+        var i = 0
+        while (i < framesToRead) {
+            scratch.vocL[i] = 0f
+            scratch.vocR[i] = 0f
+            scratch.olaNorm[i] = 0f
+            i++
+        }
+        for (w in 0 until workerCount) {
+            val sLen = sliceLens[w]
+            if (sLen <= 0) continue
+            val sStart = sliceStarts[w]
+            val worker = scratch.stftWorkers[w]
+            val lVocL = worker.localVocL
+            val lVocR = worker.localVocR
+            val lOla = worker.localOlaNorm
+            var j = 0
+            while (j < sLen) {
+                val dst = sStart + j
+                scratch.vocL[dst] += lVocL[j]
+                scratch.vocR[dst] += lVocR[j]
+                scratch.olaNorm[dst] += lOla[j]
+                j++
+            }
+        }
+    }
+
+    private fun buildBaseSessionOptions(threads: Int): OrtSession.SessionOptions =
         OrtSession.SessionOptions().apply {
             setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
-            setIntraOpNumThreads(2)
+            setIntraOpNumThreads(threads)
             setInterOpNumThreads(1)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             setMemoryPatternOptimization(false)
             setCPUArenaAllocator(false)
-            runCatching { addConfigEntry("session.disable_prepacking", "1") }
         }
 
     private fun ensureSessionLocked(modelFile: File): OrtSession {
@@ -662,12 +1081,13 @@ class NeuralStemSeparator(private val context: Context) {
                 val availMb = (availMemBytes / (1024L * 1024L)).coerceAtLeast(0L)
                 throw IllegalStateException("Low device RAM ($availMb MB free) — skipping ONNX")
             }
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
             var session: OrtSession? = null
             try {
                 val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
 
-                // Tier 1: Android NNAPI (FP16 NPU/GPU)
-                session = buildBaseSessionOptions().use { opts ->
+                // Tier 1: Android NNAPI (FP16 NPU/GPU, only if supported)
+                session = buildBaseSessionOptions(threads).use { opts ->
                     var nnapiEnabled = false
                     runCatching {
                         opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
@@ -680,9 +1100,25 @@ class NeuralStemSeparator(private val context: Context) {
                     }
                 }
 
-                // Tier 2: Standard low-RAM sequential CPU fallback
+                // Tier 2: ARM NEON XNNPACK execution provider with pre-packed weights + multi-thread intra-op
                 if (session == null) {
-                    session = buildBaseSessionOptions().use { opts ->
+                    session = buildBaseSessionOptions(threads).use { opts ->
+                        var xnnpackEnabled = false
+                        runCatching {
+                            opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                            xnnpackEnabled = true
+                        }
+                        if (xnnpackEnabled) {
+                            runCatching { env.createSession(modelFile.absolutePath, opts) }.getOrNull()
+                        } else {
+                            null
+                        }
+                    }
+                }
+
+                // Tier 3: Standard CPU fallback with pre-packed weights + 2..4 threads
+                if (session == null) {
+                    session = buildBaseSessionOptions(threads).use { opts ->
                         env.createSession(modelFile.absolutePath, opts)
                     }
                 }
@@ -707,6 +1143,170 @@ class NeuralStemSeparator(private val context: Context) {
                 throw t
             }
         }
+    }
+
+    internal class StftWorkerScratch {
+        val fft = MixedRadix7680Fft()
+        val fftReL = FloatArray(MDX_N_FFT)
+        val fftImL = FloatArray(MDX_N_FFT)
+        val fftReR = FloatArray(MDX_N_FFT)
+        val fftImR = FloatArray(MDX_N_FFT)
+        var localVocL = FloatArray(0)
+        var localVocR = FloatArray(0)
+        var localOlaNorm = FloatArray(0)
+
+        fun ensureOlaCapacity(required: Int) {
+            if (localVocL.size < required) {
+                localVocL = FloatArray(required)
+                localVocR = FloatArray(required)
+                localOlaNorm = FloatArray(required)
+            } else {
+                Arrays.fill(localVocL, 0, required, 0f)
+                Arrays.fill(localVocR, 0, required, 0f)
+                Arrays.fill(localOlaNorm, 0, required, 0f)
+            }
+        }
+    }
+
+    internal class ChunkScratchBuffers(
+        val dimF: Int,
+        val dimT: Int,
+        workerCount: Int
+    ) {
+        val hop = MDX_HOP_SIZE
+        val nFft = MDX_N_FFT
+        val chunkSamples = dimT * hop
+        val marginSamples = 4 * hop
+        val stepSamples = (chunkSamples - 2 * marginSamples).coerceAtLeast(hop * 16)
+
+        val stftWorkers = Array(workerCount.coerceIn(1, 4)) { StftWorkerScratch() }
+        val mdxWindow = FloatArray(nFft).also { win ->
+            val twoPiOverN = (2.0 * PI) / nFft.toDouble()
+            for (n in 0 until nFft) {
+                win[n] = (0.5 * (1.0 - cos(twoPiOverN * n.toDouble()))).toFloat()
+            }
+        }
+        val windowSq = FloatArray(nFft) { i -> mdxWindow[i] * mdxWindow[i] }
+
+        val mixL = FloatArray(chunkSamples)
+        val mixR = FloatArray(chunkSamples)
+        val vocL = FloatArray(chunkSamples)
+        val vocR = FloatArray(chunkSamples)
+        val drmL = FloatArray(chunkSamples)
+        val drmR = FloatArray(chunkSamples)
+        val olaNorm = FloatArray(chunkSamples)
+        val paddedL = FloatArray(chunkSamples + nFft)
+        val paddedR = FloatArray(chunkSamples + nFft)
+
+        val tensorElementCount = 4 * dimF * dimT
+        val inputDirectBuffer: FloatBuffer = ByteBuffer.allocateDirect(tensorElementCount * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+        val inputShape = longArrayOf(1L, 4L, dimF.toLong(), dimT.toLong())
+
+        var copiedOutBuffer: FloatBuffer? = null
+
+        private val ioBufSize = 32 * 1024
+        val readByteBuf = ByteArray(ioBufSize)
+        val outVocBytes = ByteArray(ioBufSize)
+        val outDrmBytes = ByteArray(ioBufSize)
+        val outHrmBytes = ByteArray(ioBufSize)
+
+        fun copyOutputFrom(src: FloatBuffer) {
+            var dst = copiedOutBuffer
+            if (dst == null || dst.capacity() < tensorElementCount) {
+                dst = ByteBuffer.allocateDirect(tensorElementCount * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+                copiedOutBuffer = dst
+            }
+            val view = src.duplicate()
+            view.clear()
+            if (view.remaining() > tensorElementCount) {
+                view.limit(tensorElementCount)
+            }
+            dst.clear()
+            dst.put(view)
+            dst.rewind()
+        }
+    }
+
+    private class DeckSeparationTask(
+        val deck: MixerDeckId,
+        val sourcePcmFile: File,
+        val modelFile: File,
+        val totalFrames: Int,
+        val outputCacheDir: File,
+        val finalVoc: File,
+        val finalDrm: File,
+        val finalHrm: File,
+        val onProgressiveReady: (suspend (readyFrames: Int, vocFile: File, drmFile: File, hrmFile: File) -> Unit)?,
+        val onProgress: (Float) -> Unit
+    ) {
+        val cancelled = AtomicBoolean(false)
+        val completed = AtomicBoolean(false)
+        val deferred = CompletableDeferred<Result<SeparatedStemFiles>>()
+        val instSplitter = InstrumentalSplitter(SongMixerBetaEngine.OUTPUT_SAMPLE_RATE)
+
+        var rafSrc: RandomAccessFile? = null
+        var rafVoc: RandomAccessFile? = null
+        var rafDrm: RandomAccessFile? = null
+        var rafHrm: RandomAccessFile? = null
+        var filesInitialized: Boolean = false
+
+        var writtenFrames: Int = 0
+        var chunkStart: Int = 0
+        var chunksCompleted: Int = 0
+        var progressiveActivated: Boolean = false
+        val activationThresholdFrames: Int = min(totalFrames, SongMixerBetaEngine.OUTPUT_SAMPLE_RATE * 10)
+
+        fun openFilesAndPreallocate() {
+            if (filesInitialized) return
+            runCatching { if (finalVoc.exists()) finalVoc.delete() }
+            runCatching { if (finalDrm.exists()) finalDrm.delete() }
+            runCatching { if (finalHrm.exists()) finalHrm.delete() }
+
+            val totalBytes = totalFrames.toLong() * 4L
+            val src = RandomAccessFile(sourcePcmFile, "r")
+            val voc = RandomAccessFile(finalVoc, "rw")
+            val drm = RandomAccessFile(finalDrm, "rw")
+            val hrm = RandomAccessFile(finalHrm, "rw")
+            try {
+                voc.setLength(totalBytes)
+                drm.setLength(totalBytes)
+                hrm.setLength(totalBytes)
+                rafSrc = src
+                rafVoc = voc
+                rafDrm = drm
+                rafHrm = hrm
+                filesInitialized = true
+            } catch (t: Throwable) {
+                runCatching { src.close() }
+                runCatching { voc.close() }
+                runCatching { drm.close() }
+                runCatching { hrm.close() }
+                throw t
+            }
+        }
+
+        fun closeRafsQuietly() {
+            runCatching { rafSrc?.close() }
+            runCatching { rafVoc?.close() }
+            runCatching { rafDrm?.close() }
+            runCatching { rafHrm?.close() }
+            rafSrc = null
+            rafVoc = null
+            rafDrm = null
+            rafHrm = null
+        }
+
+        fun toProgressState(): DeckChunkProgressState = DeckChunkProgressState(
+            deck = deck,
+            totalFrames = totalFrames,
+            readyNeuralFrames = if (progressiveActivated) writtenFrames else 0,
+            chunksCompleted = chunksCompleted,
+            neuralActive = progressiveActivated
+        )
     }
 
     private fun buildPaddedSignal(src: FloatArray, len: Int, pad: Int, dst: FloatArray) {
@@ -819,52 +1419,12 @@ class NeuralStemSeparator(private val context: Context) {
     /**
      * Exact O(N log N) Mixed-Radix `7680`-point FFT (`7680 = 512 * 15`), decomposing
      * `n = 512 * q + p` and `k = 15 * k_p + k_q` for fast chunked MDX-Net spectrogram inference.
+     * Precomputes trig/bit-reversal tables once in [companion object] so multi-worker STFT instances
+     * only allocate lightweight per-worker scratch arrays.
      */
     internal class MixedRadix7680Fft {
-        private val bitRev512 = IntArray(RADIX_512)
-        private val cos512 = FloatArray(RADIX_512 / 2)
-        private val sin512 = FloatArray(RADIX_512 / 2)
-        private val dft15Cos = FloatArray(RADIX_15 * RADIX_15)
-        private val dft15Sin = FloatArray(RADIX_15 * RADIX_15)
-        private val twCos = FloatArray(MDX_N_FFT)
-        private val twSin = FloatArray(MDX_N_FFT)
         private val gRe = FloatArray(MDX_N_FFT)
         private val gIm = FloatArray(MDX_N_FFT)
-
-        init {
-            for (i in 0 until RADIX_512) {
-                var x = i
-                var rev = 0
-                for (b in 0 until 9) {
-                    rev = (rev shl 1) or (x and 1)
-                    x = x shr 1
-                }
-                bitRev512[i] = rev
-            }
-            val step512 = (2.0 * PI) / RADIX_512.toDouble()
-            for (m in 0 until RADIX_512 / 2) {
-                val angle = step512 * m.toDouble()
-                cos512[m] = cos(angle).toFloat()
-                sin512[m] = (-sin(angle)).toFloat()
-            }
-            val step15 = (2.0 * PI) / RADIX_15.toDouble()
-            for (kq in 0 until RADIX_15) {
-                for (q in 0 until RADIX_15) {
-                    val angle = step15 * (kq * q).toDouble()
-                    dft15Cos[kq * RADIX_15 + q] = cos(angle).toFloat()
-                    dft15Sin[kq * RADIX_15 + q] = (-sin(angle)).toFloat()
-                }
-            }
-            val stepN = (2.0 * PI) / MDX_N_FFT.toDouble()
-            for (kq in 0 until RADIX_15) {
-                for (p in 0 until RADIX_512) {
-                    val angle = stepN * (kq * p).toDouble()
-                    val idx = kq * RADIX_512 + p
-                    twCos[idx] = cos(angle).toFloat()
-                    twSin[idx] = (-sin(angle)).toFloat()
-                }
-            }
-        }
 
         fun forwardInPlace(re: FloatArray, im: FloatArray) {
             // 1. 15-pt DFT along q for each p, followed by twiddle multiply exp(-2pi i * p * kq / 7680)
@@ -964,6 +1524,62 @@ class NeuralStemSeparator(private val context: Context) {
             private const val RADIX_512 = 512
             private const val RADIX_15 = 15
             private const val INV_MDX_N_FFT = 1.0f / MDX_N_FFT.toFloat()
+
+            private val bitRev512 = IntArray(RADIX_512).also { arr ->
+                for (i in 0 until RADIX_512) {
+                    var x = i
+                    var rev = 0
+                    for (b in 0 until 9) {
+                        rev = (rev shl 1) or (x and 1)
+                        x = x shr 1
+                    }
+                    arr[i] = rev
+                }
+            }
+            private val cos512 = FloatArray(RADIX_512 / 2).also { arr ->
+                val step512 = (2.0 * PI) / RADIX_512.toDouble()
+                for (m in 0 until RADIX_512 / 2) {
+                    arr[m] = cos(step512 * m.toDouble()).toFloat()
+                }
+            }
+            private val sin512 = FloatArray(RADIX_512 / 2).also { arr ->
+                val step512 = (2.0 * PI) / RADIX_512.toDouble()
+                for (m in 0 until RADIX_512 / 2) {
+                    arr[m] = (-sin(step512 * m.toDouble())).toFloat()
+                }
+            }
+            private val dft15Cos = FloatArray(RADIX_15 * RADIX_15).also { arr ->
+                val step15 = (2.0 * PI) / RADIX_15.toDouble()
+                for (kq in 0 until RADIX_15) {
+                    for (q in 0 until RADIX_15) {
+                        arr[kq * RADIX_15 + q] = cos(step15 * (kq * q).toDouble()).toFloat()
+                    }
+                }
+            }
+            private val dft15Sin = FloatArray(RADIX_15 * RADIX_15).also { arr ->
+                val step15 = (2.0 * PI) / RADIX_15.toDouble()
+                for (kq in 0 until RADIX_15) {
+                    for (q in 0 until RADIX_15) {
+                        arr[kq * RADIX_15 + q] = (-sin(step15 * (kq * q).toDouble())).toFloat()
+                    }
+                }
+            }
+            private val twCos = FloatArray(MDX_N_FFT).also { arr ->
+                val stepN = (2.0 * PI) / MDX_N_FFT.toDouble()
+                for (kq in 0 until RADIX_15) {
+                    for (p in 0 until RADIX_512) {
+                        arr[kq * RADIX_512 + p] = cos(stepN * (kq * p).toDouble()).toFloat()
+                    }
+                }
+            }
+            private val twSin = FloatArray(MDX_N_FFT).also { arr ->
+                val stepN = (2.0 * PI) / MDX_N_FFT.toDouble()
+                for (kq in 0 until RADIX_15) {
+                    for (p in 0 until RADIX_512) {
+                        arr[kq * RADIX_512 + p] = (-sin(stepN * (kq * p).toDouble())).toFloat()
+                    }
+                }
+            }
         }
     }
 
@@ -1146,5 +1762,49 @@ class NeuralStemSeparator(private val context: Context) {
                 }
             }
         }
+
+        /**
+         * Deterministic Round-Robin chunk selection rule shared by the dual-deck worker:
+         * - Startup Priority: If one deck is still below its 10s `NEURAL` activation threshold
+         *   and the other already has `NEURAL` active, prioritize the waiting deck's startup chunks.
+         * - Balanced Alternation: Otherwise alternate 1 chunk per deck (`DECK_A` <-> `DECK_B`).
+         */
+        internal fun selectNextDeckRoundRobin(
+            taskA: DeckChunkProgressState?,
+            taskB: DeckChunkProgressState?,
+            lastExecutedDeck: MixerDeckId?
+        ): MixerDeckId? {
+            if (taskA == null && taskB == null) return null
+            if (taskA != null && taskB == null) return MixerDeckId.DECK_A
+            if (taskA == null && taskB != null) return MixerDeckId.DECK_B
+
+            val aNeedsStartup = taskA!!.belowNeuralThreshold
+            val bNeedsStartup = taskB!!.belowNeuralThreshold
+            if (!aNeedsStartup && bNeedsStartup) {
+                return MixerDeckId.DECK_B
+            }
+            if (aNeedsStartup && !bNeedsStartup) {
+                return MixerDeckId.DECK_A
+            }
+            return if (lastExecutedDeck == MixerDeckId.DECK_A) {
+                MixerDeckId.DECK_B
+            } else {
+                MixerDeckId.DECK_A
+            }
+        }
+    }
+
+    internal data class DeckChunkProgressState(
+        val deck: MixerDeckId,
+        val totalFrames: Int,
+        val readyNeuralFrames: Int,
+        val chunksCompleted: Int,
+        val neuralActive: Boolean
+    ) {
+        val activationThresholdFrames: Int
+            get() = min(totalFrames, SongMixerBetaEngine.OUTPUT_SAMPLE_RATE * 10)
+
+        val belowNeuralThreshold: Boolean
+            get() = !neuralActive && readyNeuralFrames < activationThresholdFrames
     }
 }

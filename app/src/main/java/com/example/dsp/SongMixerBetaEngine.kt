@@ -1907,6 +1907,9 @@ class SongMixerBetaEngine(
         }
     }
 
+    internal fun getReadyNeuralFrames(deck: MixerDeckId): Int =
+        channelFor(deck).readyNeuralFrames.get()
+
     // --- Transport, Cue, Loop, Stem, EQ, Filter & Crossfader Controls ---
 
     fun togglePlayPause(deck: MixerDeckId) {

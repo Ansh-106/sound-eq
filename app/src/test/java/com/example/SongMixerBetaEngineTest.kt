@@ -26,12 +26,18 @@ import com.example.audio.StudioAudioRuntime
 import com.example.model.HybridMixerMode
 import com.example.model.SongMixerBetaState
 import com.example.viewmodel.SongMixerBetaViewModel
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
 import java.lang.management.ManagementFactory
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Collections
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
@@ -1615,6 +1621,71 @@ class SongMixerBetaEngineTest {
         assertEquals(com.example.model.DeckUiState.MAX_WAVEFORM_BARS, capped.size)
         assertTrue("All capped waveform bars must be finite and in 0..1", capped.all { it in 0f..1f && it.isFinite() })
     }
+
+    @Test
+    fun roundRobinSchedulerPolicy_prioritizesWaitingDeckUntilNeuralThresholdThenAlternates() {
+        val totalFrames = 48_000 * 120 // 2 minutes
+        val chunkFrames = 253_952 // ~5.29s per chunk; 2 chunks = 507,904 >= 480,000 threshold
+
+        var aFrames = chunkFrames * 3 // ~15.9s -> NEURAL active (~13% / 20%)
+        var aChunks = 3
+        var aNeural = true
+
+        var bFrames = 0
+        var bChunks = 0
+        var bNeural = false
+
+        var lastDeck: MixerDeckId? = MixerDeckId.DECK_A
+        val order = mutableListOf<MixerDeckId>()
+
+        for (step in 0 until 8) {
+            val picked = NeuralStemSeparator.selectNextDeckRoundRobin(
+                taskA = NeuralStemSeparator.DeckChunkProgressState(
+                    deck = MixerDeckId.DECK_A,
+                    totalFrames = totalFrames,
+                    readyNeuralFrames = aFrames,
+                    chunksCompleted = aChunks,
+                    neuralActive = aNeural
+                ),
+                taskB = NeuralStemSeparator.DeckChunkProgressState(
+                    deck = MixerDeckId.DECK_B,
+                    totalFrames = totalFrames,
+                    readyNeuralFrames = bFrames,
+                    chunksCompleted = bChunks,
+                    neuralActive = bNeural
+                ),
+                lastExecutedDeck = lastDeck
+            )!!
+            order.add(picked)
+            lastDeck = picked
+            if (picked == MixerDeckId.DECK_A) {
+                aFrames += chunkFrames
+                aChunks++
+            } else {
+                bFrames += chunkFrames
+                bChunks++
+                if (bChunks >= 2 && bFrames >= 48_000 * 10) {
+                    bNeural = true
+                }
+            }
+        }
+
+        // First 2 chunks MUST prioritize DECK_B so it reaches NEURAL threshold quickly,
+        // then alternate DECK_A <-> DECK_B cleanly.
+        assertEquals(
+            listOf(
+                MixerDeckId.DECK_B,
+                MixerDeckId.DECK_B,
+                MixerDeckId.DECK_A,
+                MixerDeckId.DECK_B,
+                MixerDeckId.DECK_A,
+                MixerDeckId.DECK_B,
+                MixerDeckId.DECK_A,
+                MixerDeckId.DECK_B
+            ),
+            order
+        )
+    }
 }
 
 @RunWith(RobolectricTestRunner::class)
@@ -1711,6 +1782,167 @@ class SongMixerBetaViewModelLifecycleTest {
             onnxModelFile.delete()
             StudioAudioRuntime.onMixerMemoryTrimCallback = prevCallback
             StudioAudioRuntime.updateUiForeground(false)
+        }
+    }
+
+    @Test
+    fun roundRobinChunkScheduler_prioritizesDeck2Startup_alternates_cancelsIndependently_andWipesOnExit() = runBlocking {
+        kotlinx.coroutines.withTimeout(30_000L) {
+            val app = RuntimeEnvironment.getApplication()
+            val prevCallback = StudioAudioRuntime.onMixerMemoryTrimCallback
+            StudioAudioRuntime.updateUiForeground(true)
+
+            val cacheSubDir = File(app.cacheDir, "song_mixer_beta").apply { mkdirs() }
+            // 32 seconds at 48 kHz = 1,536,000 frames (~7 chunks of 253,952 frames each)
+            val totalFrames = 48_000 * 32
+            val pcmBytes = ByteArray(totalFrames * 4)
+            for (i in 0 until totalFrames) {
+                val s = ((i % 200) * 60).toShort()
+                val off = i * 4
+                pcmBytes[off] = (s.toInt() and 0xFF).toByte()
+                pcmBytes[off + 1] = ((s.toInt() shr 8) and 0xFF).toByte()
+                pcmBytes[off + 2] = pcmBytes[off]
+                pcmBytes[off + 3] = pcmBytes[off + 1]
+            }
+            val srcA = File(cacheSubDir, "test_src_a.pcm").apply { writeBytes(pcmBytes) }
+            val srcB = File(cacheSubDir, "test_src_b.pcm").apply { writeBytes(pcmBytes) }
+
+            val vm = SongMixerBetaViewModel(app)
+            try {
+                vm.onMixerOpened()
+                val sep = vm.getNeuralSeparatorForTest()!!
+                val engine = vm.getEngineForTest()!!
+                sep.testSkipModelValidation = true
+
+                val chunkOrder = Collections.synchronizedList(mutableListOf<MixerDeckId>())
+                val deckANeuralActiveGate = CompletableDeferred<Unit>()
+                val deckBStartedGate = CompletableDeferred<Unit>()
+                val deckBCancelObserveGate = CompletableDeferred<Unit>()
+                var deckBChunksCompleted = 0
+
+                engine.loadTestPcm(MixerDeckId.DECK_A, ShortArray(totalFrames * 2), "Deck A")
+                engine.loadTestPcm(MixerDeckId.DECK_B, ShortArray(totalFrames * 2), "Deck B")
+
+                sep.testChunkRunner = NeuralStemSeparator.ChunkModelRunner { deck, _, inputBuf, dimF, dimT, onOutput ->
+                    chunkOrder.add(deck)
+                    // Verify parallel Forward STFT wrote finite values into inputBuf
+                    assertTrue("Forward STFT input buffer must have 4*dimF*dimT floats", inputBuf.capacity() >= 4 * dimF * dimT)
+                    assertTrue("STFT DC bin must be finite", inputBuf.get(0).isFinite())
+
+                    // Echo 50% of input spectrum back so parallel Inverse STFT + InstrumentalSplitter run end-to-end
+                    val outBuf = ByteBuffer.allocateDirect(4 * dimF * dimT * 4)
+                        .order(ByteOrder.nativeOrder())
+                        .asFloatBuffer()
+                    val dup = inputBuf.duplicate().apply { clear() }
+                    var idx = 0
+                    val totalFloats = 4 * dimF * dimT
+                    while (idx < totalFloats) {
+                        outBuf.put(idx, dup.get(idx) * 0.5f)
+                        idx++
+                    }
+                    outBuf.rewind()
+                    onOutput(outBuf)
+
+                    if (deck == MixerDeckId.DECK_A && chunkOrder.count { it == MixerDeckId.DECK_A } == 3) {
+                        deckANeuralActiveGate.complete(Unit)
+                        runBlocking { deckBStartedGate.await() }
+                    } else if (deck == MixerDeckId.DECK_B) {
+                        deckBChunksCompleted++
+                        if (deckBChunksCompleted >= 3) {
+                            deckBCancelObserveGate.complete(Unit)
+                        }
+                    }
+                }
+
+                // Start Deck A first
+                val jobA = async {
+                    val res = sep.separatePcmFileToStems(
+                        deck = MixerDeckId.DECK_A,
+                        sourcePcmFile = srcA,
+                        totalFrames = totalFrames,
+                        outputCacheDir = cacheSubDir,
+                        onProgressiveReady = { readyFrames, v, d, h ->
+                            if (engine.getReadyNeuralFrames(MixerDeckId.DECK_A) == 0) {
+                                engine.attachNeuralThreeStems(MixerDeckId.DECK_A, v, d, h, totalFrames, 1L, readyFrames)
+                            } else {
+                                engine.updateNeuralReadyFrames(MixerDeckId.DECK_A, readyFrames, 1L)
+                            }
+                        },
+                        onProgress = {}
+                    )
+                    if (res.isFailure) {
+                        deckANeuralActiveGate.completeExceptionally(res.exceptionOrNull()!!)
+                    }
+                    res
+                }
+
+                // Wait until Deck A has completed 2 chunks (NEURAL active) and entered chunk 3
+                deckANeuralActiveGate.await()
+
+                // Launch Deck B at 0% while Deck A is mid-song
+                val jobB = async {
+                    sep.separatePcmFileToStems(
+                        deck = MixerDeckId.DECK_B,
+                        sourcePcmFile = srcB,
+                        totalFrames = totalFrames,
+                        outputCacheDir = cacheSubDir,
+                        onProgressiveReady = { readyFrames, v, d, h ->
+                            if (engine.getReadyNeuralFrames(MixerDeckId.DECK_B) == 0) {
+                                engine.attachNeuralThreeStems(MixerDeckId.DECK_B, v, d, h, totalFrames, 1L, readyFrames)
+                            } else {
+                                engine.updateNeuralReadyFrames(MixerDeckId.DECK_B, readyFrames, 1L)
+                            }
+                        },
+                        onProgress = {}
+                    )
+                }
+                // Wait deterministically until Deck B is registered in scheduler activeTasks before releasing Deck A
+                var waitSteps = 0
+                while (!sep.hasActiveTaskForTest(MixerDeckId.DECK_B) && waitSteps < 200) {
+                    kotlinx.coroutines.delay(10)
+                    waitSteps++
+                }
+                assertTrue("Deck B must register in scheduler immediately", sep.hasActiveTaskForTest(MixerDeckId.DECK_B))
+                deckBStartedGate.complete(Unit)
+
+                // Wait until Deck B has completed at least 3 chunks (startup priority + alternation observed)
+                deckBCancelObserveGate.await()
+
+                // Cancel ONLY Deck A mid-separation; Deck B MUST continue to 100% completion
+                jobA.cancel()
+                val resultB = jobB.await()
+                assertTrue("Deck B must succeed even after Deck A is cancelled", resultB.isSuccess)
+                val stemsB = resultB.getOrThrow()
+                assertTrue(stemsB.vocalsFile.exists())
+                assertTrue(stemsB.drumsFile.exists())
+                assertTrue(stemsB.harmonicsFile.exists())
+
+                // Verify chunk order: first 3 chunks are DECK_A, then DECK_B's first 2 startup chunks are prioritized
+                // before DECK_A resumes, followed by balanced alternation!
+                assertEquals(MixerDeckId.DECK_A, chunkOrder[0])
+                assertEquals(MixerDeckId.DECK_A, chunkOrder[1])
+                assertEquals(MixerDeckId.DECK_A, chunkOrder[2])
+                assertEquals("Deck B startup chunk 1 must preempt Deck A", MixerDeckId.DECK_B, chunkOrder[3])
+                assertEquals("Deck B startup chunk 2 must preempt Deck A", MixerDeckId.DECK_B, chunkOrder[4])
+                assertEquals("After Deck B reaches NEURAL threshold, Deck A alternates next", MixerDeckId.DECK_A, chunkOrder[5])
+                assertEquals("After Deck A chunk, Deck B alternates next", MixerDeckId.DECK_B, chunkOrder[6])
+
+                // Verify full wipe on exit cleans up everything
+                vm.exitAndEraseAllRam()
+                assertFalse(vm.hasActiveEngine())
+                assertFalse(vm.hasActiveNeuralSeparator())
+                assertFalse(sep.hasActiveOrPendingTasks())
+                assertFalse(sep.hasActiveNativeSession())
+                assertFalse("Deck B vocals temp file must be erased on exit", stemsB.vocalsFile.exists())
+                assertFalse("Deck B drums temp file must be erased on exit", stemsB.drumsFile.exists())
+                assertFalse("Deck B harmonics temp file must be erased on exit", stemsB.harmonicsFile.exists())
+            } finally {
+                vm.exitAndEraseAllRam()
+                srcA.delete()
+                srcB.delete()
+                StudioAudioRuntime.onMixerMemoryTrimCallback = prevCallback
+                StudioAudioRuntime.updateUiForeground(false)
+            }
         }
     }
 }

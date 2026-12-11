@@ -61,7 +61,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     @Volatile private var engine: SongMixerBetaEngine? = null
     @Volatile private var neuralSeparator: NeuralStemSeparator? = null
-    private val neuralMutex = Mutex()
+    private val modelDownloadMutex = Mutex()
 
     @Volatile private var hybridMode: HybridMixerMode = HybridMixerMode.DUAL_DECK
     @Volatile private var youtubeQuery: String = ""
@@ -173,6 +173,10 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     fun hasActiveNeuralSeparator(): Boolean = neuralSeparator != null
 
+    internal fun getEngineForTest(): SongMixerBetaEngine? = engine
+
+    internal fun getNeuralSeparatorForTest(): NeuralStemSeparator? = neuralSeparator
+
     /**
      * Lazily allocates [SongMixerBetaEngine] and [NeuralStemSeparator] only when Song Mixer (Beta)
      * is actually opened, ensuring 0 MB mixer RAM allocation while closed.
@@ -257,10 +261,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         if (activeSep.hasActiveNativeSession() || prewarmJob?.isActive == true) return
         prewarmJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                neuralMutex.withLock {
-                    if (!isExitingAndWiping && neuralStemsEnabled && neuralSeparator === activeSep) {
-                        activeSep.prewarmSession()
-                    }
+                if (!isExitingAndWiping && neuralStemsEnabled && neuralSeparator === activeSep) {
+                    activeSep.prewarmSession()
                 }
             } catch (_: CancellationException) {
                 // Cancelled cleanly on exit
@@ -349,9 +351,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             neuralModelDownloadProgress = 0f
             val activeSep = neuralSeparator
             viewModelScope.launch(Dispatchers.IO) {
-                neuralMutex.withLock {
-                    activeSep?.closeNativeHandles()
-                }
+                activeSep?.closeNativeHandles()
             }
             engine?.setStatusMessage("Neural AI Stems paused — built-in STFT stems active")
             syncSnapshot()
@@ -381,7 +381,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         val existingSep = neuralSeparator
         viewModelScope.launch {
             val freed = withContext(Dispatchers.IO) {
-                neuralMutex.withLock {
+                modelDownloadMutex.withLock {
                     if (existingSep != null) {
                         existingSep.clearDownloadedModels()
                     } else {
@@ -451,6 +451,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     return@launch
                 }
 
+                var startedModelDownloadHere = false
                 if (!activeSep.isModelDownloaded()) {
                     if (!YouTubeAudioSearchClient.isNetworkAvailable(app)) {
                         isOffline = true
@@ -459,38 +460,49 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                         syncSnapshot()
                         return@launch
                     }
-                    isDownloadingNeuralModel = true
-                    neuralModelDownloadProgress = 0f
                     updateDeckSepState(
                         deck,
                         DeckSeparationProgress(
                             isSeparating = true,
                             progress = 0f,
-                            label = "Downloading Neural AI Model... 0%"
+                            label = if (isDownloadingNeuralModel) {
+                                "Waiting for Neural AI Model..."
+                            } else {
+                                "Downloading Neural AI Model... 0%"
+                            }
                         )
                     )
                     var lastDlPct = -1
-                    val dlResult = neuralMutex.withLock {
+                    val dlResult = modelDownloadMutex.withLock {
                         if (isExitingAndWiping || engine !== activeEngine || neuralSeparator !== activeSep) {
                             throw CancellationException("Mixer closed")
                         }
-                        activeSep.ensureModelDownloaded { frac ->
-                            val pct = (frac * 100f).toInt().coerceIn(0, 100)
-                            if (pct != lastDlPct && (pct == 100 || pct - lastDlPct >= 2)) {
-                                lastDlPct = pct
-                                neuralModelDownloadProgress = frac
-                                updateDeckSepState(
-                                    deck,
-                                    DeckSeparationProgress(
-                                        isSeparating = true,
-                                        progress = frac,
-                                        label = "Downloading Neural AI Model... $pct%"
+                        if (activeSep.isModelDownloaded()) {
+                            Result.success(activeSep.getModelFile())
+                        } else {
+                            startedModelDownloadHere = true
+                            isDownloadingNeuralModel = true
+                            neuralModelDownloadProgress = 0f
+                            activeSep.ensureModelDownloaded { frac ->
+                                val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                if (pct != lastDlPct && (pct == 100 || pct - lastDlPct >= 2)) {
+                                    lastDlPct = pct
+                                    neuralModelDownloadProgress = frac
+                                    updateDeckSepState(
+                                        deck,
+                                        DeckSeparationProgress(
+                                            isSeparating = true,
+                                            progress = frac,
+                                            label = "Downloading Neural AI Model... $pct%"
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
                     }
-                    isDownloadingNeuralModel = false
+                    if (startedModelDownloadHere) {
+                        isDownloadingNeuralModel = false
+                    }
                     isNeuralModelDownloaded = activeSep.isModelDownloaded()
                     if (dlResult.isFailure) {
                         val reason = dlResult.exceptionOrNull()?.message?.take(64) ?: "download failed"
@@ -513,64 +525,61 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     )
                 )
 
-                val sepResult = neuralMutex.withLock {
-                    if (isExitingAndWiping || engine !== activeEngine || neuralSeparator !== activeSep) {
-                        throw CancellationException("Mixer closed")
-                    }
-                    activeSep.separatePcmFileToStems(
-                        deck = deck,
-                        sourcePcmFile = sourceFile,
-                        totalFrames = totalFrames,
-                        outputCacheDir = app.cacheDir,
-                        onProgressiveReady = { readyFrames, vocFile, drmFile, hrmFile ->
-                            if (isExitingAndWiping || engine !== activeEngine) {
-                                throw CancellationException("Mixer closed")
-                            }
-                            if (!attachedProgressively) {
-                                val attached = activeEngine.attachNeuralThreeStems(
-                                    deck = deck,
-                                    vocFile = vocFile,
-                                    drmFile = drmFile,
-                                    hrmFile = hrmFile,
-                                    frames = totalFrames,
-                                    expectedGeneration = expectedGen,
-                                    initialReadyFrames = readyFrames
-                                )
-                                if (attached) {
-                                    attachedProgressively = true
-                                    activeEngine.setStatusMessage(
-                                        if (readyFrames < totalFrames) {
-                                            "Neural 3-Stem AI active on ${deck.label} (streaming remaining...)"
-                                        } else {
-                                            "Neural 3-Stem AI active on ${deck.label}"
-                                        }
-                                    )
-                                    syncSnapshot()
-                                }
-                            } else {
-                                activeEngine.updateNeuralReadyFrames(
-                                    deck = deck,
-                                    readyFrames = readyFrames,
-                                    expectedGeneration = expectedGen
-                                )
-                            }
-                        },
-                        onProgress = { frac ->
-                            val pct = (frac * 100f).toInt().coerceIn(0, 100)
-                            if (pct != lastSepPct && (pct == 100 || pct - lastSepPct >= 2)) {
-                                lastSepPct = pct
-                                updateDeckSepState(
-                                    deck,
-                                    DeckSeparationProgress(
-                                        isSeparating = true,
-                                        progress = frac,
-                                        label = "Separating Stems with Neural AI... $pct%"
-                                    )
-                                )
-                            }
+                // Submit directly to NeuralStemSeparator's shared chunk-level round-robin scheduler
+                // (never locks across an entire song, so Deck 2 interleaves immediately with Deck 1).
+                val sepResult = activeSep.separatePcmFileToStems(
+                    deck = deck,
+                    sourcePcmFile = sourceFile,
+                    totalFrames = totalFrames,
+                    outputCacheDir = app.cacheDir,
+                    onProgressiveReady = { readyFrames, vocFile, drmFile, hrmFile ->
+                        if (isExitingAndWiping || engine !== activeEngine) {
+                            throw CancellationException("Mixer closed")
                         }
-                    )
-                }
+                        if (!attachedProgressively) {
+                            val attached = activeEngine.attachNeuralThreeStems(
+                                deck = deck,
+                                vocFile = vocFile,
+                                drmFile = drmFile,
+                                hrmFile = hrmFile,
+                                frames = totalFrames,
+                                expectedGeneration = expectedGen,
+                                initialReadyFrames = readyFrames
+                            )
+                            if (attached) {
+                                attachedProgressively = true
+                                activeEngine.setStatusMessage(
+                                    if (readyFrames < totalFrames) {
+                                        "Neural 3-Stem AI active on ${deck.label} (streaming remaining...)"
+                                    } else {
+                                        "Neural 3-Stem AI active on ${deck.label}"
+                                    }
+                                )
+                                syncSnapshot()
+                            }
+                        } else {
+                            activeEngine.updateNeuralReadyFrames(
+                                deck = deck,
+                                readyFrames = readyFrames,
+                                expectedGeneration = expectedGen
+                            )
+                        }
+                    },
+                    onProgress = { frac ->
+                        val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                        if (pct != lastSepPct && (pct == 100 || pct - lastSepPct >= 2)) {
+                            lastSepPct = pct
+                            updateDeckSepState(
+                                deck,
+                                DeckSeparationProgress(
+                                    isSeparating = true,
+                                    progress = frac,
+                                    label = "Separating Stems with Neural AI... $pct%"
+                                )
+                            )
+                        }
+                    }
+                )
 
                 if (isExitingAndWiping || engine !== activeEngine) {
                     sepResult.getOrNull()?.let { s ->
@@ -622,11 +631,12 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 throw ce
             } catch (t: Throwable) {
                 activeEngine.clearNeuralThreeStems(deck, expectedGeneration = expectedGen)
-                activeSep.closeNativeHandles()
+                if (!activeSep.hasActiveOrPendingTasks()) {
+                    activeSep.closeNativeHandles()
+                }
                 val reason = t.message?.take(48) ?: t::class.java.simpleName
                 activeEngine.setStatusMessage("Neural AI fallback ($reason) — STFT stems active")
             } finally {
-                isDownloadingNeuralModel = false
                 if (!isExitingAndWiping && engine === activeEngine) {
                     updateDeckSepState(deck, DeckSeparationProgress())
                 }
@@ -716,7 +726,11 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             return
         }
         cancelSeparationJob(deck)
-        youtubeLoadJob?.cancel()
+        if (deck == MixerDeckId.DECK_A) {
+            deckALoadJob?.cancel()
+        } else {
+            deckBLoadJob?.cancel()
+        }
         isOffline = false
         youtubeError = null
         resolvingYouTubeTrackId = track.id
@@ -724,7 +738,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         activeEngine.setStatusMessage("Extracting YouTube audio for \"${track.title}\"...")
         syncSnapshot()
 
-        youtubeLoadJob = viewModelScope.launch {
+        val loadJob = viewModelScope.launch {
             var downloadedFile: File? = null
             var finished = false
             try {
@@ -811,6 +825,11 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     syncSnapshot()
                 }
             }
+        }
+        if (deck == MixerDeckId.DECK_A) {
+            deckALoadJob = loadJob
+        } else {
+            deckBLoadJob = loadJob
         }
     }
 
