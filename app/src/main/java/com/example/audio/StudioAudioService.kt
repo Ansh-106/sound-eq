@@ -203,6 +203,12 @@ class StudioAudioService : Service() {
                 else -> BACKGROUND_ORBIT_TICK_INTERVAL_MS
             }
             val now = android.os.SystemClock.uptimeMillis()
+            if (StudioAudioRuntime.isTeleportGlideActive) {
+                StudioAudioRuntime.stepTeleportGlideZeroAlloc(now)
+                lastOrbitTickMs = now
+                mainHandler.postDelayed(this, StudioAudioRuntime.TELEPORT_GLIDE_TICK_MS)
+                return
+            }
             if (now < StudioAudioRuntime.aiTeleportHoldUntilMs) {
                 // Hold crisply at the AI teleport landing vantage point so the jump is clearly heard
                 lastOrbitTickMs = now
@@ -263,6 +269,9 @@ class StudioAudioService : Service() {
             bypass = StudioAudioRuntime.activeBypass,
             clippingGuard = StudioAudioRuntime.activeClippingGuard
         )
+        StudioAudioRuntime.onTeleportPhaseSyncCallback = { landingPhase ->
+            orbitPhaseRad = landingPhase
+        }
         StudioAudioRuntime.onMixerNotificationRefreshCallback = {
             mainHandler.post {
                 if (StudioAudioRuntime.isServiceRunning.value) {
@@ -325,6 +334,7 @@ class StudioAudioService : Service() {
         isOrbitLoopRunning = false
         StudioAudioRuntime.isOrbitLoopActive = false
         lastOrbitTickMs = 0L
+        StudioAudioRuntime.onTeleportPhaseSyncCallback = null
         StudioAudioRuntime.onMixerNotificationRefreshCallback = null
         // Android 17 bg-audio hardening: ensure Dual-Deck mixer pauses & abandons audio focus when FGS stops
         StudioAudioRuntime.onServiceStopRequestedCallback?.invoke()

@@ -138,6 +138,443 @@ class SongMixerBetaEngine(
     }
 
     /**
+     * Zero-allocation, real-time 512-point Overlap-Add STFT Spectral Stem Separator
+     * (50% COLA half-sine/sqrt-Hann analysis + synthesis window, 256-sample hop).
+     *
+     * Computes mutually exclusive soft Wiener spectral masks (`maskDrm + maskHrm + maskVoc = 1.0`)
+     * per frequency bin using stereo center coherence `C(k)`, vocal formant weighting
+     * (`180 Hz - 7.5 kHz`), sub-bass drum weighting (`< 160 Hz`), and spectral flux/steadiness.
+     *
+     * Strictly 0-byte heap allocation during [processSampleZeroAlloc].
+     */
+    internal class StftStemSeparator(private val sampleRate: Int = OUTPUT_SAMPLE_RATE) {
+        // Pre-computed FFT lookup tables
+        private val bitRev = IntArray(STFT_SIZE)
+        private val cosTable = FloatArray(STFT_HOP)
+        private val sinTable = FloatArray(STFT_HOP)
+
+        // COLA analysis/synthesis window: win[n] = sqrt(periodicHann[n]) so win[n]^2 + win[n+256]^2 = 1.0
+        private val window = FloatArray(STFT_SIZE)
+
+        // Pre-computed frequency-domain weights per bin 0..256
+        private val binSubWeight = FloatArray(STFT_HALF_BINS)
+        private val binVocalBandWeight = FloatArray(STFT_HALF_BINS)
+
+        // Input shift buffers (first 256 = previous hop, last 256 = current hop being filled)
+        private val inBufL = FloatArray(STFT_SIZE)
+        private val inBufR = FloatArray(STFT_SIZE)
+
+        // FFT scratch buffers (reused for L and R transforms)
+        private val fftReL = FloatArray(STFT_SIZE)
+        private val fftImL = FloatArray(STFT_SIZE)
+        private val fftReR = FloatArray(STFT_SIZE)
+        private val fftImR = FloatArray(STFT_SIZE)
+
+        // Per-bin Wiener mask & previous magnitude buffers
+        private val prevMag = FloatArray(STFT_HALF_BINS)
+        private val maskDrmArr = FloatArray(STFT_HALF_BINS)
+        private val maskHrmArr = FloatArray(STFT_HALF_BINS)
+        private val maskVocArr = FloatArray(STFT_HALF_BINS)
+
+        // Overlap-add output buffers (256-sample hop + 256-sample tail)
+        private val olaTailL = FloatArray(STFT_HOP)
+        private val olaTailR = FloatArray(STFT_HOP)
+        private val outHopL = FloatArray(STFT_HOP)
+        private val outHopR = FloatArray(STFT_HOP)
+
+        // Optional isolated Mute-FX echo-send STFT buffers (only executed during active mute drop)
+        private val echoFftReL = FloatArray(STFT_SIZE)
+        private val echoFftImL = FloatArray(STFT_SIZE)
+        private val echoFftReR = FloatArray(STFT_SIZE)
+        private val echoFftImR = FloatArray(STFT_SIZE)
+        private val echoOlaTailL = FloatArray(STFT_HOP)
+        private val echoOlaTailR = FloatArray(STFT_HOP)
+        private val echoOutHopL = FloatArray(STFT_HOP)
+        private val echoOutHopR = FloatArray(STFT_HOP)
+
+        private var hopIdx: Int = 0
+        var outSampleL: Float = 0f
+            private set
+        var outSampleR: Float = 0f
+            private set
+        var outEchoSampleL: Float = 0f
+            private set
+        var outEchoSampleR: Float = 0f
+            private set
+
+        init {
+            // Bit-reversal table for N = 512 (9 bits)
+            for (i in 0 until STFT_SIZE) {
+                var x = i
+                var rev = 0
+                for (b in 0 until STFT_LOG2) {
+                    rev = (rev shl 1) or (x and 1)
+                    x = x shr 1
+                }
+                bitRev[i] = rev
+            }
+
+            // Twiddle factors exp(-j * 2*PI * m / N) for m in 0 until N/2
+            val twoPiOverN = (2.0 * PI) / STFT_SIZE.toDouble()
+            for (m in 0 until STFT_HOP) {
+                val angle = twoPiOverN * m.toDouble()
+                cosTable[m] = cos(angle).toFloat()
+                sinTable[m] = (-sin(angle)).toFloat()
+            }
+
+            // Periodic sqrt-Hann window: sin(PI * n / N)
+            for (n in 0 until STFT_SIZE) {
+                val hann = 0.5 * (1.0 - cos(twoPiOverN * n.toDouble()))
+                window[n] = sqrt(hann.coerceAtLeast(0.0)).toFloat()
+            }
+
+            // Pre-compute static bin frequency weights
+            val df = sampleRate.toFloat() / STFT_SIZE.toFloat()
+            for (k in 0 until STFT_HALF_BINS) {
+                val binHz = k.toFloat() * df
+                // Sub-bass drums weight (< 160 Hz full, tapered cleanly to 180 Hz)
+                binSubWeight[k] = when {
+                    binHz <= 160f -> 1.0f
+                    binHz < 180f -> (180f - binHz) / 20f
+                    else -> 0.0f
+                }
+                // Vocal band weight (180 Hz .. 7.5 kHz, strongest in 250 Hz .. 4.5 kHz formant core)
+                binVocalBandWeight[k] = when {
+                    binHz < 180f -> 0.0f
+                    binHz < 250f -> (binHz - 180f) / 70f
+                    binHz <= 4500f -> 1.0f
+                    binHz <= 7500f -> 1.0f - 0.70f * ((binHz - 4500f) / 3000f)
+                    else -> 0.0f
+                }
+            }
+        }
+
+        fun reset() {
+            hopIdx = 0
+            outSampleL = 0f
+            outSampleR = 0f
+            outEchoSampleL = 0f
+            outEchoSampleR = 0f
+            for (i in 0 until STFT_SIZE) {
+                inBufL[i] = 0f
+                inBufR[i] = 0f
+                fftReL[i] = 0f
+                fftImL[i] = 0f
+                fftReR[i] = 0f
+                fftImR[i] = 0f
+            }
+            for (i in 0 until STFT_HOP) {
+                olaTailL[i] = 0f
+                olaTailR[i] = 0f
+                outHopL[i] = 0f
+                outHopR[i] = 0f
+                echoOlaTailL[i] = 0f
+                echoOlaTailR[i] = 0f
+                echoOutHopL[i] = 0f
+                echoOutHopR[i] = 0f
+            }
+            for (k in 0 until STFT_HALF_BINS) {
+                prevMag[k] = 0f
+                maskDrmArr[k] = 0f
+                maskHrmArr[k] = 0f
+                maskVocArr[k] = 0f
+            }
+        }
+
+        fun processSampleZeroAlloc(
+            inL: Float,
+            inR: Float,
+            gainDrums: Float,
+            gainHarmonics: Float,
+            gainVocals: Float,
+            muteFxEnabled: Boolean,
+            dropDrums: Float,
+            dropHarmonics: Float,
+            dropVocals: Float
+        ) {
+            val safeL = if (inL.isFinite()) inL else 0f
+            val safeR = if (inR.isFinite()) inR else 0f
+            inBufL[STFT_HOP + hopIdx] = safeL
+            inBufR[STFT_HOP + hopIdx] = safeR
+
+            outSampleL = outHopL[hopIdx]
+            outSampleR = outHopR[hopIdx]
+            outEchoSampleL = echoOutHopL[hopIdx]
+            outEchoSampleR = echoOutHopR[hopIdx]
+
+            hopIdx++
+            if (hopIdx >= STFT_HOP) {
+                processHopZeroAlloc(
+                    gainDrums = gainDrums,
+                    gainHarmonics = gainHarmonics,
+                    gainVocals = gainVocals,
+                    muteFxEnabled = muteFxEnabled,
+                    dropDrums = dropDrums,
+                    dropHarmonics = dropHarmonics,
+                    dropVocals = dropVocals
+                )
+                hopIdx = 0
+            }
+        }
+
+        private fun processHopZeroAlloc(
+            gainDrums: Float,
+            gainHarmonics: Float,
+            gainVocals: Float,
+            muteFxEnabled: Boolean,
+            dropDrums: Float,
+            dropHarmonics: Float,
+            dropVocals: Float
+        ) {
+            val gD = if (gainDrums.isFinite()) gainDrums.coerceIn(0f, MAX_STEM_GAIN) else 1f
+            val gH = if (gainHarmonics.isFinite()) gainHarmonics.coerceIn(0f, MAX_STEM_GAIN) else 1f
+            val gV = if (gainVocals.isFinite()) gainVocals.coerceIn(0f, MAX_STEM_GAIN) else 1f
+
+            // 1. Apply analysis window into FFT scratch buffers
+            for (n in 0 until STFT_SIZE) {
+                val w = window[n]
+                fftReL[n] = inBufL[n] * w
+                fftImL[n] = 0f
+                fftReR[n] = inBufR[n] * w
+                fftImR[n] = 0f
+            }
+
+            // 2. Forward 512-pt FFT for L and R
+            fftInPlace(fftReL, fftImL)
+            fftInPlace(fftReR, fftImR)
+
+            val needEchoSend = muteFxEnabled && (dropDrums > 0.02f || dropHarmonics > 0.02f || dropVocals > 0.02f)
+            val sD = if (needEchoSend && dropDrums > 0.02f) dropDrums.coerceAtMost(0.6f) else 0f
+            val sH = if (needEchoSend && dropHarmonics > 0.02f) dropHarmonics.coerceAtMost(0.6f) else 0f
+            val sV = if (needEchoSend && dropVocals > 0.02f) dropVocals.coerceAtMost(0.6f) else 0f
+
+            // 3. Compute mutually exclusive Wiener spectral masks & apply stem gains per bin
+            for (k in 0 until STFT_HALF_BINS) {
+                val reL = fftReL[k]
+                val imL = fftImL[k]
+                val reR = fftReR[k]
+                val imR = fftImR[k]
+
+                val mRe = reL + reR
+                val mIm = imL + imR
+                val sRe = reL - reR
+                val sIm = imL - imR
+
+                val magMidSq = mRe * mRe + mIm * mIm
+                val magSideSq = sRe * sRe + sIm * sIm
+                val totE = magMidSq + magSideSq + 1e-12f
+
+                // Stereo center coherence C(k) in [-1, +1]
+                val coherence = ((magMidSq - magSideSq) / totE).coerceIn(-1f, 1f)
+                val centerPos = if (coherence > 0f) coherence else 0f
+                val sideFrac = (magSideSq / totE).coerceIn(0f, 1f)
+
+                val mag = sqrt(0.5f * (magMidSq + magSideSq))
+                val prev = prevMag[k]
+                prevMag[k] = if (mag > 1e-18f && mag.isFinite()) mag else 0f
+
+                val denomFlux = mag + prev + 1e-6f
+                val diff = mag - prev
+                val fluxPos = if (diff > 0f) (diff / denomFlux).coerceIn(0f, 1f) else 0f
+                val fluxAbs = (abs(diff) / denomFlux).coerceIn(0f, 1f)
+
+                // Harmonic steadiness drops smoothly on sharp transients while tolerating gentle vibrato
+                val steadiness = (1.0f - fluxAbs * 2.0f).coerceIn(0f, 1f)
+                val subW = binSubWeight[k]
+                val vocBandW = binVocalBandWeight[k]
+
+                // Drum mask: sub-bass (< 160 Hz) + frame-to-frame positive transient flux (> 8% jump)
+                val transientScore = if (fluxPos > 0.08f) ((fluxPos - 0.08f) * 2.5f).coerceIn(0f, 1f) else 0f
+                val rawDrm = if (subW > transientScore) subW else transientScore
+
+                // Vocal mask: centered coherence in vocal formant band (180 Hz - 7.5 kHz) + harmonic steadiness
+                val rawVoc = vocBandW * centerPos * (0.15f + 0.85f * steadiness)
+
+                // Harmonic mask: stereo/side energy + non-vocal steady harmonic content
+                val nonVocalCenter = (1.0f - vocBandW * centerPos) * (1.0f - subW) * steadiness
+                val rawHrm = (sideFrac * (1.0f - 0.75f * subW) + nonVocalCenter).coerceIn(0f, 1.5f)
+
+                // Soft Wiener normalization (exponent p = 2.0) -> maskDrm + maskHrm + maskVoc = 1.0
+                val wD = rawDrm * rawDrm
+                val wH = rawHrm * rawHrm
+                val wV = rawVoc * rawVoc
+                val wSum = wD + wH + wV
+
+                var maskD: Float
+                var maskH: Float
+                var maskV: Float
+                if (wSum > 1e-12f && wSum.isFinite()) {
+                    val invSum = 1.0f / wSum
+                    maskD = wD * invSum
+                    maskH = wH * invSum
+                    maskV = wV * invSum
+                } else {
+                    maskD = if (subW >= 0.5f) 1.0f else 0.0f
+                    maskH = 1.0f - maskD
+                    maskV = 0.0f
+                }
+
+                maskDrmArr[k] = maskD
+                maskHrmArr[k] = maskH
+                maskVocArr[k] = maskV
+
+                val gRaw = maskD * gD + maskH * gH + maskV * gV
+                val g = if (gRaw.isFinite()) gRaw.coerceIn(0f, MAX_STEM_GAIN) else 0f
+
+                val outReL = reL * g
+                val outImL = if (k == 0 || k == STFT_HOP) 0f else imL * g
+                val outReR = reR * g
+                val outImR = if (k == 0 || k == STFT_HOP) 0f else imR * g
+
+                fftReL[k] = outReL
+                fftImL[k] = outImL
+                fftReR[k] = outReR
+                fftImR[k] = outImR
+
+                if (k in 1 until STFT_HOP) {
+                    val conjIdx = STFT_SIZE - k
+                    fftReL[conjIdx] = outReL
+                    fftImL[conjIdx] = -outImL
+                    fftReR[conjIdx] = outReR
+                    fftImR[conjIdx] = -outImR
+                }
+
+                if (needEchoSend) {
+                    val ge = (maskD * sD + maskH * sH + maskV * sV).coerceIn(0f, 0.8f)
+                    val eReL = reL * ge
+                    val eImL = if (k == 0 || k == STFT_HOP) 0f else imL * ge
+                    val eReR = reR * ge
+                    val eImR = if (k == 0 || k == STFT_HOP) 0f else imR * ge
+                    echoFftReL[k] = eReL
+                    echoFftImL[k] = eImL
+                    echoFftReR[k] = eReR
+                    echoFftImR[k] = eImR
+                    if (k in 1 until STFT_HOP) {
+                        val conjIdx = STFT_SIZE - k
+                        echoFftReL[conjIdx] = eReL
+                        echoFftImL[conjIdx] = -eImL
+                        echoFftReR[conjIdx] = eReR
+                        echoFftImR[conjIdx] = -eImR
+                    }
+                }
+            }
+
+            // 4. Inverse 512-pt FFT + synthesis window + 50% Overlap-Add
+            ifftInPlace(fftReL, fftImL)
+            ifftInPlace(fftReR, fftImR)
+
+            for (n in 0 until STFT_HOP) {
+                val w0 = window[n]
+                val w1 = window[STFT_HOP + n]
+                val s0L = fftReL[n] * w0
+                val s0R = fftReR[n] * w0
+                val tailL = olaTailL[n]
+                val tailR = olaTailR[n]
+                val yL = tailL + s0L
+                val yR = tailR + s0R
+                outHopL[n] = if (yL.isFinite()) yL else 0f
+                outHopR[n] = if (yR.isFinite()) yR else 0f
+
+                val nextTailL = fftReL[STFT_HOP + n] * w1
+                val nextTailR = fftReR[STFT_HOP + n] * w1
+                olaTailL[n] = if (nextTailL.isFinite() && abs(nextTailL) > 1e-18f) nextTailL else 0f
+                olaTailR[n] = if (nextTailR.isFinite() && abs(nextTailR) > 1e-18f) nextTailR else 0f
+            }
+
+            if (needEchoSend) {
+                ifftInPlace(echoFftReL, echoFftImL)
+                ifftInPlace(echoFftReR, echoFftImR)
+                for (n in 0 until STFT_HOP) {
+                    val w0 = window[n]
+                    val w1 = window[STFT_HOP + n]
+                    val yL = echoOlaTailL[n] + echoFftReL[n] * w0
+                    val yR = echoOlaTailR[n] + echoFftReR[n] * w0
+                    echoOutHopL[n] = if (yL.isFinite()) yL else 0f
+                    echoOutHopR[n] = if (yR.isFinite()) yR else 0f
+                    val nextTailL = echoFftReL[STFT_HOP + n] * w1
+                    val nextTailR = echoFftReR[STFT_HOP + n] * w1
+                    echoOlaTailL[n] = if (nextTailL.isFinite() && abs(nextTailL) > 1e-18f) nextTailL else 0f
+                    echoOlaTailR[n] = if (nextTailR.isFinite() && abs(nextTailR) > 1e-18f) nextTailR else 0f
+                }
+            } else {
+                for (n in 0 until STFT_HOP) {
+                    val tailL = echoOlaTailL[n]
+                    val tailR = echoOlaTailR[n]
+                    echoOutHopL[n] = tailL
+                    echoOutHopR[n] = tailR
+                    echoOlaTailL[n] = 0f
+                    echoOlaTailR[n] = 0f
+                }
+            }
+
+            // 5. Shift second half of input buffer into first half (0-allocation arraycopy)
+            System.arraycopy(inBufL, STFT_HOP, inBufL, 0, STFT_HOP)
+            System.arraycopy(inBufR, STFT_HOP, inBufR, 0, STFT_HOP)
+        }
+
+        private fun fftInPlace(re: FloatArray, im: FloatArray) {
+            for (i in 0 until STFT_SIZE) {
+                val j = bitRev[i]
+                if (i < j) {
+                    val tr = re[i]
+                    val ti = im[i]
+                    re[i] = re[j]
+                    im[i] = im[j]
+                    re[j] = tr
+                    im[j] = ti
+                }
+            }
+
+            var len = 2
+            while (len <= STFT_SIZE) {
+                val halfLen = len shr 1
+                val tableStep = STFT_SIZE / len
+                var start = 0
+                while (start < STFT_SIZE) {
+                    for (j in 0 until halfLen) {
+                        val twIdx = j * tableStep
+                        val wRe = cosTable[twIdx]
+                        val wIm = sinTable[twIdx]
+                        val uIdx = start + j
+                        val vIdx = uIdx + halfLen
+                        val vRe = re[vIdx]
+                        val vIm = im[vIdx]
+                        val tRe = vRe * wRe - vIm * wIm
+                        val tIm = vRe * wIm + vIm * wRe
+                        val uRe = re[uIdx]
+                        val uIm = im[uIdx]
+                        re[uIdx] = uRe + tRe
+                        im[uIdx] = uIm + tIm
+                        re[vIdx] = uRe - tRe
+                        im[vIdx] = uIm - tIm
+                    }
+                    start += len
+                }
+                len = len shl 1
+            }
+        }
+
+        private fun ifftInPlace(re: FloatArray, im: FloatArray) {
+            for (i in 0 until STFT_SIZE) {
+                im[i] = -im[i]
+            }
+            fftInPlace(re, im)
+            for (i in 0 until STFT_SIZE) {
+                re[i] *= INV_STFT_SIZE
+                im[i] = -im[i] * INV_STFT_SIZE
+            }
+        }
+
+        companion object {
+            const val STFT_SIZE = 512
+            const val STFT_HOP = 256
+            const val STFT_HALF_BINS = STFT_HOP + 1
+            private const val STFT_LOG2 = 9
+            private const val INV_STFT_SIZE = 1.0f / STFT_SIZE.toFloat()
+        }
+    }
+
+    /**
      * Mutable zero-allocation per-deck playback + DSP state.
      */
     internal class DeckChannel(val deckId: MixerDeckId) {
@@ -201,8 +638,9 @@ class SongMixerBetaEngine(
         val lowSplitFilter = StereoBiquad().apply { setLowPass(CROSSOVER_LOW_HZ, 0.7071f) }
         val highSplitFilter = StereoBiquad().apply { setHighPass(CROSSOVER_HIGH_HZ, 0.7071f) }
         val sweepFilter = StereoBiquad()
+        val stftSeparator = StftStemSeparator(OUTPUT_SAMPLE_RATE)
 
-        // Envelope followers for drum transient isolation
+        // Envelope followers for transient diagnostics
         var fastEnv: Float = 0f
         var slowEnv: Float = 0f
 
@@ -280,6 +718,7 @@ class SongMixerBetaEngine(
             lowSplitFilter.resetState()
             highSplitFilter.resetState()
             sweepFilter.resetState()
+            stftSeparator.reset()
             lastComputedFilterPos = Float.NaN
             fastEnv = 0f
             slowEnv = 0f
@@ -898,6 +1337,7 @@ class SongMixerBetaEngine(
             .toDouble()
             .coerceIn(0.0, (ch.totalFrames - 1).toDouble())
         ch.playheadFrame = targetFrame
+        ch.stftSeparator.reset()
     }
 
     /**
@@ -908,6 +1348,7 @@ class SongMixerBetaEngine(
         if (!ch.isLoaded || ch.totalFrames <= 0) return
         val deltaFrames = (deltaMs.coerceIn(-10_000L, 10_000L) * OUTPUT_SAMPLE_RATE.toLong()) / 1000.0
         ch.playheadFrame = (ch.playheadFrame + deltaFrames).coerceIn(0.0, (ch.totalFrames - 1).toDouble())
+        ch.stftSeparator.reset()
     }
 
     /**
@@ -927,7 +1368,11 @@ class SongMixerBetaEngine(
     }
 
     fun setDeckControlMode(deck: MixerDeckId, mode: DeckControlMode) {
-        channelFor(deck).controlMode = mode
+        val ch = channelFor(deck)
+        if (ch.controlMode != mode) {
+            ch.controlMode = mode
+            ch.stftSeparator.reset()
+        }
     }
 
     fun setStemGain(deck: MixerDeckId, slot: StemSlot, gain: Float) {
@@ -1254,6 +1699,7 @@ class SongMixerBetaEngine(
         val lowSplit = ch.lowSplitFilter
         val highSplit = ch.highSplitFilter
         val sweep = ch.sweepFilter
+        val stft = ch.stftSeparator
         val echoL = ch.echoBufferL
         val echoR = ch.echoBufferR
 
@@ -1305,14 +1751,6 @@ class SongMixerBetaEngine(
             }
             pos += rate
 
-            // 3-band crossover split
-            val lowL = lowSplit.processLeft(inL)
-            val lowR = lowSplit.processRight(inR)
-            val highL = highSplit.processLeft(inL)
-            val highR = highSplit.processRight(inR)
-            val midL = inL - lowL - highL
-            val midR = inR - lowR - highR
-
             var outLowL: Float
             var outLowR: Float
             var outRestL: Float
@@ -1327,56 +1765,34 @@ class SongMixerBetaEngine(
                 smH += (targetHarm - smH) * GAIN_SMOOTH_COEFF
                 smV += (targetVocals - smV) * GAIN_SMOOTH_COEFF
 
-                // Fast/slow envelope tracker for drum transient focus
-                val energy = 0.5f * (abs(inL) + abs(inR))
-                fEnv += (energy - fEnv) * 0.045f
-                sEnv += (energy - sEnv) * 0.0025f
-                val transient = if (fEnv > sEnv && fEnv > 1e-4f) {
-                    ((fEnv - sEnv) / (fEnv + 1e-4f)).coerceIn(0f, 0.55f)
-                } else {
-                    0f
-                }
-                val remFactor = 1f - transient
+                val dropD = (prevD - targetDrums).coerceAtLeast(0f)
+                val dropH = (prevH - targetHarm).coerceAtLeast(0f)
+                val dropV = (prevV - targetVocals).coerceAtLeast(0f)
 
-                val midM = 0.5f * (midL + midR)
-                val midS = 0.5f * (midL - midR)
-                val highM = 0.5f * (highL + highR)
-                val highS = 0.5f * (highL - highR)
+                stft.processSampleZeroAlloc(
+                    inL = inL,
+                    inR = inR,
+                    gainDrums = smD,
+                    gainHarmonics = smH,
+                    gainVocals = smV,
+                    muteFxEnabled = muteFxOn,
+                    dropDrums = dropD,
+                    dropHarmonics = dropH,
+                    dropVocals = dropV
+                )
+                val stemOutL = stft.outSampleL
+                val stemOutR = stft.outSampleR
 
-                val drumRestL = transient * (midL + highL)
-                val drumRestR = transient * (midR + highR)
-                val vocL = remFactor * (midM + 0.35f * highM)
-                val vocR = vocL
-                val harmL = remFactor * (midS + 0.65f * highM + highS)
-                val harmR = remFactor * (-midS + 0.65f * highM - highS)
-
-                outLowL = lowL * smD
-                outLowR = lowR * smD
-                outRestL = drumRestL * smD + vocL * smV + harmL * smH
-                outRestR = drumRestR * smD + vocR * smV + harmR * smH
+                // Split STFT stem mix at 240 Hz for Bass-Swap crossfader compatibility
+                outLowL = lowSplit.processLeft(stemOutL)
+                outLowR = lowSplit.processRight(stemOutR)
+                outRestL = stemOutL - outLowL
+                outRestR = stemOutR - outLowR
 
                 // Smooth Mute FX echo tail when a stem is actively muting downward
                 if (muteFxOn) {
-                    var muteSendL = 0f
-                    var muteSendR = 0f
-                    val dropD = (prevD - targetDrums).coerceAtLeast(0f)
-                    val dropH = (prevH - targetHarm).coerceAtLeast(0f)
-                    val dropV = (prevV - targetVocals).coerceAtLeast(0f)
-                    if (dropD > 0.02f) {
-                        val s = dropD.coerceAtMost(0.6f)
-                        muteSendL += (lowL + drumRestL) * s
-                        muteSendR += (lowR + drumRestR) * s
-                    }
-                    if (dropH > 0.02f) {
-                        val s = dropH.coerceAtMost(0.6f)
-                        muteSendL += harmL * s
-                        muteSendR += harmR * s
-                    }
-                    if (dropV > 0.02f) {
-                        val s = dropV.coerceAtMost(0.6f)
-                        muteSendL += vocL * s
-                        muteSendR += vocR * s
-                    }
+                    val muteSendL = stft.outEchoSampleL
+                    val muteSendR = stft.outEchoSampleR
                     val delayedL = echoL[echoIdx]
                     val delayedR = echoR[echoIdx]
                     val nextEchoL = muteSendL + delayedL * MUTE_FX_FEEDBACK
@@ -1395,6 +1811,13 @@ class SongMixerBetaEngine(
                 }
             } else {
                 // Classic 3-Band DJ EQ mode (Low / Mid / High kill & boost)
+                val lowL = lowSplit.processLeft(inL)
+                val lowR = lowSplit.processRight(inR)
+                val highL = highSplit.processLeft(inL)
+                val highR = highSplit.processRight(inR)
+                val midL = inL - lowL - highL
+                val midR = inR - lowR - highR
+
                 outLowL = lowL * eqLow
                 outLowR = lowR * eqLow
                 outRestL = midL * eqMid + highL * eqHigh

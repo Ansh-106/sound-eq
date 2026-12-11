@@ -361,9 +361,9 @@ object DeviceCalibrationEngine {
 
         if (!dolbySynergyActive) return rawSpec
         return rawSpec.copy(
-            msImagerWidth = rawSpec.msImagerWidth.coerceAtMost(1.08f),
-            spatialWidth = rawSpec.spatialWidth.coerceAtMost(1.08f),
-            spatialRoomSize = rawSpec.spatialRoomSize.coerceAtMost(0.12f),
+            msImagerWidth = HardwareDspController.remapDolbyWidth(rawSpec.msImagerWidth),
+            spatialWidth = HardwareDspController.remapDolbyWidth(rawSpec.spatialWidth),
+            spatialRoomSize = HardwareDspController.remapDolbyRoom(rawSpec.spatialRoomSize),
             subMonoCutoffHz = rawSpec.subMonoCutoffHz.coerceAtMost(140),
             flowLrDeltaCapDb = rawSpec.flowLrDeltaCapDb.coerceAtMost(1.5f)
         )

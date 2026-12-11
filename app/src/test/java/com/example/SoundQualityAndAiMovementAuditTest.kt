@@ -821,7 +821,7 @@ class SoundQualityAndAiMovementAuditTest {
         assertTrue("Moving MASTER Right must light up Right speaker > Left (${rightProx["R"]} vs ${rightProx["L"]})", (rightProx["R"] ?: 0) > (rightProx["L"] ?: 0) + 30)
 
         assertTrue("Front position must produce positive frontRearBias ($frontBias) and positive pinna shade (${frontCue.rearPinnaShadeDb})", frontBias > 0.10f && frontCue.rearPinnaShadeDb > 0.5f)
-        assertTrue("Rear position must produce negative frontRearBias ($rearBias) and negative pinna shade (${rearCue.rearPinnaShadeDb})", rearBias < -0.10f && rearCue.rearPinnaShadeDb < -1.0f)
+        assertTrue("Rear position must produce negative frontRearBias ($rearBias) and subtle negative pinna shade (${rearCue.rearPinnaShadeDb})", rearBias < -0.10f && rearCue.rearPinnaShadeDb in -0.8f..-0.5f)
         assertTrue("Front position must have brighter Band-6 presence/air than Rear ($frontPostAir vs $rearPostAir)", frontPostAir > rearPostAir)
         assertTrue("Center position with Sound Separation ON must stay balanced within 0.50 dB ($centerInL vs $centerInR)", abs(centerInL - centerInR) <= 0.50f)
         assertTrue("Center position neutral must balance L/R input gains strictly symmetrically ($neutralCenterInL vs $neutralCenterInR)", abs(neutralCenterInL - neutralCenterInR) < 0.01f)

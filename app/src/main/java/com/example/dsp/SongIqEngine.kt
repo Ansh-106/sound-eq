@@ -186,6 +186,8 @@ class SongIqEngine(
     private var ringCount = 0
     private var ringHead = 0
     private var lastShiftTimeMs = 0L
+    @Volatile
+    private var lastMasterTeleportMs = Long.MIN_VALUE
 
     private val recentAvg = FloatArray(7)
     private val pastAvg = FloatArray(7)
@@ -224,6 +226,7 @@ class SongIqEngine(
             ringCount = 0
             ringHead = 0
             lastShiftTimeMs = 0L
+            lastMasterTeleportMs = Long.MIN_VALUE
             masterTeleportStep = 0
             onsetCount = 0
             onsetHead = 0
@@ -692,7 +695,8 @@ class SongIqEngine(
             outputKind = outputKind,
             deviceCategory100M = deviceCategory100M,
             learnedTasteResidual = learnedTasteResidual,
-            sectionTransitionReason = transitionReason
+            sectionTransitionReason = transitionReason,
+            nowMs = nowMs
         )
     }
 
@@ -1560,7 +1564,8 @@ class SongIqEngine(
         outputKind: ConnectedOutputKind? = null,
         deviceCategory100M: DeviceCategory100M? = null,
         learnedTasteResidual: com.example.data.StudioStorageRepository.DeviceTasteResidual? = null,
-        sectionTransitionReason: String = ""
+        sectionTransitionReason: String = "",
+        nowMs: Long = System.currentTimeMillis()
     ): AdaptationResult {
         val resolvedKind = resolveOutputKind(effectiveTarget, outputKind)
         val genreFirstMeta = track.genreFirstMetaText.ifBlank { track.displayTitle }
@@ -1717,6 +1722,10 @@ class SongIqEngine(
         } else {
             rawSpatialDecision
         }
+        val dolbyWidthAlreadyRemapped = dolbySynergyActive &&
+            pahariMatch == null &&
+            activeAllGenre != null &&
+            !rawSpatialDecision.phoneManifold5MActive
 
         // AI #2 (Song-Aware Judge AI + Industry/User/1M-Stereo/11M-Bank Arbitrator):
         val industryCandidate = buildIndustryDspCandidate(trackFlavor, effectiveTarget, vocalEnergy, bassEnergy)
@@ -2081,7 +2090,14 @@ class SongIqEngine(
         var targetMean = 0f
         for (v in targetBands) targetMean += v
         targetMean /= 10f
-        for (i in 0 until 10) targetBands[i] -= targetMean
+        for (i in 0 until 10) {
+            val rawSub = targetBands[i] - targetMean
+            targetBands[i] = if (i in 4..7 && targetMean > 0f) {
+                max(rawSub, minOf(targetBands[i], -0.5f))
+            } else {
+                rawSub
+            }
+        }
 
         val eqMaxRange = if (dolbySynergyActive) 3.5f else 10.0f
         if (learnedTasteResidual != null && learnedTasteResidual.hasLearnedTaste) {
@@ -2105,7 +2121,13 @@ class SongIqEngine(
             }
             mean /= 10f
             for (i in 0 until 10) {
-                finalBands[i] = (((finalBands[i] - mean) * 10f).roundToInt() / 10f).coerceIn(-eqMaxRange, eqMaxRange)
+                val shifted = finalBands[i] - mean
+                val guarded = if (i in 4..7 && mean > 0f) {
+                    max(shifted, minOf(finalBands[i], -0.5f))
+                } else {
+                    shifted
+                }
+                finalBands[i] = ((guarded * 10f).roundToInt() / 10f).coerceIn(-eqMaxRange, eqMaxRange)
             }
         } else {
             for (i in 0 until 10) {
@@ -2128,11 +2150,31 @@ class SongIqEngine(
         } else {
             0f
         }
-        val rawSpatialWidth = if (canSpatial) (smoothValue(currentProfile.spatialWidth, spatialDecision.spatialWidth) + tasteWidthOffset).coerceIn(0.5f, 2.0f) else currentProfile.spatialWidth
-        val chosenSpatialWidth = if (dolbySynergyActive && canSpatial) rawSpatialWidth.coerceAtMost(1.08f) else rawSpatialWidth
+        val rawSpatialTargetWidth = if (dolbySynergyActive && !dolbyWidthAlreadyRemapped) {
+            HardwareDspController.remapDolbyWidth(spatialDecision.spatialWidth)
+        } else {
+            spatialDecision.spatialWidth
+        }
+        val chosenSpatialWidth = if (canSpatial) {
+            val smoothed = (smoothValue(currentProfile.spatialWidth, rawSpatialTargetWidth) + tasteWidthOffset)
+            if (dolbySynergyActive) ((smoothed.coerceIn(0.88f, 1.08f) * 100f).roundToInt() / 100f)
+            else smoothed.coerceIn(0.5f, 2.0f)
+        } else {
+            currentProfile.spatialWidth
+        }
         val chosenSpatialDepth = if (canSpatial) smoothValue(currentProfile.spatialDepth, spatialDecision.spatialDepth).coerceIn(0f, 1f) else currentProfile.spatialDepth
-        val rawSpatialRoom = if (canSpatial) smoothValue(currentProfile.spatialRoomSize, spatialDecision.spatialRoomSize).coerceIn(0f, 1f) else currentProfile.spatialRoomSize
-        val chosenSpatialRoom = if (dolbySynergyActive && canSpatial) rawSpatialRoom.coerceAtMost(0.12f) else rawSpatialRoom
+        val rawSpatialTargetRoom = if (dolbySynergyActive && !dolbyWidthAlreadyRemapped) {
+            HardwareDspController.remapDolbyRoom(spatialDecision.spatialRoomSize)
+        } else {
+            spatialDecision.spatialRoomSize
+        }
+        val chosenSpatialRoom = if (canSpatial) {
+            val smoothed = smoothValue(currentProfile.spatialRoomSize, rawSpatialTargetRoom)
+            if (dolbySynergyActive) ((smoothed.coerceIn(0.04f, 0.12f) * 100f).roundToInt() / 100f)
+            else smoothed.coerceIn(0f, 1f)
+        } else {
+            currentProfile.spatialRoomSize
+        }
         val baseDeHarsh = if (canSpatial) smoothValue(currentProfile.spatialDeHarshAmount, spatialDecision.spatialDeHarshAmount).coerceIn(0f, 1f) else currentProfile.spatialDeHarshAmount
         val chosenDeHarsh = when {
             canSpatial && (userPinnedTrebleAir || userPinnedVocalClarity) -> max(baseDeHarsh, 0.66f)
@@ -2151,13 +2193,18 @@ class SongIqEngine(
             0f
         }
         val chosenMsImagerEnabled = if (canMsImager) true else currentProfile.msImagerEnabled
-        val rawMsWidth = if (canMsImager) {
-            (smoothValue(currentProfile.msImagerWidth, spatialDecision.recommendedMsWidth) + melodyAirWeightDelta * 0.20f)
-                .coerceIn(0.60f, 1.50f)
+        val rawMsTargetWidth = if (dolbySynergyActive && !dolbyWidthAlreadyRemapped) {
+            HardwareDspController.remapDolbyWidth(spatialDecision.recommendedMsWidth)
+        } else {
+            spatialDecision.recommendedMsWidth
+        }
+        val chosenMsWidth = if (canMsImager) {
+            val smoothed = smoothValue(currentProfile.msImagerWidth, rawMsTargetWidth) + melodyAirWeightDelta * 0.20f
+            if (dolbySynergyActive) ((smoothed.coerceIn(0.88f, 1.08f) * 100f).roundToInt() / 100f)
+            else smoothed.coerceIn(0.60f, 1.50f)
         } else {
             currentProfile.msImagerWidth
         }
-        val chosenMsWidth = if (dolbySynergyActive && canMsImager) rawMsWidth.coerceAtMost(1.08f) else rawMsWidth
         val baseVocalFocus = if (canMsImager && canStereo) {
             (smoothValue(currentProfile.stereoVocalCenterFocus, spatialDecision.stereoVocalCenterFocus) + vocalWeightDelta * 0.24f)
                 .coerceIn(0.4f, 0.95f)
@@ -2234,16 +2281,14 @@ class SongIqEngine(
             currentProfile.limiterCeilingDb
         }
 
-        // Strict zero-volume-drop preamp clamp (-2.0..0.0 dB), coordinated with True-Peak Limiter AI headroom
-        val computedPreamp = ((-maxPos * 0.35f).coerceIn(-2.0f, 0.0f) * 10f).roundToInt() / 10f
-        val rawClampedPreamp = minOf(
-            computedPreamp,
-            minOf(balancedDynamics.preampDb, limiterAiDecision.preampDb)
-        ).coerceIn(-2.0f, 0.0f)
+        // Preamp compensation strictly proportional to max positive EQ boost (-0.25x, clamped -1.2..0.0 dB)
+        val computedPreamp = ((-(maxPos * 0.25f)).coerceIn(-1.2f, 0.0f) * 10f).roundToInt() / 10f
+        val volRatio = StudioAudioRuntime.liveMusicVolumeRatio.value
+        val volGuardedPreamp = if (volRatio > 0.85f) minOf(computedPreamp, -0.6f) else computedPreamp
         val baseClampedPreamp = if (userPinnedBassBoost) {
-            minOf(rawClampedPreamp, -0.8f).coerceIn(-2.0f, 0.0f)
+            minOf(volGuardedPreamp, -0.8f).coerceIn(-1.2f, 0.0f)
         } else {
-            rawClampedPreamp
+            volGuardedPreamp.coerceIn(-1.2f, 0.0f)
         }
 
         // Perceptual loudness-matched fast shift & anti-ducking preamp clamp (<= 0.4 dB drop on fast shifts, ±0.3 dB perceived loudness)
@@ -2342,7 +2387,9 @@ class SongIqEngine(
             shiftDelta = shiftDelta,
             effectiveTarget = effectiveTarget,
             anchor = masterAnchor,
-            teleportStep = masterTeleportStep
+            teleportStep = masterTeleportStep,
+            nowMs = nowMs,
+            lastTeleportMs = lastMasterTeleportMs
         )
         val masterChoreography = if (pahariMatch != null) {
             rawMasterChoreography.copy(
@@ -2364,6 +2411,7 @@ class SongIqEngine(
         }
         if (masterChoreography.shouldTeleport) {
             masterTeleportStep++
+            lastMasterTeleportMs = nowMs
         }
 
         val shortTitle = if (titleMeta.length > 22) titleMeta.take(20) + ".." else titleMeta
@@ -2500,8 +2548,10 @@ class SongIqEngine(
         val canSoundSeparationStrength = aiAllowsSoundSeparation &&
             aiAllowsSoundSeparationStrength &&
             !userOverrodeSoundSeparationStrength
+        val targetSepStrength = ((cappedSepStrength.coerceIn(0.65f, 1.30f) * 100f).roundToInt() / 100f)
         val resolvedRecommendedSepStrength = if (canSoundSeparationStrength) {
-            ((cappedSepStrength.coerceIn(0.65f, 1.30f) * 100f).roundToInt() / 100f)
+            val smoothed = smoothValue(currentProfile.soundSeparationStrength, targetSepStrength).coerceIn(0.65f, 1.30f)
+            if (dolbySynergyActive) smoothed.coerceAtMost(0.90f) else smoothed
         } else {
             currentProfile.soundSeparationStrength
         }

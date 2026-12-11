@@ -655,16 +655,20 @@ class AllGenreMusicManifold100M(
                 val pct = (a + (b - a) * alpha).roundToInt().coerceIn(20, 100)
                 flowMap[FLOW_NODE_KEYS[i]] = pct
             }
-            msWidth = ((bank.getByteAt(offsetA + 38).toInt() and 0xFF) / 100f)
-                .coerceIn(0.85f, if (dolbyAtmosSynergyEnabled) 1.08f else 1.42f)
+            val rawMsW = ((bank.getByteAt(offsetA + 38).toInt() and 0xFF) / 100f).coerceIn(0.85f, 1.42f)
+            msWidth = if (dolbyAtmosSynergyEnabled) HardwareDspController.remapDolbyWidth(rawMsW) else rawMsW
             subDrive = ((bank.getByteAt(offsetA + 39).toInt() and 0xFF) / 100f).coerceIn(0f, 0.85f)
             glueDrive = ((bank.getByteAt(offsetA + 40).toInt() and 0xFF) / 100f).coerceIn(0f, 0.75f)
             punchDrive = ((bank.getByteAt(offsetA + 41).toInt() and 0xFF) / 100f).coerceIn(0f, 0.85f)
-            spatialWidth = ((bank.getByteAt(offsetA + 42).toInt() and 0xFF) / 100f)
-                .coerceIn(0.80f, if (dolbyAtmosSynergyEnabled) 1.15f else 1.65f)
+            val rawSpW = ((bank.getByteAt(offsetA + 42).toInt() and 0xFF) / 100f).coerceIn(0.80f, 1.65f)
+            spatialWidth = if (dolbyAtmosSynergyEnabled) HardwareDspController.remapDolbyWidth(rawSpW) else rawSpW
             spatialDepth = ((bank.getByteAt(offsetA + 43).toInt() and 0xFF) / 100f).coerceIn(0.25f, 0.85f)
             preampDb = (bank.getByteAt(offsetA + 44).toInt() / 10f).coerceIn(-2.0f, 0.0f)
         } else {
+            if (dolbyAtmosSynergyEnabled) {
+                msWidth = HardwareDspController.remapDolbyWidth(msWidth)
+                spatialWidth = HardwareDspController.remapDolbyWidth(spatialWidth)
+            }
             val base10 = base10BandForGenre(family)
             for (v in base10) band10.add(v.coerceIn(-gainCap, gainCap))
             val base15 = base15BandForGenre(family)
@@ -766,7 +770,9 @@ class AllGenreMusicManifold100M(
             spatialMode = spatialMode,
             spatialWidth = spatialWidth,
             spatialDepth = spatialDepth,
-            spatialRoomSize = (spatialDepth * 0.52f).coerceIn(0.16f, 0.42f),
+            spatialRoomSize = (spatialDepth * 0.52f).coerceIn(0.16f, 0.42f).let {
+                if (dolbyAtmosSynergyEnabled) HardwareDspController.remapDolbyRoom(it) else it
+            },
             msWidthMultiplier = msWidth,
             vocalCenterFocus = vocalFocus,
             deHarshAmount = deHarsh,

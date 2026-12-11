@@ -25,6 +25,7 @@ import java.lang.management.ManagementFactory
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.log10
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -727,6 +728,137 @@ class SongMixerBetaEngineTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun stftStemSeparator_attenuatesCenteredVocalByAtLeast18DbAndPreservesStereoHarmonics() {
+        val sampleRate = SongMixerBetaEngine.OUTPUT_SAMPLE_RATE
+        val durationSec = 2.0f
+        val frames = (durationSec * sampleRate).toInt()
+        val outBlock = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+
+        // 1. Centered 1 kHz vocal-band sine wave (L == R) must attenuate >= 18 dB when VOC is muted
+        val centeredVocalPcm = synthToneStereoPcm(freqHz = 1000f, durationSeconds = durationSec, amplitude = 0.55f)
+        val engine = SongMixerBetaEngine()
+        engine.loadTestPcm(MixerDeckId.DECK_A, centeredVocalPcm, "Centered 1kHz Vocal", bpm = 120f)
+        engine.setCrossfader(-1.0f)
+        engine.setDeckControlMode(MixerDeckId.DECK_A, DeckControlMode.STEMS)
+        engine.setMuteFxEchoEnabled(MixerDeckId.DECK_A, false)
+        engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+
+        // Unity stems (1.0 / 1.0 / 1.0) -> COLA STFT must reconstruct within ~0.5 dB of input RMS
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 1.0f)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.HARMONICS, 1.0f)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 1.0f)
+        repeat(8) { engine.mixBlockZeroAlloc(outBlock) }
+        val vocalUnityRms = rmsOfInterleaved(outBlock)
+        val expectedInputRms = 0.55f / sqrt(2.0f)
+        val unityErrDb = abs(20f * log10((vocalUnityRms / expectedInputRms).coerceAtLeast(1e-6f)))
+        assertTrue(
+            "Unity STFT stem sum must match input RMS cleanly (errDb=$unityErrDb dB)",
+            unityErrDb < 0.75f
+        )
+
+        // Mute VOC (DRM=1.0, HRM=1.0, VOC=0.0)
+        engine.toggleStemMute(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS)
+        repeat(12) { engine.mixBlockZeroAlloc(outBlock) }
+        val vocalMutedRms = rmsOfInterleaved(outBlock)
+        val attenuationDb = 20f * log10((vocalMutedRms / vocalUnityRms.coerceAtLeast(1e-6f)).coerceAtLeast(1e-6f))
+        assertTrue(
+            "Centered 1 kHz vocal must be attenuated >= 18 dB when VOC is muted (measured=$attenuationDb dB)",
+            attenuationDb <= -18.0f
+        )
+        engine.release()
+
+        // 2. Hard-panned stereo harmonic signal (L = -R at 1.2 kHz + 4.5 kHz) must remain preserved when VOC is muted
+        val sideHarmonicPcm = ShortArray(frames * 2)
+        for (i in 0 until frames) {
+            val t = i.toDouble() / sampleRate.toDouble()
+            val sig = 0.30 * sin(2.0 * PI * 1200.0 * t) + 0.25 * sin(2.0 * PI * 4500.0 * t)
+            val sL = (sig * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+            val sR = (-sig * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+            sideHarmonicPcm[i * 2] = sL
+            sideHarmonicPcm[i * 2 + 1] = sR
+        }
+        val harmEngine = SongMixerBetaEngine()
+        harmEngine.loadTestPcm(MixerDeckId.DECK_A, sideHarmonicPcm, "Stereo Side Harmonics", bpm = 120f)
+        harmEngine.setCrossfader(-1.0f)
+        harmEngine.setDeckControlMode(MixerDeckId.DECK_A, DeckControlMode.STEMS)
+        harmEngine.setMuteFxEchoEnabled(MixerDeckId.DECK_A, false)
+        harmEngine.setPlayingForTest(MixerDeckId.DECK_A, true)
+
+        repeat(8) { harmEngine.mixBlockZeroAlloc(outBlock) }
+        val harmUnityRms = rmsOfInterleaved(outBlock)
+
+        harmEngine.toggleStemMute(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS)
+        repeat(12) { harmEngine.mixBlockZeroAlloc(outBlock) }
+        val harmVocMutedRms = rmsOfInterleaved(outBlock)
+        val harmDiffDb = 20f * log10((harmVocMutedRms / harmUnityRms.coerceAtLeast(1e-6f)).coerceAtLeast(1e-6f))
+        assertTrue(
+            "Hard-panned L=-R stereo harmonics must remain preserved when VOC is muted (delta=$harmDiffDb dB)",
+            harmDiffDb >= -1.5f
+        )
+
+        // Solo Harmonics (DRM=0, VOC=0, HRM=1) -> L=-R stereo harmonic stays preserved
+        harmEngine.toggleStemMute(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS)
+        repeat(12) { harmEngine.mixBlockZeroAlloc(outBlock) }
+        val harmSoloRms = rmsOfInterleaved(outBlock)
+        val harmSoloDiffDb = 20f * log10((harmSoloRms / harmUnityRms.coerceAtLeast(1e-6f)).coerceAtLeast(1e-6f))
+        assertTrue(
+            "Hard-panned L=-R stereo harmonics must remain preserved when only HRM is active (delta=$harmSoloDiffDb dB)",
+            harmSoloDiffDb >= -1.5f
+        )
+        harmEngine.release()
+    }
+
+    @Test
+    fun stftStemSeparator_hotPathAllocatesZeroHeapBytesWithMuteFxAndAllStemsActive() {
+        val engine = SongMixerBetaEngine()
+        val trackA = synthMultiBandStereoPcm(durationSeconds = 12.0f)
+        val trackB = synthMultiBandStereoPcm(durationSeconds = 12.0f)
+        engine.loadTestPcm(MixerDeckId.DECK_A, trackA, "STFT HotPath A", bpm = 126f)
+        engine.loadTestPcm(MixerDeckId.DECK_B, trackB, "STFT HotPath B", bpm = 122f)
+        engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+        engine.setPlayingForTest(MixerDeckId.DECK_B, true)
+        engine.setDeckControlMode(MixerDeckId.DECK_A, DeckControlMode.STEMS)
+        engine.setDeckControlMode(MixerDeckId.DECK_B, DeckControlMode.STEMS)
+        engine.setMuteFxEchoEnabled(MixerDeckId.DECK_A, true)
+        engine.setMuteFxEchoEnabled(MixerDeckId.DECK_B, true)
+        engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 0.0f)
+        engine.setStemGain(MixerDeckId.DECK_B, SongMixerBetaEngine.StemSlot.DRUMS, 0.85f)
+        engine.setCrossfader(0.0f)
+
+        val outPcm = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+        for (i in 0 until 600) {
+            engine.mixBlockZeroAlloc(outPcm)
+        }
+
+        val threadMx = ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean
+        if (threadMx != null && threadMx.isThreadAllocatedMemorySupported) {
+            if (!threadMx.isThreadAllocatedMemoryEnabled) {
+                threadMx.isThreadAllocatedMemoryEnabled = true
+            }
+            threadMx.currentThreadAllocatedBytes
+            var minAllocated = Long.MAX_VALUE
+            var pass = 0
+            while (pass < 4) {
+                val before = threadMx.currentThreadAllocatedBytes
+                for (block in 0 until 500) {
+                    engine.mixBlockZeroAlloc(outPcm)
+                }
+                val after = threadMx.currentThreadAllocatedBytes
+                val delta = (after - before).coerceAtLeast(0L)
+                if (delta < minAllocated) minAllocated = delta
+                if (minAllocated == 0L) break
+                pass++
+            }
+            assertEquals(
+                "STFT stem-mixing hot path must allocate 0 heap bytes across 500 blocks, but measured $minAllocated bytes",
+                0L,
+                minAllocated
+            )
+        }
+        engine.release()
     }
 }
 

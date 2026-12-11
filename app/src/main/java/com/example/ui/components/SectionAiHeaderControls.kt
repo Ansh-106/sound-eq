@@ -75,7 +75,13 @@ fun SectionAiHeaderControls(
 
     val statusText = when {
         !masterAiEnabled -> "Master AI OFF • $subtitle"
-        manualLocked -> "Manual Lock • $subtitle"
+        manualLocked -> if (subtitle.startsWith("Pinned", ignoreCase = true) ||
+            subtitle.startsWith("Manual", ignoreCase = true)
+        ) {
+            subtitle
+        } else {
+            "Pinned • $subtitle"
+        }
         sectionAiEnabled -> subtitle
         else -> "Manual • $subtitle"
     }
@@ -252,9 +258,7 @@ fun SectionAiHeaderControls(
                     color = studioColors.bypassAmberContainer,
                     shape = RoundedCornerShape(999.dp),
                     border = BorderStroke(0.5.dp, studioColors.bypassAmber.copy(alpha = 0.7f)),
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .testTag("manual_lock_pill_$sectionKey")
+                    modifier = Modifier.testTag("manual_lock_pill_$sectionKey")
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -263,18 +267,18 @@ fun SectionAiHeaderControls(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Lock,
-                            contentDescription = "Manual override locked",
+                            contentDescription = "Manual override pinned",
                             tint = studioColors.bypassAmber,
                             modifier = Modifier.size(12.dp)
                         )
                         Text(
-                            text = if (sectionKey == "presets") "Manual • Paused for song" else "Manual Lock",
+                            text = if (sectionKey == "presets") "Manual • Paused for song" else "Pinned",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Medium,
                             color = studioColors.bypassAmber,
                             maxLines = 1,
                             softWrap = false,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Clip
                         )
                     }
                 }

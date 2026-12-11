@@ -163,6 +163,32 @@ object StudioAudioRuntime {
         private set
 
     @Volatile
+    var teleportSyncPhaseRad: Float = 0f
+        private set
+
+    @Volatile
+    var isTeleportGlideActive: Boolean = false
+        private set
+
+    @Volatile
+    var onTeleportPhaseSyncCallback: ((Float) -> Unit)? = null
+
+    @Volatile
+    private var teleportStartX: Float = 0.50f
+
+    @Volatile
+    private var teleportStartY: Float = 0.50f
+
+    @Volatile
+    private var teleportTargetX: Float = 0.50f
+
+    @Volatile
+    private var teleportTargetY: Float = 0.50f
+
+    @Volatile
+    private var teleportGlideStartMs: Long = 0L
+
+    @Volatile
     var liveMasterX: Float = 0.50f
         private set
 
@@ -189,6 +215,8 @@ object StudioAudioRuntime {
     const val QUIET_PASSAGE_HOLD_MS = 4000L
     const val BLUETOOTH_VIDEO_SWITCH_DEBOUNCE_MS = 350L
     const val BLUETOOTH_ORBIT_TICK_INTERVAL_MS = 220L
+    const val TELEPORT_GLIDE_DURATION_MS = 150L
+    const val TELEPORT_GLIDE_TICK_MS = 40L
 
     @Volatile
     private var lastActivePlaybackMs: Long = 0L
@@ -1484,9 +1512,37 @@ object StudioAudioRuntime {
      * When playing, either holds rock-solid center (vocals/podcasts), glides smoothly, or executes
      * an instantaneous **AI TELEPORT** jump on song drops & mid-song shifts!
      */
+    private fun computeLandingPhaseRad(dx: Float, dy: Float): Float {
+        if (kotlin.math.hypot(dx, dy) < 0.001f) return 0f
+        var angle = kotlin.math.atan2(dx.toDouble(), (-dy).toDouble()).toFloat()
+        val twoPi = (2.0 * kotlin.math.PI).toFloat()
+        if (angle < 0f) angle += twoPi
+        return angle.coerceIn(0f, twoPi)
+    }
+
+    /**
+     * Advances the active 150 ms smooth teleport glide toward `(teleportTargetX, teleportTargetY)`.
+     * Zero allocations per tick. Returns `true` while gliding, `false` when landed/inactive.
+     */
+    fun stepTeleportGlideZeroAlloc(nowMs: Long = android.os.SystemClock.uptimeMillis()): Boolean {
+        if (!isTeleportGlideActive) return false
+        val elapsed = (nowMs - teleportGlideStartMs).coerceAtLeast(0L)
+        val rawT = (elapsed.toFloat() / TELEPORT_GLIDE_DURATION_MS.toFloat()).coerceIn(0.25f, 1f)
+        if (rawT >= 1f) {
+            isTeleportGlideActive = false
+            updateLiveMasterPosition(teleportTargetX, teleportTargetY, applyHardwareDsp = true)
+            return false
+        }
+        val nextX = teleportStartX + (teleportTargetX - teleportStartX) * rawT
+        val nextY = teleportStartY + (teleportTargetY - teleportStartY) * rawT
+        updateLiveMasterPosition(nextX, nextY, applyHardwareDsp = true)
+        return true
+    }
+
     fun applyAiMasterChoreography(
         decision: Master360MotionEngine.AiMasterChoreographyDecision,
-        isAudioActive: Boolean = _isAudioActive.value
+        isAudioActive: Boolean = _isAudioActive.value,
+        glideAsync: Boolean = _isServiceRunning.value || isOrbitLoopActive
     ) {
         aiChoreoShouldRotate = decision.shouldRotate
         aiChoreoPattern = decision.effectivePattern
@@ -1500,6 +1556,7 @@ object StudioAudioRuntime {
 
         if (!isAudioActive || activeBypass) {
             aiTeleportHoldUntilMs = 0L
+            isTeleportGlideActive = false
             _masterMotionDirective.value = if (activeBypass) "BYPASSED" else "PAUSED • WAITING FOR MUSIC"
             val anchor = activeProfileSnapshot.speakerPositions[SpeakerNode.MASTER.key]
                 ?: SpeakerCoordinate(0.50f, 0.50f)
@@ -1513,6 +1570,7 @@ object StudioAudioRuntime {
 
         if (isBluetoothVideoPlaybackActive()) {
             aiTeleportHoldUntilMs = 0L
+            isTeleportGlideActive = false
             _masterMotionDirective.value = "BT VIDEO SYNC • PAUSED"
             val anchor = activeProfileSnapshot.speakerPositions[SpeakerNode.MASTER.key]
                 ?: SpeakerCoordinate(0.50f, 0.50f)
@@ -1525,12 +1583,35 @@ object StudioAudioRuntime {
         if (decision.shouldTeleport && decision.teleportTarget != null) {
             val origin = _liveMasterPosition.value
             val target = decision.teleportTarget
+            val anchor = activeProfileSnapshot.speakerPositions[SpeakerNode.MASTER.key]
+                ?: SpeakerCoordinate(0.50f, 0.50f)
+            val landingPhase = computeLandingPhaseRad(target.x - anchor.x, target.y - anchor.y)
+            teleportSyncPhaseRad = landingPhase
+            onTeleportPhaseSyncCallback?.invoke(landingPhase)
+
             _masterTeleportOrigin.value = origin
             _masterTeleportNonce.value = _masterTeleportNonce.value + 1L
-            aiTeleportHoldUntilMs = android.os.SystemClock.uptimeMillis() + decision.teleportHoldMs.coerceIn(600L, 3000L)
-            updateLiveMasterPosition(target.x, target.y, applyHardwareDsp = true)
+            val now = android.os.SystemClock.uptimeMillis()
+            val holdMs = decision.teleportHoldMs.coerceIn(600L, 3000L)
+            if (glideAsync) {
+                teleportStartX = origin.x
+                teleportStartY = origin.y
+                teleportTargetX = target.x
+                teleportTargetY = target.y
+                teleportGlideStartMs = now
+                isTeleportGlideActive = true
+                aiTeleportHoldUntilMs = now + TELEPORT_GLIDE_DURATION_MS + holdMs
+                val step1X = origin.x + (target.x - origin.x) * 0.25f
+                val step1Y = origin.y + (target.y - origin.y) * 0.25f
+                updateLiveMasterPosition(step1X, step1Y, applyHardwareDsp = true)
+            } else {
+                isTeleportGlideActive = false
+                aiTeleportHoldUntilMs = now + holdMs
+                updateLiveMasterPosition(target.x, target.y, applyHardwareDsp = true)
+            }
         } else if (!decision.shouldRotate) {
             aiTeleportHoldUntilMs = 0L
+            isTeleportGlideActive = false
             val anchor = activeProfileSnapshot.speakerPositions[SpeakerNode.MASTER.key]
                 ?: SpeakerCoordinate(0.50f, 0.50f)
             updateLiveMasterPosition(anchor.x, anchor.y, applyHardwareDsp = true)
@@ -1629,6 +1710,7 @@ object StudioAudioRuntime {
         _rtaBins.value = ZERO_RTA_BINS
         _acousticFocusPoint.value = SpeakerCoordinate(0.5f, 0.5f)
         aiTeleportHoldUntilMs = 0L
+        isTeleportGlideActive = false
         _masterMotionDirective.value = if (!master360OrbitEnabled || masterOrbitMode == MasterOrbitMode.STATIC_CENTER) {
             "CENTER FIXED"
         } else {

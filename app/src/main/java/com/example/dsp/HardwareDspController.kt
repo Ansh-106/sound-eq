@@ -726,14 +726,32 @@ class HardwareDspController {
             val safeGain = sanitizeFloat(band.gainDb, 0f)
             band.copy(gainDb = ((safeGain.coerceIn(-3.5f, 3.5f) * 10f).roundToInt() / 10f))
         }
+        val rawSpatialWidth = sanitizeFloat(profile.spatialWidth, 1.00f)
+        val shapedSpatialWidth = if (rawSpatialWidth in 0.88f..1.08f) {
+            rawSpatialWidth
+        } else {
+            remapDolbyWidth(rawSpatialWidth)
+        }
+        val rawSpatialRoom = sanitizeFloat(profile.spatialRoomSize, 0.08f)
+        val shapedSpatialRoom = if (rawSpatialRoom in 0.04f..0.12f) {
+            rawSpatialRoom
+        } else {
+            remapDolbyRoom(rawSpatialRoom)
+        }
+        val rawMsWidth = sanitizeFloat(profile.msImagerWidth, 1.00f)
+        val shapedMsWidth = if (rawMsWidth in 0.88f..1.08f) {
+            rawMsWidth
+        } else {
+            remapDolbyWidth(rawMsWidth)
+        }
         val shaped = profile.copy(
             bands = clampedBands,
             bands15 = clampedBands15,
             peqBands = clampedPeqBands,
             subMonoCutoffHz = profile.subMonoCutoffHz.coerceIn(120, 140),
-            spatialWidth = sanitizeFloat(profile.spatialWidth, 1.08f).coerceIn(0.5f, 1.08f),
-            spatialRoomSize = sanitizeFloat(profile.spatialRoomSize, 0.12f).coerceIn(0f, 0.12f),
-            msImagerWidth = sanitizeFloat(profile.msImagerWidth, 1.0f).coerceIn(0.6f, 1.08f),
+            spatialWidth = shapedSpatialWidth,
+            spatialRoomSize = shapedSpatialRoom,
+            msImagerWidth = shapedMsWidth,
             subExciterAmount = ((sanitizeFloat(profile.subExciterAmount, 0.5f) * 0.65f * 100f).roundToInt() / 100f)
                 .coerceIn(0f, 1f),
             multibandGlueAmount = ((sanitizeFloat(profile.multibandGlueAmount, 0.5f) * 0.65f * 100f).roundToInt() / 100f)
@@ -1276,11 +1294,11 @@ class HardwareDspController {
                 }
             }
             if (isPhoneSpeaker) {
-                if (fc in 400f..650f) gain -= 1.35f
-                if (fc in 3500f..5000f) gain -= deHarsh * 1.15f
-                else if (fc in 1800f..2800f && gain > 1.4f) gain -= deHarsh * 0.55f
+                if (fc in 400f..650f) gain -= 1.05f
+                if (fc in 3500f..5000f) gain -= deHarsh * 0.55f
+                else if (fc in 1800f..2800f && gain > 1.6f) gain -= deHarsh * 0.28f
             } else if (spatialActive && fc in 3500f..5000f && gain > 2.2f) {
-                gain -= deHarsh * 0.75f
+                gain -= deHarsh * 0.36f
             }
             // Volume-Aware Fletcher-Munson Loudness Contour Layer (0 KB overhead)
             val isMicroDriver = isPhoneSpeaker || (effectiveTarget == AudioTarget.BLUETOOTH && isBluetoothEarbudsRoute)
@@ -1338,10 +1356,15 @@ class HardwareDspController {
         }
         val preAvg = if (preWeightTotal > 0f) preWeightedSum / preWeightTotal else 0f
         val mbcLift = if (shaped.multibandGlueEnabled && shaped.multibandGlueAmount > 0.01f) {
+            val isBt = isBluetoothTargetOrRoute(effectiveTarget)
+            val s0 = resolveMbcBandSpec(0, shaped, isBt, dolbySynergyActive = isDolbySynergyActive)
+            val s1 = resolveMbcBandSpec(1, shaped, isBt, dolbySynergyActive = isDolbySynergyActive)
+            val s2 = resolveMbcBandSpec(2, shaped, isBt, dolbySynergyActive = isDolbySynergyActive)
+            val s3 = resolveMbcBandSpec(3, shaped, isBt, dolbySynergyActive = isDolbySynergyActive)
+            val weighted = (s0.postGainDb * 0.25f) + (s1.postGainDb * 0.20f) + (s2.postGainDb * 0.35f) + (s3.postGainDb * 0.20f)
             when (shaped.masterDsp) {
-                MasterDspMode.LATE_NIGHT_LOUDNESS -> 1.8f
-                MasterDspMode.CLUB_PUNCH -> 0.8f
-                else -> sanitizeFloat(shaped.multibandGlueAmount, 0.5f) * 0.6f
+                MasterDspMode.LATE_NIGHT_LOUDNESS -> maxOf(weighted, 1.8f)
+                else -> weighted
             }
         } else 0f
         val netPerceivedDb = effectivePreamp + (preAvg * 0.55f) + (postAvg * 0.45f) + mbcLift
@@ -1760,21 +1783,21 @@ class HardwareDspController {
             val resolvedSpatialMode = resolveEffectiveSpatialMode(profile, effectiveTarget)
             when {
                 resolvedSpatialMode == SpatialRenderMode.HYBRID_HRTF_XTC -> {
-                    outGains[4] -= deHarsh * (if (isPhoneSpeaker) 0.52f else 0.32f)
-                    outGains[5] -= deHarsh * (if (isPhoneSpeaker) 0.58f else 0.36f)
-                    outGains[6] += (wideDelta * 0.28f) - (deHarsh * (if (isPhoneSpeaker) 0.72f else 0.50f))
+                    outGains[4] -= deHarsh * (if (isPhoneSpeaker) 0.24f else 0.14f)
+                    outGains[5] -= deHarsh * (if (isPhoneSpeaker) 0.26f else 0.16f)
+                    outGains[6] += (wideDelta * 0.28f) - (deHarsh * (if (isPhoneSpeaker) 0.32f else 0.22f))
                     outGains[7] += wideDelta * (if (isPhoneSpeaker) 0.62f else 0.82f)
                 }
                 resolvedSpatialMode == SpatialRenderMode.CROSSTALK_CANCEL || isPhoneSpeaker -> {
-                    outGains[4] -= deHarsh * (if (isPhoneSpeaker) 0.55f else 0.36f)
-                    outGains[5] -= deHarsh * (if (isPhoneSpeaker) 0.60f else 0.40f)
-                    outGains[6] -= deHarsh * (if (isPhoneSpeaker) 0.75f else 0.55f)
+                    outGains[4] -= deHarsh * (if (isPhoneSpeaker) 0.25f else 0.16f)
+                    outGains[5] -= deHarsh * (if (isPhoneSpeaker) 0.27f else 0.18f)
+                    outGains[6] -= deHarsh * (if (isPhoneSpeaker) 0.34f else 0.24f)
                     outGains[7] += wideDelta * 0.52f
                 }
                 else -> {
-                    outGains[4] -= deHarsh * 0.22f
-                    outGains[5] -= deHarsh * 0.28f
-                    outGains[6] += (wideDelta * 0.45f) - (deHarsh * 0.45f)
+                    outGains[4] -= deHarsh * 0.10f
+                    outGains[5] -= deHarsh * 0.12f
+                    outGains[6] += (wideDelta * 0.45f) - (deHarsh * 0.20f)
                     outGains[7] += wideDelta * 0.75f
                 }
             }
@@ -1824,16 +1847,16 @@ class HardwareDspController {
             outGains[7] += msDelta * 0.48f
         }
 
-        // 4. Upper-mid / sibilance guardrail: prevent stacked 2.8–10 kHz harshness
-        val maxUpperMid = 2.2f - (deHarsh * 0.65f)
+        // 4. Upper-mid / sibilance guardrail: preserve crisp clarity while preventing harshness
+        val maxUpperMid = 2.6f - (deHarsh * 0.35f)
         if (outGains[4] > maxUpperMid) {
-            outGains[4] = maxUpperMid + (outGains[4] - maxUpperMid) * 0.25f
+            outGains[4] = maxUpperMid + (outGains[4] - maxUpperMid) * 0.30f
         }
         if (outGains[5] > maxUpperMid - 0.1f) {
-            outGains[5] = (maxUpperMid - 0.1f) + (outGains[5] - (maxUpperMid - 0.1f)) * 0.22f
+            outGains[5] = (maxUpperMid - 0.1f) + (outGains[5] - (maxUpperMid - 0.1f)) * 0.28f
         }
         if (outGains[6] > maxUpperMid - 0.2f) {
-            outGains[6] = (maxUpperMid - 0.2f) + (outGains[6] - (maxUpperMid - 0.2f)) * 0.20f
+            outGains[6] = (maxUpperMid - 0.2f) + (outGains[6] - (maxUpperMid - 0.2f)) * 0.26f
         }
 
         for (i in outGains.indices) {
@@ -2301,7 +2324,7 @@ class HardwareDspController {
                 maxBoost = max(maxBoost, 6.2f)
             }
             if (maxBoost + effectivePreamp > 0f) {
-                effectivePreamp = (-maxBoost * 0.42f).coerceIn(-6.0f, 0.0f)
+                effectivePreamp = (-maxBoost * 0.25f).coerceIn(-1.6f, 0.0f)
             }
         }
         if (profile.soundSeparationEnabled && effectivePreamp > SOUND_SEPARATION_HEADROOM_DB) {
@@ -2313,7 +2336,7 @@ class HardwareDspController {
             val highFactor = ((volRatio - 0.85f) / 0.15f).coerceIn(0f, 1f)
             val highVolPreampCap = when {
                 profile.soundSeparationEnabled && isMicroDriver -> SOUND_SEPARATION_HEADROOM_DB - 1.0f * highFactor
-                profile.soundSeparationEnabled -> SOUND_SEPARATION_HEADROOM_DB - 0.6f * highFactor
+                profile.soundSeparationEnabled -> SOUND_SEPARATION_HEADROOM_DB - 0.7f * highFactor
                 isMicroDriver -> -1.2f - 0.8f * highFactor
                 else -> -1.0f - 0.5f * highFactor
             }
@@ -2801,48 +2824,48 @@ class HardwareDspController {
                 (88f - (glue - 0.5f) * 16f).coerceIn(68f, 108f)
             },
             ratio = if (dolbySynergyActive) {
-                (1.8f + (glue - 0.5f) * 0.4f).coerceIn(1.5f, 2.3f)
+                (1.45f + (glue - 0.5f) * 0.30f).coerceIn(1.25f, 1.85f)
             } else {
-                (2.35f + (glue - 0.5f) * 0.65f).coerceIn(1.9f, 3.35f)
+                (1.75f + (glue - 0.5f) * 0.45f).coerceIn(1.45f, 2.35f)
             },
-            thresholdDb = if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) -16.5f else -18.0f,
+            thresholdDb = if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) -14.5f else -15.5f,
             postGainDb = if (dolbySynergyActive) {
-                (if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) 0.65f else glue * 0.45f)
+                (if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) 1.05f else 0.40f + glue * 0.45f)
             } else {
-                if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) 1.50f else (0.45f + glue * 0.85f)
+                if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) 2.25f else (1.30f + glue * 0.90f)
             }
         )
         1 -> MbcBandSpec(
             attackMs = if (isBtTarget) 12f else 18f,
             releaseMs = if (isBtTarget) 85f else 110f,
-            ratio = (1.45f + (glue - 0.5f) * 0.25f).coerceIn(1.2f, 1.95f),
-            thresholdDb = -19.0f,
+            ratio = (1.28f + (glue - 0.5f) * 0.20f).coerceIn(1.15f, 1.65f),
+            thresholdDb = -16.0f,
             postGainDb = when {
-                dolbySynergyActive -> if (profile.soundSeparationEnabled) -0.15f else 0.0f
-                profile.soundSeparationEnabled -> -0.45f
-                else -> 0.05f
+                dolbySynergyActive -> if (profile.soundSeparationEnabled) 0.10f else 0.20f
+                profile.soundSeparationEnabled -> -0.15f
+                else -> 0.35f
             }
         )
         2 -> MbcBandSpec(
             attackMs = if (isBtTarget) 10f else 15f,
             releaseMs = if (isBtTarget) 80f else 98f,
-            ratio = if (dolbySynergyActive) 1.15f else 1.12f,
-            thresholdDb = -17.5f,
+            ratio = if (dolbySynergyActive) 1.10f else 1.08f,
+            thresholdDb = -14.5f,
             postGainDb = when {
-                dolbySynergyActive -> if (profile.soundSeparationEnabled || profile.vocalClarity) 0.45f else 0.25f
-                profile.soundSeparationEnabled || profile.vocalClarity -> 1.15f
-                else -> 0.55f
+                dolbySynergyActive -> if (profile.soundSeparationEnabled || profile.vocalClarity) 0.80f else 0.55f
+                profile.soundSeparationEnabled || profile.vocalClarity -> 2.05f
+                else -> 1.45f
             }
         )
         else -> MbcBandSpec(
             attackMs = if (isBtTarget) 12f else 17f,
             releaseMs = if (isBtTarget) 70f else 82f,
-            ratio = (1.55f + deHarsh * 0.55f).coerceIn(1.35f, 2.45f),
-            thresholdDb = if (spatialActive) -19.5f else -18.0f,
+            ratio = (1.32f + deHarsh * 0.35f).coerceIn(1.20f, 1.85f),
+            thresholdDb = if (spatialActive) -16.0f else -15.0f,
             postGainDb = when {
-                dolbySynergyActive -> if (profile.trebleAir) 0.30f else 0.15f
-                profile.trebleAir -> 0.95f
-                else -> 0.45f
+                dolbySynergyActive -> if (profile.trebleAir) 0.65f else 0.40f
+                profile.trebleAir -> 1.75f
+                else -> 1.25f
             }
         )
     }
@@ -2958,6 +2981,26 @@ class HardwareDspController {
         const val LIVE_DJ_FX_FILTER_DEADZONE = 0.02f
         internal val POST_EQ_CUTOFFS_HZ = floatArrayOf(120f, 220f, 360f, 1100f, 2800f, 5500f, 10000f, 20000f)
         internal val POST_EQ_CENTERS_HZ = floatArrayOf(65f, 165f, 280f, 630f, 1750f, 3920f, 7400f, 14140f)
+
+        /**
+         * Proportionally remaps spatial / M/S width (`0.75..1.55`) into the cooperative
+         * Dolby Synergy range (`0.88..1.08`) so sliders keep dynamic song-to-song movement.
+         */
+        fun remapDolbyWidth(raw: Float): Float {
+            if (!raw.isFinite()) return 0.98f
+            val norm = ((raw.coerceIn(0.75f, 1.55f) - 0.75f) / 0.80f).coerceIn(0f, 1f)
+            return ((0.88f + norm * 0.20f) * 100f).roundToInt() / 100f
+        }
+
+        /**
+         * Proportionally remaps virtual room reflection size (`0.04..0.42`) into the cooperative
+         * Dolby Synergy range (`0.04..0.12`) so sliders adapt gently without reverb smearing.
+         */
+        fun remapDolbyRoom(raw: Float): Float {
+            if (!raw.isFinite()) return 0.08f
+            val norm = ((raw.coerceIn(0.04f, 0.42f) - 0.04f) / 0.38f).coerceIn(0f, 1f)
+            return ((0.04f + norm * 0.08f) * 100f).roundToInt() / 100f
+        }
 
         private val SURROUND_KEYS = setOf(
             SpeakerNode.SL.key,

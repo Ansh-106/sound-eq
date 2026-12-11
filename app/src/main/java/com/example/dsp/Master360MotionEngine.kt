@@ -31,17 +31,19 @@ import kotlin.math.sin
  */
 object Master360MotionEngine {
 
+    const val TELEPORT_COOLDOWN_MS = 8000L
+
     private val defaultNodeCoords = SpeakerNode.defaultNormalizedPositions()
 
     data class SurroundAcousticCues(
         val masterX: Float,
         val masterY: Float,
         val azimuthDeg: Float,
-        val lrPanOffset: Float,        // -0.62 (Left) .. +0.62 (Right) musical ILD bias
+        val lrPanOffset: Float,        // -0.22 (Left) .. +0.22 (Right) musical ILD bias
         val frontRearFactor: Float,    // +1.0 = Front (0°), -1.0 = Rear (180°)
-        val rearPinnaShadeDb: Float,   // -2.0..+1.1 dB (4-8 kHz front-vs-rear pinna cue)
-        val rearWarmthDb: Float,       // -0.4..+1.2 dB (250-500 Hz rear wrap warmth)
-        val frontAirBoostDb: Float     // -0.85..+0.90 dB (10-16 kHz front presence)
+        val rearPinnaShadeDb: Float,   // -0.8..+0.7 dB (4-8 kHz front-vs-rear pinna cue)
+        val rearWarmthDb: Float,       // -0.2..+0.4 dB (250-500 Hz rear wrap warmth)
+        val frontAirBoostDb: Float     // -0.3..+0.7 dB (10-16 kHz front presence)
     )
 
     data class AiMasterChoreographyDecision(
@@ -180,7 +182,9 @@ object Master360MotionEngine {
         shiftDelta: Float = 0f,
         effectiveTarget: AudioTarget = AudioTarget.BLUETOOTH,
         anchor: SpeakerCoordinate = SpeakerCoordinate(0.50f, 0.50f),
-        teleportStep: Int = 0
+        teleportStep: Int = 0,
+        nowMs: Long = 0L,
+        lastTeleportMs: Long = Long.MIN_VALUE
     ): AiMasterChoreographyDecision {
         val lower = trackTitle.lowercase()
         val sub = if (fft7.isNotEmpty() && fft7[0].isFinite()) fft7[0].coerceIn(0f, 3f) else 0.7f
@@ -297,17 +301,16 @@ object Master360MotionEngine {
         val snappedSpeed = ((baseSpeed * 100f).roundToInt() / 100f).coerceIn(0.15f, 1.50f)
         val snappedRadius = ((baseRadius * 100f).roundToInt() / 100f).coerceIn(0.08f, 0.34f)
 
-        // Rule 4: AI TELEPORT Trigger on Dramatic Musical Cues (Bass Drops, Risers, Chorus Snaps, Mid-Shifts)
-        val strongBassDrop = bassDelta >= 0.30f || (isMidShift && bassEnergy >= 1.45f && crestRatio >= 1.20f)
-        val strongHighRiser = highDelta >= 0.28f || (isMidShift && highEnergy >= 1.32f && abs(highDelta) >= 0.20f)
-        val strongVocalHook = vocalDelta >= 0.26f && vocalEnergy >= 1.12f
-        val strongMidShift = isMidShift && shiftDelta >= 0.26f
+        // Rule 4: AI TELEPORT Trigger ONLY on strong true climax spikes (bass >= 0.48, high >= 0.45) with 8s cooldown
+        val cooldownReady = nowMs <= 0L || lastTeleportMs == Long.MIN_VALUE || (nowMs - lastTeleportMs) >= TELEPORT_COOLDOWN_MS
+        val strongBassDrop = bassDelta >= 0.48f
+        val strongHighRiser = highDelta >= 0.45f
 
-        if (strongBassDrop || strongHighRiser || strongVocalHook || strongMidShift) {
+        if (cooldownReady && (strongBassDrop || strongHighRiser)) {
             val (targetCoord, cueTag) = chooseTeleportTarget(
                 strongBassDrop = strongBassDrop,
                 strongHighRiser = strongHighRiser,
-                strongVocalHook = strongVocalHook,
+                strongVocalHook = false,
                 trackFlavor = trackFlavor,
                 anchor = anchor,
                 radius = snappedRadius,
@@ -322,9 +325,9 @@ object Master360MotionEngine {
                 recommendedRadius = jumpRadius,
                 shouldTeleport = true,
                 teleportTarget = targetCoord,
-                teleportHoldMs = if (strongVocalHook) 1800L else 1400L,
+                teleportHoldMs = 1400L,
                 directiveLabel = "AI TELEPORT • $cueTag",
-                reason = "Instantaneous 360° surround jump triggered by song dynamics"
+                reason = "Smooth 360° surround jump triggered by major musical climax"
             )
         }
 
@@ -353,34 +356,35 @@ object Master360MotionEngine {
         effectiveTarget: AudioTarget,
         anchor: SpeakerCoordinate,
         radius: Float,
-        teleportStep: Int
+        teleportStep: Int,
+        nowMs: Long = 0L,
+        lastTeleportMs: Long = Long.MIN_VALUE
     ): AiMasterChoreographyDecision? {
+        if (nowMs > 0L && lastTeleportMs != Long.MIN_VALUE && (nowMs - lastTeleportMs) < TELEPORT_COOLDOWN_MS) {
+            return null
+        }
         val lower = trackTitle.lowercase()
         if (trackFlavor == "Crystal Acoustic" || trackFlavor == "FPS Esports" || vocalStableRegex.containsMatchIn(lower)) {
             return null
         }
         val curBass = ((currentFft7.getOrElse(0) { 0f }) + (currentFft7.getOrElse(1) { 0f })) * 0.5f
         val prevBass = ((previousFft7.getOrElse(0) { 0f }) + (previousFft7.getOrElse(1) { 0f })) * 0.5f
-        val curVocal = ((currentFft7.getOrElse(3) { 0f }) + (currentFft7.getOrElse(4) { 0f })) * 0.5f
-        val prevVocal = ((previousFft7.getOrElse(3) { 0f }) + (previousFft7.getOrElse(4) { 0f })) * 0.5f
         val curHigh = ((currentFft7.getOrElse(5) { 0f }) + (currentFft7.getOrElse(6) { 0f })) * 0.5f
         val prevHigh = ((previousFft7.getOrElse(5) { 0f }) + (previousFft7.getOrElse(6) { 0f })) * 0.5f
 
         val bassSpike = curBass - prevBass
-        val vocalSpike = curVocal - prevVocal
         val highSpike = curHigh - prevHigh
 
-        val strongBassDrop = bassSpike >= 0.42f && curBass >= 1.25f
-        val strongHighRiser = highSpike >= 0.38f && curHigh >= 1.15f
-        val strongVocalHook = vocalSpike >= 0.38f && curVocal >= 1.15f
-        if (!strongBassDrop && !strongHighRiser && !strongVocalHook) return null
+        val strongBassDrop = bassSpike >= 0.48f && curBass >= 1.25f
+        val strongHighRiser = highSpike >= 0.45f && curHigh >= 1.15f
+        if (!strongBassDrop && !strongHighRiser) return null
 
         val safeRadius = (radius * if (effectiveTarget == AudioTarget.PHONE_SPEAKER) 0.82f else 1.0f)
             .coerceIn(0.14f, 0.32f)
         val (targetCoord, cueTag) = chooseTeleportTarget(
             strongBassDrop = strongBassDrop,
             strongHighRiser = strongHighRiser,
-            strongVocalHook = strongVocalHook,
+            strongVocalHook = false,
             trackFlavor = trackFlavor,
             anchor = anchor,
             radius = safeRadius,
@@ -395,7 +399,7 @@ object Master360MotionEngine {
             teleportTarget = targetCoord,
             teleportHoldMs = 1400L,
             directiveLabel = "AI TELEPORT • $cueTag",
-            reason = "Instant live transient teleport on song climax"
+            reason = "Smooth live transient teleport on major climax"
         )
     }
 
@@ -461,18 +465,22 @@ object Master360MotionEngine {
         val normFront = (-dy / 0.34f).coerceIn(-1.0f, 1.0f) // +1 Front, -1 Rear
         val azDeg = if (hypot(dx, dy) < 0.008f) 0f else CoreTenBandDspEngine.computeAzimuthDegrees(dx, dy)
 
-        // Smooth musical ILD panning (±0.58 max so opposite ear stays warmly audible, never dead)
-        val lrPanOffset = (normX * 0.58f).coerceIn(-0.62f, 0.62f)
-        // Rear pinna head-shadowing: front = +1.0 dB crisp presence, rear = -1.9 dB wrap-behind shadow
+        // Natural musical ILD panning (±0.22 max so stereo field stays spacious without extreme ear pull)
+        val lrPanOffset = (normX * 0.22f).coerceIn(-0.22f, 0.22f)
+        // Subtle rear pinna head-shadowing: front = +0.7 dB presence, rear = -0.8 dB gentle shade
         val rearPinnaShadeDb = if (normFront >= 0f) {
-            normFront * 1.0f
+            normFront * 0.70f
         } else {
-            normFront * 1.9f
-        }.coerceIn(-2.0f, 1.1f)
-        // Rear warmth: +1.1 dB low-mid body when sound passes behind head
-        val rearWarmthDb = ((-normFront) * 1.1f).coerceIn(-0.4f, 1.2f)
-        // Frontal upper-air sparkle
-        val frontAirBoostDb = (normFront * 0.85f).coerceIn(-0.85f, 0.90f)
+            normFront * 0.80f
+        }.coerceIn(-0.8f, 0.7f)
+        // Subtle rear warmth: -0.2..+0.4 dB low-mid body when sound passes behind head
+        val rearWarmthDb = ((-normFront) * 0.40f).coerceIn(-0.2f, 0.4f)
+        // Subtle frontal upper-air sparkle: -0.3..+0.7 dB
+        val frontAirBoostDb = if (normFront >= 0f) {
+            normFront * 0.70f
+        } else {
+            normFront * 0.30f
+        }.coerceIn(-0.3f, 0.7f)
 
         return SurroundAcousticCues(
             masterX = sx,

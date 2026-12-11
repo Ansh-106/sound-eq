@@ -1394,7 +1394,7 @@ fun EqConsoleScreen(
                 sectionKey = "enhancers",
                 title = "PREAMP & QUICK ENHANCERS",
                 subtitle = if (enhancersLocked) {
-                    "Pinned / Manual Lock • AI builds around pinned enhancers"
+                    "Pinned • AI builds around it"
                 } else {
                     "Zero-Drop Preamp (-2.0..0.0 dB) & AI Smart Enhancers"
                 },

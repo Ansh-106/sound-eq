@@ -1102,11 +1102,11 @@ class ExampleRobolectricTest {
         val rightCues = Master360MotionEngine.computeSurroundCues(rightPos.x, rightPos.y, anchor)
         val leftCues = Master360MotionEngine.computeSurroundCues(leftPos.x, leftPos.y, anchor)
 
-        assertTrue("Right position must bias ILD positively", rightCues.lrPanOffset > 0.25f)
-        assertTrue("Left position must bias ILD negatively", leftCues.lrPanOffset < -0.25f)
+        assertTrue("Right position must bias ILD positively within ±0.22", rightCues.lrPanOffset in 0.14f..0.22f)
+        assertTrue("Left position must bias ILD negatively within ±0.22", leftCues.lrPanOffset in -0.22f..-0.14f)
         assertTrue("Front position must have positive presence pinna cue", frontCues.rearPinnaShadeDb > 0.3f)
-        assertTrue("Rear position must apply posterior head-shadowing", rearCues.rearPinnaShadeDb < -0.8f)
-        assertTrue("Rear position must add warm rear wrap", rearCues.rearWarmthDb > 0.4f)
+        assertTrue("Rear position must apply subtle posterior head-shadowing (-0.8..-0.5 dB)", rearCues.rearPinnaShadeDb in -0.8f..-0.5f)
+        assertTrue("Rear position must add subtle warm rear wrap (0.2..0.4 dB)", rearCues.rearWarmthDb in 0.2f..0.4f)
 
         // 4. Verify speaker proximity excitation peaks on the nearest speaker
         val defaults = SpeakerNode.defaultNormalizedPositions()

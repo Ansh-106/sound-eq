@@ -1918,9 +1918,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     fun toggleBassBoost() {
         val nextOn = !_uiState.value.profile.bassBoost
         _uiState.update {
+            val stillPinned = nextOn ||
+                it.userPinnedVocalClarity ||
+                it.userPinnedTrebleAir ||
+                it.userPinnedSpeakerProtection ||
+                it.userLockedPreamp
             it.copy(
                 userPinnedBassBoost = nextOn,
-                userOverrodeEnhancers = true,
+                userOverrodeEnhancers = stillPinned,
                 snackbarMessage = if (nextOn) {
                     "Punch Bass ON (Pinned — AI will build around it)"
                 } else {
@@ -1935,9 +1940,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     fun toggleVocalClarity() {
         val nextOn = !_uiState.value.profile.vocalClarity
         _uiState.update {
+            val stillPinned = it.userPinnedBassBoost ||
+                nextOn ||
+                it.userPinnedTrebleAir ||
+                it.userPinnedSpeakerProtection ||
+                it.userLockedPreamp
             it.copy(
                 userPinnedVocalClarity = nextOn,
-                userOverrodeEnhancers = true,
+                userOverrodeEnhancers = stillPinned,
                 snackbarMessage = if (nextOn) {
                     "Vocal Clarity ON (Pinned — AI will build around it)"
                 } else {
@@ -1952,9 +1962,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     fun toggleTrebleAir() {
         val nextOn = !_uiState.value.profile.trebleAir
         _uiState.update {
+            val stillPinned = it.userPinnedBassBoost ||
+                it.userPinnedVocalClarity ||
+                nextOn ||
+                it.userPinnedSpeakerProtection ||
+                it.userLockedPreamp
             it.copy(
                 userPinnedTrebleAir = nextOn,
-                userOverrodeEnhancers = true,
+                userOverrodeEnhancers = stillPinned,
                 snackbarMessage = if (nextOn) {
                     "High Air ON (Pinned — AI will build around it)"
                 } else {
@@ -1969,9 +1984,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
     fun toggleSpeakerProtection() {
         val nextOn = !_uiState.value.profile.speakerProtection
         _uiState.update {
+            val stillPinned = it.userPinnedBassBoost ||
+                it.userPinnedVocalClarity ||
+                it.userPinnedTrebleAir ||
+                nextOn ||
+                it.userLockedPreamp
             it.copy(
                 userPinnedSpeakerProtection = nextOn,
-                userOverrodeEnhancers = true,
+                userOverrodeEnhancers = stillPinned,
                 snackbarMessage = if (nextOn) {
                     "Spk Protect ON (Pinned — AI will build around it)"
                 } else {
@@ -2359,6 +2379,35 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
 
     fun unlockDspManualOverrides() {
         _uiState.update { state ->
+            val disabledModules = buildList {
+                if (!state.aiPresetsEnabled) add("Presets")
+                if (!state.aiTenBandEnabled) add("10-Band")
+                if (!state.aiFifteenBandEnabled) add("15-Band")
+                if (!state.aiPeqEnabled) add("PEQ")
+                if (!state.aiEnhancersEnabled) add("Enhancers")
+                if (!state.aiMasterDspEnabled) add("Master DSP")
+                if (!state.aiIndustryRackEnabled) add("Industry Rack")
+                if (!state.aiMsImagerEnabled) add("M/S Imager")
+                if (!state.aiSubExciterEnabled) add("Sub Exciter")
+                if (!state.aiMultibandGlueEnabled) add("Multiband Glue")
+                if (!state.aiTruePeakLimiterEnabled) add("True-Peak Limiter")
+                if (!state.aiLrBalanceEnabled) add("L/R Balance")
+                if (!state.aiBetaDspEnabled) add("Beta DSP")
+                if (!state.aiSpatial3dEnabled) add("3D Spatial")
+                if (!state.aiFlowMapEnabled) add("360° Flow")
+                if (!state.aiOrbitSpeedEnabled) add("Orbit Speed")
+                if (!state.aiOrbitRadiusEnabled) add("Orbit Radius")
+                if (!state.aiSoundSeparationEnabled) add("Separation")
+                if (!state.aiSoundSeparationStrengthEnabled) add("Sep Strength")
+            }
+            val msg = when {
+                !state.aiAccessEnabled ->
+                    "Manual locks cleared (Master AI Access is OFF in PRO Settings)"
+                disabledModules.isNotEmpty() ->
+                    "Manual locks cleared (Module AI OFF for: ${disabledModules.joinToString(", ")})"
+                else ->
+                    "All DSP, Rack, Balance, PEQ, Separation, [FLOW] & Preset sections unlocked for AI"
+            }
             val next = state.copy(
                 userOverrodePresets = false,
                 userOverrodeTenBand = false,
@@ -2386,7 +2435,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 userLockedBands10 = emptySet(),
                 userLockedBands15 = emptySet(),
                 userLockedPreamp = false,
-                snackbarMessage = "All DSP, Rack, Balance, PEQ, Separation, [FLOW] & Preset sections unlocked for AI"
+                snackbarMessage = msg
             )
             next.copy(autoRouteMode = recomputeAutoRouteMode(next))
         }
@@ -2875,14 +2924,21 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         val title = s.currentTrack.displayTitle.ifBlank { "Live Acoustic Stream" }
         val flavor = songIqEngine.classifyTrackFlavor(title)
         val anchor = s.profile.speakerPositions[SpeakerNode.MASTER.key] ?: SpeakerCoordinate(0.50f, 0.50f)
+        val nowMs = System.currentTimeMillis()
         val decision = Master360MotionEngine.evaluateAiChoreography(
             trackTitle = title,
             trackFlavor = flavor,
             fft7 = fft7 ?: floatArrayOf(1.0f, 1.0f, 0.9f, 0.9f, 0.9f, 1.0f, 1.0f),
             effectiveTarget = effectiveTarget(s),
             anchor = anchor,
-            teleportStep = liveTeleportStep
+            teleportStep = liveTeleportStep,
+            nowMs = nowMs,
+            lastTeleportMs = lastLiveTeleportMs
         )
+        if (decision.shouldTeleport) {
+            lastLiveTeleportMs = nowMs
+            liveTeleportStep++
+        }
         applyAiOrbitDecisionToUiAndRuntime(decision)
     }
 
@@ -3565,7 +3621,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             !state.userOverrodeFlowMap &&
             !StudioAudioRuntime.isBluetoothVideoPlaybackActive() &&
             !StudioAudioRuntime.shouldUseZeroJitterVideoSyncMode() &&
-            (nowMs - lastLiveTeleportMs) >= 2400L
+            (nowMs - lastLiveTeleportMs) >= Master360MotionEngine.TELEPORT_COOLDOWN_MS
         ) {
             val title = state.currentTrack.displayTitle.ifBlank { "Live Acoustic Stream" }
             val flavor = songIqEngine.classifyTrackFlavor(title)
@@ -3578,7 +3634,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 effectiveTarget = effectiveTarget(state),
                 anchor = anchor,
                 radius = state.masterOrbitRadius,
-                teleportStep = liveTeleportStep
+                teleportStep = liveTeleportStep,
+                nowMs = nowMs,
+                lastTeleportMs = lastLiveTeleportMs
             )
             if (teleportDecision != null) {
                 lastLiveTeleportMs = nowMs
@@ -3652,10 +3710,25 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         } else {
                             p.peqBands
                         }
-                        val canWidth = s.aiSpatial3dEnabled && !s.userOverrodeSpatial && !s.isDolbySynergyActive
-                        val maxW = if (effectiveTarget(s) == AudioTarget.PHONE_SPEAKER) 1.24f else 1.48f
+                        val canWidth = s.aiSpatial3dEnabled && !s.userOverrodeSpatial
+                        val minW = if (s.isDolbySynergyActive) 0.88f else 0.85f
+                        val maxW = when {
+                            s.isDolbySynergyActive -> 1.08f
+                            effectiveTarget(s) == AudioTarget.PHONE_SPEAKER -> 1.24f
+                            else -> 1.48f
+                        }
                         val refinedWidth = if (canWidth && kotlin.math.abs(selfProposal.spatialWidthMicroDelta) >= 0.005f) {
-                            (((p.spatialWidth + selfProposal.spatialWidthMicroDelta).coerceIn(0.85f, maxW)) * 100f).roundToInt() / 100f
+                            val stepDelta = if (s.isDolbySynergyActive) {
+                                selfProposal.spatialWidthMicroDelta * 0.45f
+                            } else {
+                                selfProposal.spatialWidthMicroDelta
+                            }
+                            val baseW = if (s.isDolbySynergyActive && p.spatialWidth !in 0.88f..1.08f) {
+                                com.example.dsp.HardwareDspController.remapDolbyWidth(p.spatialWidth)
+                            } else {
+                                p.spatialWidth
+                            }
+                            (((baseW + stepDelta).coerceIn(minW, maxW)) * 100f).roundToInt() / 100f
                         } else {
                             p.spatialWidth
                         }
@@ -3838,20 +3911,41 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                             state.aiSoundSeparationStrengthEnabled &&
                             !state.userOverrodeSoundSeparationStrength &&
                             kotlin.math.abs(liveRes.recommendedSeparationStrength - state.profile.soundSeparationStrength) >= 0.04f)
+                    val spatialShifted = state.aiSpatial3dEnabled && !state.userOverrodeSpatial && (
+                        kotlin.math.abs(liveRes.spatialWidth - state.profile.spatialWidth) >= 0.03f ||
+                            kotlin.math.abs(liveRes.spatialDepth - state.profile.spatialDepth) >= 0.03f ||
+                            kotlin.math.abs(liveRes.spatialRoomSize - state.profile.spatialRoomSize) >= 0.02f ||
+                            kotlin.math.abs(liveRes.spatialDeHarshAmount - state.profile.spatialDeHarshAmount) >= 0.03f
+                        )
+                    val msShifted = state.aiIndustryRackEnabled &&
+                        state.aiMsImagerEnabled &&
+                        !state.userOverrodeMsImager &&
+                        kotlin.math.abs(liveRes.msImagerWidth - state.profile.msImagerWidth) >= 0.03f
+                    val orbitShifted = state.master360OrbitEnabled &&
+                        state.masterOrbitMode != MasterOrbitMode.STATIC_CENTER && (
+                        (state.aiOrbitSpeedEnabled && !state.userOverrodeOrbitSpeed &&
+                            kotlin.math.abs(liveRes.masterChoreography.recommendedSpeed - state.masterOrbitSpeed) >= 0.04f) ||
+                            (state.aiOrbitRadiusEnabled && !state.userOverrodeOrbitRadius &&
+                                kotlin.math.abs(liveRes.masterChoreography.recommendedRadius - state.masterOrbitRadius) >= 0.02f)
+                        )
                     if (liveRes.matchedPresetTitle != state.activeMatchedPresetTitle ||
                         liveRes.masterDsp != state.profile.masterDsp ||
                         peqShifted ||
                         eqShifted ||
-                        sepShifted
+                        sepShifted ||
+                        spatialShifted ||
+                        msShifted ||
+                        orbitShifted
                     ) {
                         val activePresetLabel = liveRes.matchedPresetTitle ?: "Master: Studio Glue"
-                        applyAdaptationSafely(
+                        applyAdaptationInternal(
                             result = liveRes.copy(
                                 profileLabel = "Smart Auto: $activePresetLabel (${target.shortLabel})",
                                 statusMessage = "Smart Auto Live -> $activePresetLabel • ${liveRes.detectedSongType.label} (${liveRes.detectedSection.label}) • ${liveRes.masterDsp.label}"
                             ),
                             showToast = false,
-                            keepSmartAuto = true
+                            keepSmartAuto = true,
+                            choreoNowMs = nowMs
                         )
                     }
                 }
@@ -3870,13 +3964,30 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         } else {
             result
         }
-        applyAdaptationSafely(formattedResult, showToast = false, keepSmartAuto = state.smartAutoActive || canLiveSmartAuto)
+        applyAdaptationInternal(
+            result = formattedResult,
+            showToast = false,
+            keepSmartAuto = state.smartAutoActive || canLiveSmartAuto,
+            choreoNowMs = nowMs
+        )
     }
 
     private fun applyAdaptationSafely(
         result: SongIqEngine.AdaptationResult,
         showToast: Boolean,
         keepSmartAuto: Boolean = _uiState.value.smartAutoActive
+    ) = applyAdaptationInternal(
+        result = result,
+        showToast = showToast,
+        keepSmartAuto = keepSmartAuto,
+        choreoNowMs = System.currentTimeMillis()
+    )
+
+    private fun applyAdaptationInternal(
+        result: SongIqEngine.AdaptationResult,
+        showToast: Boolean,
+        keepSmartAuto: Boolean,
+        choreoNowMs: Long
     ) {
         if (!_uiState.value.aiAccessEnabled) return
         val previousBands10 = _uiState.value.profile.bands
@@ -4087,7 +4198,18 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 aiEvaluatedPresetCount = pipeSnap.aiEvaluatedPresetCount
             )
         }
-        applyAiOrbitDecisionToUiAndRuntime(result.masterChoreography)
+        val cooledChoreography = if (result.masterChoreography.shouldTeleport) {
+            if ((choreoNowMs - lastLiveTeleportMs) >= Master360MotionEngine.TELEPORT_COOLDOWN_MS) {
+                lastLiveTeleportMs = choreoNowMs
+                liveTeleportStep++
+                result.masterChoreography
+            } else {
+                result.masterChoreography.copy(shouldTeleport = false, teleportTarget = null)
+            }
+        } else {
+            result.masterChoreography
+        }
+        applyAiOrbitDecisionToUiAndRuntime(cooledChoreography)
         val updatedState = _uiState.value
         val updatedBands10 = updatedState.profile.bands
         val maxBandDelta = previousBands10.indices.maxOfOrNull { idx ->

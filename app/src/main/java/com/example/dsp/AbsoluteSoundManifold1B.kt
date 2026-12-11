@@ -474,12 +474,12 @@ class AbsoluteSoundManifold1B(
             limiterCeiling = min(limiterCeiling, -0.5f)
         }
 
-        // Enforce Dolby Atmos Synergy Cooperative Caps (±3.5 dB EQ, subtle 3D width/room/exciter)
+        // Enforce Dolby Atmos Synergy Cooperative Caps (±3.5 dB EQ, proportional 3D width/room & scaled exciter)
         val bandMaxMag = if (dolbySynergyActive) 3.5f else 9.0f
         if (dolbySynergyActive) {
-            spatialWidth = spatialWidth.coerceIn(0.5f, 1.08f)
-            spatialRoom = spatialRoom.coerceIn(0f, 0.12f)
-            msWidth = msWidth.coerceIn(0.6f, 1.08f)
+            spatialWidth = HardwareDspController.remapDolbyWidth(spatialWidth)
+            spatialRoom = HardwareDspController.remapDolbyRoom(spatialRoom)
+            msWidth = HardwareDspController.remapDolbyWidth(msWidth)
             subExciter = ((subExciter * 0.65f * 100f).roundToInt() / 100f).coerceIn(0f, 1f)
             multibandGlue = ((multibandGlue * 0.65f * 100f).roundToInt() / 100f).coerceIn(0f, 1f)
             subMonoCutoff = subMonoCutoff.coerceIn(120, 140)
@@ -490,12 +490,19 @@ class AbsoluteSoundManifold1B(
             }
         }
 
-        // Zero-volume-dip loudness match & preamp clamp (-2.0..0.0 dB)
+        // Zero-volume-dip loudness balance: protect vocal/mid bands (500 Hz..4 kHz, idx 4..7) from dipping below -0.5 dB
         var meanDb = 0f
         for (i in 0 until 10) meanDb += scratchBands10[i]
         meanDb /= 10f
+        var safeMeanShift = meanDb
+        if (safeMeanShift > 0f) {
+            for (i in 4..7) {
+                val allowed = (scratchBands10[i] - (-0.5f)).coerceAtLeast(0f)
+                if (safeMeanShift > allowed) safeMeanShift = allowed
+            }
+        }
         for (i in 0 until 10) {
-            scratchBands10[i] = (((scratchBands10[i] - meanDb) * 10f).roundToInt() / 10f)
+            scratchBands10[i] = (((scratchBands10[i] - safeMeanShift) * 10f).roundToInt() / 10f)
                 .coerceIn(-bandMaxMag, bandMaxMag)
         }
 
@@ -525,10 +532,18 @@ class AbsoluteSoundManifold1B(
                 scratchBands10[1] = (((scratchBands10[1] - 0.5f * highFactor) * 10f).roundToInt() / 10f).coerceIn(-bandMaxMag, bandMaxMag)
             }
             limiterCeiling = min(limiterCeiling, -0.5f - 0.5f * highFactor)
-            preamp = min(preamp, -1.0f - 0.5f * highFactor)
         }
 
-        val safePreamp = preamp.coerceIn(-2.0f, 0.0f)
+        // Strict positive-peak-only preamp calculation: -(maxPositiveBoost * 0.25f).coerceIn(-1.2f, 0.0f)
+        var maxPositiveBoost = 0f
+        for (i in 0 until 10) {
+            if (scratchBands10[i] > maxPositiveBoost) maxPositiveBoost = scratchBands10[i]
+        }
+        var rawFinalPreamp = (((-(maxPositiveBoost * 0.25f)).coerceIn(-1.2f, 0.0f)) * 10f).roundToInt() / 10f
+        if (userPinnedBassBoost) {
+            rawFinalPreamp = min(rawFinalPreamp, -0.8f)
+        }
+        val safePreamp = rawFinalPreamp.coerceIn(-2.0f, 0.0f)
         val curLoudness = if (currentBands10 != null && currentBands10.size >= 10) {
             computeMidPresenceLoudness(currentBands10, currentPreampDb.coerceIn(-2.0f, 0.0f))
         } else {
@@ -536,12 +551,11 @@ class AbsoluteSoundManifold1B(
         }
         val tgtLoudness = computeMidPresenceLoudness(scratchBands10, safePreamp)
         val loudnessDelta = tgtLoudness - curLoudness
-        val rawFinalPreamp = ((safePreamp - loudnessDelta * 0.6f).coerceIn(-2.0f, 0.0f) * 10f).roundToInt() / 10f
         val finalPreamp = if (safeVolume > 0.85f) {
             val highFactor = ((safeVolume - 0.85f) / 0.15f).coerceIn(0f, 1f)
             min(rawFinalPreamp, (((-1.0f - 0.5f * highFactor) * 10f).roundToInt() / 10f)).coerceIn(-2.0f, 0.0f)
         } else {
-            rawFinalPreamp
+            rawFinalPreamp.coerceIn(-1.2f, 0.0f)
         }
         val loudnessComp = ((-loudnessDelta).coerceIn(-1.5f, 1.5f) * 10f).roundToInt() / 10f
 
