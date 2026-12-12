@@ -2847,6 +2847,92 @@ class SongMixerBetaViewModelLifecycleTest {
         return kotlin.math.sqrt(sumSq / pcm.size).toFloat()
     }
 
+    @Test
+    fun aiRemixCoach_liveEqFilterSync_quickApply_chat_andRamWipe() {
+        val app = RuntimeEnvironment.getApplication()
+        val vm = com.example.viewmodel.SongMixerBetaViewModel(app)
+        try {
+            vm.onMixerOpened()
+            val engine = vm.getEngineForTest()!!
+            engine.loadTestPcm(MixerDeckId.DECK_A, synthSimpleToneStereo(440f, 3.0f, 0.5f), "Lead Vocal Track", bpm = 124f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, synthSimpleToneStereo(220f, 3.0f, 0.5f), "Club Groove Track", bpm = 124f)
+
+            // 1. Live EQ + HPF auto-sync when boosting Deck 1 DRUMS
+            vm.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 1.35f)
+            waitUntil(timeoutMs = 2_000L) { vm.state.value.aiRemixCoach.currentSuggestion != null }
+            val afterDrmSync = vm.state.value
+            assertTrue(
+                "Boosting Deck 1 DRM must carve Deck 2 Low EQ (measured=${afterDrmSync.deckB.eqLowGain})",
+                afterDrmSync.deckB.eqLowGain < 0.75f
+            )
+            assertTrue(
+                "Boosting Deck 1 DRM must apply clean HPF on Deck 2 (measured=${afterDrmSync.deckB.filterPosition})",
+                afterDrmSync.deckB.filterPosition > 0.12f
+            )
+            assertTrue(
+                "AI suggestion must contain exact numeric delta lines",
+                afterDrmSync.aiRemixCoach.currentSuggestion!!.deltaLines.size >= 3
+            )
+
+            // 2. Live EQ + LPF vocal pocket sync when boosting Deck 1 VOCALS
+            vm.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 1.30f)
+            waitUntil(timeoutMs = 2_000L) {
+                vm.state.value.aiRemixCoach.lastSyncSummary?.contains("vocal", ignoreCase = true) == true
+            }
+            val afterVocSync = vm.state.value
+            assertTrue(
+                "Boosting Deck 1 VOC must dip Deck 2 Mid EQ (measured=${afterVocSync.deckB.eqMidGain})",
+                afterVocSync.deckB.eqMidGain < 0.85f
+            )
+            assertTrue(
+                "Boosting Deck 1 VOC must nudge Deck 2 LPF (measured=${afterVocSync.deckB.filterPosition})",
+                afterVocSync.deckB.filterPosition < -0.05f
+            )
+
+            // 3. Disabling auto-sync prevents stem changes from modifying opposite deck EQ/Filter
+            vm.setAiEqFilterAutoSyncEnabled(false)
+            val prevDeckBFilter = vm.state.value.deckB.filterPosition
+            vm.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 1.45f)
+            assertEquals(prevDeckBFilter, vm.state.value.deckB.filterPosition, 1e-4f)
+
+            // 4. Open floating AI Remix Coach & apply Vocal Mashup quick action
+            vm.toggleAiRemixCoachVisible()
+            assertTrue(vm.state.value.aiRemixCoach.isVisible)
+            assertTrue(vm.state.value.aiRemixCoach.requiresFirebaseNotice.contains("Firebase", ignoreCase = true))
+            val vocalMashup = vm.state.value.aiRemixCoach.currentSuggestion!!.quickActions
+                .first { it.id == "vocal_mashup_d1" }
+            vm.applyAiRemixQuickAction(vocalMashup)
+            assertEquals(1.20f, vm.state.value.deckA.vocalsGain, 1e-3f)
+            assertEquals(0.10f, vm.state.value.deckB.vocalsGain, 1e-3f)
+            assertEquals(1.12f, vm.state.value.deckB.drumsGain, 1e-3f)
+            assertEquals(0.16f, vm.state.value.deckA.filterPosition, 1e-3f)
+            assertEquals(-0.14f, vm.state.value.deckB.filterPosition, 1e-3f)
+
+            // 5. Chat with AI -> clearly labeled sample reply with 1-tap Apply action
+            vm.sendAiRemixChatMessage("Fix muddy bass and lock drums on Deck 2")
+            waitUntil(timeoutMs = 2_000L) {
+                vm.state.value.aiRemixCoach.chatMessages.size == 2 && !vm.state.value.aiRemixCoach.isSendingChat
+            }
+            val aiReply = vm.state.value.aiRemixCoach.chatMessages.last()
+            assertFalse(aiReply.isFromUser)
+            assertTrue("Placeholder AI chat reply must be clearly labeled", aiReply.isSamplePlaceholder)
+            assertTrue(aiReply.text.contains("Firebase", ignoreCase = true))
+            assertTrue("AI chat reply must attach an actionable quick-apply mix", aiReply.suggestedAction != null)
+
+            vm.applyAiRemixQuickAction(aiReply.suggestedAction!!)
+            assertEquals(1.18f, vm.state.value.deckB.drumsGain, 1e-3f)
+            assertEquals(0.28f, vm.state.value.deckA.filterPosition, 1e-3f)
+
+            // 6. Mixer exit wipes all AI coach chat & suggestion state from RAM
+            vm.exitAndEraseAllRam()
+            assertFalse(vm.state.value.aiRemixCoach.isVisible)
+            assertTrue(vm.state.value.aiRemixCoach.chatMessages.isEmpty())
+            assertEquals(null, vm.state.value.aiRemixCoach.currentSuggestion)
+        } finally {
+            vm.exitAndEraseAllRam()
+        }
+    }
+
     private fun waitUntil(timeoutMs: Long, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {

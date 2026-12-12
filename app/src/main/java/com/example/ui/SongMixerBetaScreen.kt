@@ -76,10 +76,12 @@ import com.example.model.DeckControlMode
 import com.example.model.DeckUiState
 import com.example.model.HybridMixerMode
 import com.example.model.LiveStemFocus
+import com.example.model.AiRemixQuickAction
 import com.example.model.MixerDeckId
 import com.example.model.SongMixerBetaState
 import com.example.model.YouTubeSearchTab
 import com.example.ui.components.DeckTurntableDisc
+import com.example.ui.components.FloatingAiRemixCoachBox
 import com.example.ui.components.YouTubeSearchModalOverlay
 import com.example.ui.theme.LocalStudioColors
 import com.example.viewmodel.SongMixerBetaViewModel
@@ -149,7 +151,14 @@ fun SongMixerBetaScreen(
     onSelectYouTubeTab: ((YouTubeSearchTab) -> Unit)? = null,
     onToggleSaveYouTubeTrack: ((YouTubeAudioTrack) -> Unit)? = null,
     onTogglePreviewYouTubeTrack: ((YouTubeAudioTrack) -> Unit)? = null,
-    onToggleYouTubePreviewPlayPause: (() -> Unit)? = null
+    onToggleYouTubePreviewPlayPause: (() -> Unit)? = null,
+    onToggleAiRemixCoach: (() -> Unit)? = null,
+    onSetAiRemixCoachExpanded: ((Boolean) -> Unit)? = null,
+    onSetAiRemixCoachTab: ((Int) -> Unit)? = null,
+    onSetAiEqFilterAutoSync: ((Boolean) -> Unit)? = null,
+    onRefreshAiRemixSuggestion: (() -> Unit)? = null,
+    onApplyAiRemixQuickAction: ((AiRemixQuickAction) -> Unit)? = null,
+    onSendAiRemixChatMessage: ((String) -> Unit)? = null
 ) {
     // Preserve hybrid mode, deck mode & curve toggles across configuration changes via rememberSaveable
     var savedHybridModeId by rememberSaveable { mutableStateOf(state.mode.id) }
@@ -325,7 +334,10 @@ fun SongMixerBetaScreen(
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // 1. Slim Fullscreen Top Strip (Exit | LIVE FX / DUAL DECK | AI & Clear Model | YouTube Audio Search)
+            // 1. Slim Fullscreen Top Strip (Exit | LIVE FX / DUAL DECK | AI & AI MIX | YouTube Audio Search)
+            val handleToggleAiCoach: () -> Unit = onToggleAiRemixCoach ?: {
+                SongMixerBetaViewModel.activeInstance?.toggleAiRemixCoachVisible()
+            }
             SlimConsoleTopStrip(
                 state = staticState,
                 isCompactWidth = isCompactWidth,
@@ -333,6 +345,7 @@ fun SongMixerBetaScreen(
                 onSelectMode = handleModeChange,
                 onToggleNeuralStems = handleToggleNeuralStems,
                 onClearNeuralAiModel = onClearNeuralAiModel,
+                onToggleAiRemixCoach = handleToggleAiCoach,
                 onOpenYouTubeSearch = handleOpenYouTubeOverlay,
                 onBackToStudio = onBackToStudio
             )
@@ -461,6 +474,47 @@ fun SongMixerBetaScreen(
                 )
             }
         }
+
+        // Draggable Floating AI Remix Coach Box (EQ/LPF-HPF Sync, Quick Apply & Chat)
+        if (staticState.mode == HybridMixerMode.DUAL_DECK && staticState.aiRemixCoach.isVisible) {
+            val handleToggleSync: (Boolean) -> Unit = onSetAiEqFilterAutoSync ?: { enabled ->
+                SongMixerBetaViewModel.activeInstance?.setAiEqFilterAutoSyncEnabled(enabled)
+            }
+            val handleSetExpanded: (Boolean) -> Unit = onSetAiRemixCoachExpanded ?: { expanded ->
+                SongMixerBetaViewModel.activeInstance?.setAiRemixCoachExpanded(expanded)
+            }
+            val handleSelectTab: (Int) -> Unit = onSetAiRemixCoachTab ?: { tab ->
+                SongMixerBetaViewModel.activeInstance?.setAiRemixCoachTab(tab)
+            }
+            val handleRefresh: () -> Unit = onRefreshAiRemixSuggestion ?: {
+                SongMixerBetaViewModel.activeInstance?.refreshAiRemixSuggestion()
+            }
+            val handleApplyAction: (AiRemixQuickAction) -> Unit = onApplyAiRemixQuickAction ?: { action ->
+                SongMixerBetaViewModel.activeInstance?.applyAiRemixQuickAction(action)
+            }
+            val handleSendChat: (String) -> Unit = onSendAiRemixChatMessage ?: { msg ->
+                SongMixerBetaViewModel.activeInstance?.sendAiRemixChatMessage(msg)
+            }
+            val handleDismissCoach: () -> Unit = onToggleAiRemixCoach ?: {
+                SongMixerBetaViewModel.activeInstance?.toggleAiRemixCoachVisible()
+            }
+
+            FloatingAiRemixCoachBox(
+                coachState = staticState.aiRemixCoach,
+                maxContainerWidth = maxWidth,
+                maxContainerHeight = maxHeight,
+                onToggleAutoSync = handleToggleSync,
+                onSetExpanded = handleSetExpanded,
+                onSelectTab = handleSelectTab,
+                onRefreshSuggestion = handleRefresh,
+                onApplyQuickAction = handleApplyAction,
+                onSendChatMessage = handleSendChat,
+                onDismiss = handleDismissCoach,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 48.dp, end = 8.dp)
+            )
+        }
     }
 
     if (showYouTubeOverlay) {
@@ -522,6 +576,7 @@ private fun SlimConsoleTopStrip(
     onSelectMode: (HybridMixerMode) -> Unit,
     onToggleNeuralStems: () -> Unit,
     onClearNeuralAiModel: () -> Unit,
+    onToggleAiRemixCoach: () -> Unit,
     onOpenYouTubeSearch: () -> Unit,
     onBackToStudio: () -> Unit
 ) {
@@ -628,6 +683,42 @@ private fun SlimConsoleTopStrip(
                             fontWeight = FontWeight.Bold
                         ),
                         color = if (state.neuralStemsEnabled) studioColors.liveEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+            }
+            // Floating AI Remix Coach button (EQ/LPF-HPF Sync + Suggestions + Chat)
+            val coachOpen = state.aiRemixCoach.isVisible
+            val coachAccent = MaterialTheme.colorScheme.primary
+            Surface(
+                color = if (coachOpen) coachAccent.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(0.8.dp, if (coachOpen) coachAccent else studioColors.cardBorder),
+                modifier = Modifier
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onToggleAiRemixCoach)
+                    .testTag("open_ai_remix_coach_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = "Open AI Remix Coach",
+                        tint = if (coachOpen) coachAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = "AI MIX",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = if (coachOpen) coachAccent else MaterialTheme.colorScheme.onSurface,
                         maxLines = 1
                     )
                 }

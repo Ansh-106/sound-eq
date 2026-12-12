@@ -16,12 +16,19 @@ import androidx.lifecycle.viewModelScope
 import com.example.audio.StudioAudioRuntime
 import com.example.audio.StudioAudioService
 import com.example.audio.StudioEqPipeline
+import com.example.data.MixerAiRemixRepository
+import com.example.data.PlaceholderMixerAiRemixRepository
 import com.example.data.YouTubeAudioSearchClient
 import com.example.data.YouTubeAudioTrack
 import com.example.dsp.NeuralStemSeparator
 import com.example.dsp.SongMixerBetaEngine
+import com.example.model.AiMixChatMessage
+import com.example.model.AiRemixCoachState
+import com.example.model.AiRemixQuickAction
 import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
+import com.example.model.DeckMixTarget
+import com.example.model.DeckUiState
 import com.example.model.HybridMixerMode
 import com.example.model.LiveDjFxState
 import com.example.model.LiveStemFocus
@@ -92,6 +99,10 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     @Volatile private var deckBSepState: DeckSeparationProgress = DeckSeparationProgress()
     @Volatile private var isExitingAndWiping: Boolean = false
 
+    @Volatile internal var aiRemixRepository: MixerAiRemixRepository = PlaceholderMixerAiRemixRepository()
+    @Volatile private var aiCoachState: AiRemixCoachState = AiRemixCoachState()
+    private var aiChatMsgCounter: Int = 0
+
     private val _state = MutableStateFlow(SongMixerBetaState())
     val state: StateFlow<SongMixerBetaState> = _state.asStateFlow()
 
@@ -109,6 +120,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     private var deckBSepJob: Job? = null
     private var modelDownloadJob: Job? = null
     private var prewarmJob: Job? = null
+    private var aiSuggestionJob: Job? = null
+    private var aiChatJob: Job? = null
 
     private val audioManager: AudioManager? by lazy {
         application.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -1370,17 +1383,198 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     fun setStemGain(deck: MixerDeckId, slot: SongMixerBetaEngine.StemSlot, gain: Float) {
         engine?.setStemGain(deck, slot, gain)
+        onStemAdjustedSyncAndSuggest(deck, slot)
         syncSnapshot()
     }
 
     fun toggleStemMute(deck: MixerDeckId, slot: SongMixerBetaEngine.StemSlot) {
         engine?.toggleStemMute(deck, slot)
+        onStemAdjustedSyncAndSuggest(deck, slot)
         syncSnapshot()
     }
 
     fun toggleStemSolo(deck: MixerDeckId, slot: SongMixerBetaEngine.StemSlot) {
         engine?.toggleStemSolo(deck, slot)
+        onStemAdjustedSyncAndSuggest(deck, slot)
         syncSnapshot()
+    }
+
+    // --- Floating AI Remix Coach: EQ/LPF/HPF Auto-Sync, Quick Suggestions & Chat ---
+
+    fun toggleAiRemixCoachVisible() {
+        if (isExitingAndWiping) return
+        val nextVisible = !aiCoachState.isVisible
+        aiCoachState = aiCoachState.copy(
+            isVisible = nextVisible,
+            isExpanded = if (nextVisible) true else aiCoachState.isExpanded
+        )
+        syncSnapshot()
+        if (nextVisible && aiCoachState.currentSuggestion == null) {
+            refreshAiRemixSuggestion(changedDeck = null, changedSlot = null)
+        }
+    }
+
+    fun setAiRemixCoachExpanded(expanded: Boolean) {
+        if (isExitingAndWiping) return
+        aiCoachState = aiCoachState.copy(isExpanded = expanded)
+        syncSnapshot()
+    }
+
+    fun setAiRemixCoachTab(tab: Int) {
+        if (isExitingAndWiping) return
+        aiCoachState = aiCoachState.copy(activeTab = tab.coerceIn(0, 1))
+        syncSnapshot()
+    }
+
+    fun setAiEqFilterAutoSyncEnabled(enabled: Boolean) {
+        if (isExitingAndWiping) return
+        aiCoachState = aiCoachState.copy(autoEqFilterSyncEnabled = enabled)
+        syncSnapshot()
+    }
+
+    fun refreshAiRemixSuggestion(
+        changedDeck: MixerDeckId? = null,
+        changedSlot: SongMixerBetaEngine.StemSlot? = null
+    ) {
+        if (isExitingAndWiping) return
+        val snapshot = buildMergedState()
+        aiSuggestionJob?.cancel()
+        aiCoachState = aiCoachState.copy(isLoadingSuggestion = true)
+        syncSnapshot()
+        aiSuggestionJob = viewModelScope.launch {
+            val suggestion = try {
+                aiRemixRepository.suggestRemixAdjustments(snapshot, changedDeck, changedSlot)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            if (isExitingAndWiping) return@launch
+            aiCoachState = aiCoachState.copy(
+                isLoadingSuggestion = false,
+                currentSuggestion = suggestion ?: aiCoachState.currentSuggestion
+            )
+            syncSnapshot()
+        }
+    }
+
+    fun applyAiRemixQuickAction(action: AiRemixQuickAction) {
+        val activeEngine = engine ?: return
+        if (isExitingAndWiping) return
+        val snap = activeEngine.snapshotState()
+        applyDeckMixTarget(activeEngine, MixerDeckId.DECK_A, snap.deckA, action.deckATarget)
+        applyDeckMixTarget(activeEngine, MixerDeckId.DECK_B, snap.deckB, action.deckBTarget)
+        activeEngine.setStatusMessage("AI Applied: ${action.label}")
+        aiCoachState = aiCoachState.copy(
+            lastSyncSummary = "Applied ${action.label}: ${action.deltaSummary}"
+        )
+        syncSnapshot()
+        refreshAiRemixSuggestion(changedDeck = null, changedSlot = null)
+    }
+
+    fun sendAiRemixChatMessage(rawMessage: String) {
+        val clean = rawMessage.trim()
+        if (clean.isEmpty() || isExitingAndWiping) return
+        val userMsg = AiMixChatMessage(
+            id = "u_${++aiChatMsgCounter}",
+            isFromUser = true,
+            text = clean
+        )
+        val historyBefore = aiCoachState.chatMessages
+        val updatedWithUser = (historyBefore + userMsg).takeLast(MAX_AI_CHAT_MESSAGES)
+        aiCoachState = aiCoachState.copy(
+            isVisible = true,
+            isExpanded = true,
+            activeTab = 1,
+            isSendingChat = true,
+            chatMessages = updatedWithUser
+        )
+        syncSnapshot()
+
+        val snapshot = buildMergedState()
+        aiChatJob?.cancel()
+        aiChatJob = viewModelScope.launch {
+            val reply = try {
+                aiRemixRepository.sendChatMessage(clean, snapshot, updatedWithUser)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                com.example.data.AiMixChatReply(
+                    text = "Unable to generate AI mix advice (${t.message?.take(48) ?: "error"}).",
+                    suggestedAction = null,
+                    isSamplePlaceholder = !aiRemixRepository.isCloudGeminiConnected
+                )
+            }
+            if (isExitingAndWiping) return@launch
+            val aiMsg = AiMixChatMessage(
+                id = "a_${++aiChatMsgCounter}",
+                isFromUser = false,
+                text = reply.text,
+                suggestedAction = reply.suggestedAction,
+                isSamplePlaceholder = reply.isSamplePlaceholder
+            )
+            aiCoachState = aiCoachState.copy(
+                isSendingChat = false,
+                chatMessages = (aiCoachState.chatMessages + aiMsg).takeLast(MAX_AI_CHAT_MESSAGES)
+            )
+            syncSnapshot()
+        }
+    }
+
+    private fun onStemAdjustedSyncAndSuggest(
+        deck: MixerDeckId,
+        slot: SongMixerBetaEngine.StemSlot
+    ) {
+        val activeEngine = engine ?: return
+        if (isExitingAndWiping) return
+        if (aiCoachState.autoEqFilterSyncEnabled) {
+            val snap = activeEngine.snapshotState()
+            val sync = aiRemixRepository.computeLiveEqFilterSync(
+                deckA = snap.deckA,
+                deckB = snap.deckB,
+                changedDeck = deck,
+                changedSlot = slot
+            )
+            activeEngine.setClassicEqGain(MixerDeckId.DECK_A, SongMixerBetaEngine.EqSlot.LOW, sync.deckAEqLow)
+            activeEngine.setClassicEqGain(MixerDeckId.DECK_A, SongMixerBetaEngine.EqSlot.MID, sync.deckAEqMid)
+            activeEngine.setClassicEqGain(MixerDeckId.DECK_A, SongMixerBetaEngine.EqSlot.HIGH, sync.deckAEqHigh)
+            activeEngine.setFilterPosition(MixerDeckId.DECK_A, sync.deckAFilter)
+            activeEngine.setClassicEqGain(MixerDeckId.DECK_B, SongMixerBetaEngine.EqSlot.LOW, sync.deckBEqLow)
+            activeEngine.setClassicEqGain(MixerDeckId.DECK_B, SongMixerBetaEngine.EqSlot.MID, sync.deckBEqMid)
+            activeEngine.setClassicEqGain(MixerDeckId.DECK_B, SongMixerBetaEngine.EqSlot.HIGH, sync.deckBEqHigh)
+            activeEngine.setFilterPosition(MixerDeckId.DECK_B, sync.deckBFilter)
+            aiCoachState = aiCoachState.copy(lastSyncSummary = sync.summary)
+        }
+        if (aiCoachState.isVisible || aiCoachState.autoEqFilterSyncEnabled) {
+            refreshAiRemixSuggestion(changedDeck = deck, changedSlot = slot)
+        }
+    }
+
+    private fun applyDeckMixTarget(
+        activeEngine: SongMixerBetaEngine,
+        deck: MixerDeckId,
+        current: DeckUiState,
+        target: DeckMixTarget
+    ) {
+        if (current.vocalsSolo) activeEngine.toggleStemSolo(deck, SongMixerBetaEngine.StemSlot.VOCALS)
+        if (current.drumsSolo) activeEngine.toggleStemSolo(deck, SongMixerBetaEngine.StemSlot.DRUMS)
+        if (current.harmonicsSolo) activeEngine.toggleStemSolo(deck, SongMixerBetaEngine.StemSlot.HARMONICS)
+        if (current.vocalsMuted != target.vocalsMuted) {
+            activeEngine.toggleStemMute(deck, SongMixerBetaEngine.StemSlot.VOCALS)
+        }
+        if (current.drumsMuted != target.drumsMuted) {
+            activeEngine.toggleStemMute(deck, SongMixerBetaEngine.StemSlot.DRUMS)
+        }
+        if (current.harmonicsMuted != target.harmonicsMuted) {
+            activeEngine.toggleStemMute(deck, SongMixerBetaEngine.StemSlot.HARMONICS)
+        }
+        activeEngine.setStemGain(deck, SongMixerBetaEngine.StemSlot.VOCALS, target.vocalsGain)
+        activeEngine.setStemGain(deck, SongMixerBetaEngine.StemSlot.DRUMS, target.drumsGain)
+        activeEngine.setStemGain(deck, SongMixerBetaEngine.StemSlot.HARMONICS, target.harmonicsGain)
+        activeEngine.setClassicEqGain(deck, SongMixerBetaEngine.EqSlot.LOW, target.eqLowGain)
+        activeEngine.setClassicEqGain(deck, SongMixerBetaEngine.EqSlot.MID, target.eqMidGain)
+        activeEngine.setClassicEqGain(deck, SongMixerBetaEngine.EqSlot.HIGH, target.eqHighGain)
+        activeEngine.setFilterPosition(deck, target.filterPosition)
     }
 
     fun setMuteFxEchoEnabled(deck: MixerDeckId, enabled: Boolean) {
@@ -1508,6 +1702,10 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             modelDownloadJob = null
             prewarmJob?.cancel()
             prewarmJob = null
+            aiSuggestionJob?.cancel()
+            aiSuggestionJob = null
+            aiChatJob?.cancel()
+            aiChatJob = null
             cancelAllSeparationJobs()
             uiTickerJob?.cancel()
             uiTickerJob = null
@@ -1529,6 +1727,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             neuralModelDownloadProgress = 0f
             deckASepState = DeckSeparationProgress()
             deckBSepState = DeckSeparationProgress()
+            aiCoachState = AiRemixCoachState()
             resumeDeckAOnFocusGain = false
             resumeDeckBOnFocusGain = false
 
@@ -1670,7 +1869,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 neuralStemsEnabled = neuralStemsEnabled,
                 isNeuralModelDownloaded = isNeuralModelDownloaded,
                 isDownloadingNeuralModel = isDownloadingNeuralModel,
-                neuralModelDownloadProgress = neuralModelDownloadProgress
+                neuralModelDownloadProgress = neuralModelDownloadProgress,
+                aiRemixCoach = aiCoachState
             )
         }
         val base = activeEngine.snapshotState()
@@ -1704,7 +1904,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             neuralStemsEnabled = neuralStemsEnabled,
             isNeuralModelDownloaded = isNeuralModelDownloaded,
             isDownloadingNeuralModel = isDownloadingNeuralModel,
-            neuralModelDownloadProgress = neuralModelDownloadProgress
+            neuralModelDownloadProgress = neuralModelDownloadProgress,
+            aiRemixCoach = aiCoachState
         )
     }
 
@@ -1899,6 +2100,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     companion object {
         private const val MAX_LOCAL_TRACK_HISTORY = 50
+        private const val MAX_AI_CHAT_MESSAGES = 24
         private const val SAVED_TRACKS_FILE_NAME = "youtube_saved_tracks.json"
         private const val RECENT_TRACKS_FILE_NAME = "youtube_recent_tracks.json"
 

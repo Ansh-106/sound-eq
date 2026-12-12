@@ -218,6 +218,63 @@ data class DeckUiState(
 }
 
 @Immutable
+data class DeckMixTarget(
+    val vocalsGain: Float = 1.0f,
+    val drumsGain: Float = 1.0f,
+    val harmonicsGain: Float = 1.0f,
+    val vocalsMuted: Boolean = false,
+    val drumsMuted: Boolean = false,
+    val harmonicsMuted: Boolean = false,
+    val eqLowGain: Float = 1.0f,
+    val eqMidGain: Float = 1.0f,
+    val eqHighGain: Float = 1.0f,
+    val filterPosition: Float = 0.0f
+)
+
+@Immutable
+data class AiRemixQuickAction(
+    val id: String,
+    val label: String,
+    val deltaSummary: String,
+    val deckATarget: DeckMixTarget,
+    val deckBTarget: DeckMixTarget
+)
+
+@Immutable
+data class AiRemixSuggestion(
+    val headline: String,
+    val reason: String,
+    val deltaLines: List<String>,
+    val deckATarget: DeckMixTarget,
+    val deckBTarget: DeckMixTarget,
+    val quickActions: List<AiRemixQuickAction>,
+    val isSamplePlaceholder: Boolean = true
+)
+
+@Immutable
+data class AiMixChatMessage(
+    val id: String,
+    val isFromUser: Boolean,
+    val text: String,
+    val suggestedAction: AiRemixQuickAction? = null,
+    val isSamplePlaceholder: Boolean = false
+)
+
+@Immutable
+data class AiRemixCoachState(
+    val isVisible: Boolean = false,
+    val isExpanded: Boolean = true,
+    val activeTab: Int = 0, // 0 = SUGGEST, 1 = CHAT
+    val autoEqFilterSyncEnabled: Boolean = true,
+    val isLoadingSuggestion: Boolean = false,
+    val isSendingChat: Boolean = false,
+    val lastSyncSummary: String? = null,
+    val currentSuggestion: AiRemixSuggestion? = null,
+    val chatMessages: List<AiMixChatMessage> = emptyList(),
+    val requiresFirebaseNotice: String = "Cloud Gemini AI requires Firebase — using local EQ/filter sync & sample AI replies."
+)
+
+@Immutable
 data class SongMixerBetaState(
     val mode: HybridMixerMode = HybridMixerMode.DUAL_DECK,
     val liveDjFx: LiveDjFxState = LiveDjFxState(),
@@ -247,5 +304,6 @@ data class SongMixerBetaState(
     val neuralStemsEnabled: Boolean = true,
     val isNeuralModelDownloaded: Boolean = false,
     val isDownloadingNeuralModel: Boolean = false,
-    val neuralModelDownloadProgress: Float = 0.0f
+    val neuralModelDownloadProgress: Float = 0.0f,
+    val aiRemixCoach: AiRemixCoachState = AiRemixCoachState()
 )
