@@ -4415,7 +4415,12 @@ class SongMixerBetaViewModelLifecycleTest {
         assertTrue(scratch.isMdxComplex)
         org.junit.Assert.assertArrayEquals(longArrayOf(1L, 4L, 3072L, 256L), scratch.inputShape)
         assertEquals(4 * 3072 * 256, scratch.tensorElementCount)
-        assertEquals(4 * NeuralStemSeparator.MDX_HOP_SIZE, scratch.marginSamples)
+        assertEquals(8 * NeuralStemSeparator.MDX_HOP_SIZE, scratch.marginSamples)
+        assertTrue(
+            "MDX marginSamples (${scratch.marginSamples}) must exceed nFft - hop (${NeuralStemSeparator.MDX_N_FFT - NeuralStemSeparator.MDX_HOP_SIZE})",
+            scratch.marginSamples > (NeuralStemSeparator.MDX_N_FFT - NeuralStemSeparator.MDX_HOP_SIZE)
+        )
+        assertEquals(1.009f, NeuralStemSeparator.MDX_KIM_VOCAL_COMPENSATE, 1e-6f)
 
         val sr = 48_000.0
         for (i in 0 until scratch.readSamples) {
@@ -4437,13 +4442,32 @@ class SongMixerBetaViewModelLifecycleTest {
         var maxErrR = 0f
         val invShort = 1.0f / 32768.0f
         for (idx in 0 until scratch.stepSamples) {
-            val expectedL = scratch.mixPcmL[validStart + idx] * invShort
-            val expectedR = scratch.mixPcmR[validStart + idx] * invShort
+            val expectedL = scratch.mixPcmL[validStart + idx] * invShort * NeuralStemSeparator.MDX_KIM_VOCAL_COMPENSATE
+            val expectedR = scratch.mixPcmR[validStart + idx] * invShort * NeuralStemSeparator.MDX_KIM_VOCAL_COMPENSATE
             maxErrL = kotlin.math.max(maxErrL, kotlin.math.abs(scratch.vocL[idx] - expectedL))
             maxErrR = kotlin.math.max(maxErrR, kotlin.math.abs(scratch.vocR[idx] - expectedR))
         }
         assertTrue("MDX-Net 7680-pt stereo L reconstruction maxErr=$maxErrL must be < 5e-3f", maxErrL < 5e-3f)
         assertTrue("MDX-Net 7680-pt stereo R reconstruction maxErr=$maxErrR must be < 5e-3f", maxErrR < 5e-3f)
+
+        // 3b. Auto-upgrade check: when only Spleeter is cached on >= 600 MB RAM, isModelDownloaded() is true
+        //     but isRecommendedModelDownloaded() is false until MDX-Net model exists.
+        val modelDir = sep.getModelDirectory().apply { mkdirs() }
+        val spleeterFile = sep.getModelFile()
+        val mdxFile = sep.getMdxModelFile()
+        try {
+            spleeterFile.writeBytes(ByteArray(11 * 1024 * 1024) { 0x08 })
+            mdxFile.delete()
+            if (sep.getRecommendedModelTier() == NeuralStemSeparator.StemModelTier.MDX_NET_HQ) {
+                assertTrue(sep.isModelDownloaded())
+                assertFalse("Auto-upgrade must detect missing MDX-Net even when Spleeter is cached", sep.isRecommendedModelDownloaded())
+                mdxFile.writeBytes(ByteArray(11 * 1024 * 1024) { 0x08 })
+                assertTrue(sep.isRecommendedModelDownloaded())
+            }
+        } finally {
+            spleeterFile.delete()
+            mdxFile.delete()
+        }
 
         // 4. End-to-end separatePcmFileToStems in MDX_COMPLEX_STFT mode preserves exact 3-stem conservation
         val cacheSubDir = File(app.cacheDir, "song_mixer_beta_mdx_test").apply { mkdirs() }

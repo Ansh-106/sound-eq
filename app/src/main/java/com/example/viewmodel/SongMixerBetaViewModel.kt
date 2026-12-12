@@ -592,64 +592,67 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 }
 
                 var startedModelDownloadHere = false
-                if (!activeSep.isModelDownloaded()) {
+                if (!activeSep.isRecommendedModelDownloaded()) {
                     if (!YouTubeAudioSearchClient.isNetworkAvailable(app)) {
-                        isOffline = true
-                        updateDeckSepState(deck, DeckSeparationProgress())
-                        activeEngine.setStatusMessage("Offline — real-time STFT stems active on ${deck.label}")
-                        syncSnapshot()
-                        return@launch
-                    }
-                    updateDeckSepState(
-                        deck,
-                        DeckSeparationProgress(
-                            isSeparating = true,
-                            progress = 0f,
-                            label = if (isDownloadingNeuralModel) {
-                                "Waiting for Neural AI Model..."
-                            } else {
-                                "Downloading Neural AI Model... 0%"
-                            }
-                        )
-                    )
-                    var lastDlPct = -1
-                    val dlResult = modelDownloadMutex.withLock {
-                        if (isExitingAndWiping || engine !== activeEngine || neuralSeparator !== activeSep) {
-                            throw CancellationException("Mixer closed")
+                        if (!activeSep.isModelDownloaded()) {
+                            isOffline = true
+                            updateDeckSepState(deck, DeckSeparationProgress())
+                            activeEngine.setStatusMessage("Offline — real-time STFT stems active on ${deck.label}")
+                            syncSnapshot()
+                            return@launch
                         }
-                        if (activeSep.isModelDownloaded()) {
-                            Result.success(activeSep.getModelFile())
-                        } else {
-                            startedModelDownloadHere = true
-                            isDownloadingNeuralModel = true
-                            neuralModelDownloadProgress = 0f
-                            activeSep.ensureModelDownloaded { frac ->
-                                val pct = (frac * 100f).toInt().coerceIn(0, 100)
-                                if (pct != lastDlPct && (pct == 100 || pct - lastDlPct >= 2)) {
-                                    lastDlPct = pct
-                                    neuralModelDownloadProgress = frac
-                                    updateDeckSepState(
-                                        deck,
-                                        DeckSeparationProgress(
-                                            isSeparating = true,
-                                            progress = frac,
-                                            label = "Downloading Neural AI Model... $pct%"
+                    } else {
+                        updateDeckSepState(
+                            deck,
+                            DeckSeparationProgress(
+                                isSeparating = true,
+                                progress = 0f,
+                                label = if (isDownloadingNeuralModel) {
+                                    "Waiting for Neural AI Model..."
+                                } else {
+                                    "Downloading Neural AI Model... 0%"
+                                }
+                            )
+                        )
+                        var lastDlPct = -1
+                        val dlResult = modelDownloadMutex.withLock {
+                            if (isExitingAndWiping || engine !== activeEngine || neuralSeparator !== activeSep) {
+                                throw CancellationException("Mixer closed")
+                            }
+                            if (activeSep.isRecommendedModelDownloaded()) {
+                                Result.success(activeSep.getActiveModelFile())
+                            } else {
+                                startedModelDownloadHere = true
+                                isDownloadingNeuralModel = true
+                                neuralModelDownloadProgress = 0f
+                                activeSep.ensureModelDownloaded { frac ->
+                                    val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                    if (pct != lastDlPct && (pct == 100 || pct - lastDlPct >= 2)) {
+                                        lastDlPct = pct
+                                        neuralModelDownloadProgress = frac
+                                        updateDeckSepState(
+                                            deck,
+                                            DeckSeparationProgress(
+                                                isSeparating = true,
+                                                progress = frac,
+                                                label = "Downloading Neural AI Model... $pct%"
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                             }
                         }
-                    }
-                    if (startedModelDownloadHere) {
-                        isDownloadingNeuralModel = false
-                    }
-                    isNeuralModelDownloaded = activeSep.isModelDownloaded()
-                    if (dlResult.isFailure) {
-                        val reason = dlResult.exceptionOrNull()?.message?.take(64) ?: "download failed"
-                        updateDeckSepState(deck, DeckSeparationProgress())
-                        activeEngine.setStatusMessage("Neural AI unavailable ($reason) — STFT stems active")
-                        syncSnapshot()
-                        return@launch
+                        if (startedModelDownloadHere) {
+                            isDownloadingNeuralModel = false
+                        }
+                        isNeuralModelDownloaded = activeSep.isModelDownloaded()
+                        if (dlResult.isFailure && !activeSep.isModelDownloaded()) {
+                            val reason = dlResult.exceptionOrNull()?.message?.take(64) ?: "download failed"
+                            updateDeckSepState(deck, DeckSeparationProgress())
+                            activeEngine.setStatusMessage("Neural AI unavailable ($reason) — STFT stems active")
+                            syncSnapshot()
+                            return@launch
+                        }
                     }
                 }
 

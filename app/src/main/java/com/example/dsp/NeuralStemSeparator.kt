@@ -200,6 +200,14 @@ class NeuralStemSeparator(private val context: Context) {
         return (f.exists() && f.isFile && f.length() >= MIN_VALID_MODEL_BYTES) || isMdxModelDownloaded()
     }
 
+    fun isRecommendedModelDownloaded(): Boolean {
+        if (getRecommendedModelTier() == StemModelTier.MDX_NET_HQ) {
+            return isMdxModelDownloaded()
+        }
+        val f = getModelFile()
+        return f.exists() && f.isFile && f.length() >= MIN_VALID_MODEL_BYTES
+    }
+
     fun hasActiveNativeSession(): Boolean = synchronized(sessionLock) {
         ortSession != null || ortEnv != null
     }
@@ -2484,7 +2492,7 @@ class NeuralStemSeparator(private val context: Context) {
         val nFft = if (isMdxComplex) MDX_N_FFT else SPLEETER_N_FFT
         val chunkSamples = dimT * hop
         val readSamples = chunkSamples + (nFft - hop)
-        val marginSamples = SPLEETER_MARGIN_SAMPLES // 4,096 samples (~85 ms) Hann OLA margin
+        val marginSamples = if (isMdxComplex) 8 * MDX_HOP_SIZE else SPLEETER_MARGIN_SAMPLES
         val stepSamples = (chunkSamples - 2 * marginSamples).coerceAtLeast(hop * 16)
 
         val stftWorkers = Array(workerCount.coerceIn(1, 4)) { StftWorkerScratch(dimF, isMdxComplex) }
@@ -2574,7 +2582,7 @@ class NeuralStemSeparator(private val context: Context) {
                 outView.get(maskTmpOut, 0, batch)
                 var j = 0
                 while (j < batch) {
-                    maskTmpOut[j] = sanitizeFinite(maskTmpOut[j])
+                    maskTmpOut[j] = sanitizeFinite(maskTmpOut[j]) * MDX_KIM_VOCAL_COMPENSATE
                     j++
                 }
                 inWriteView.put(maskTmpOut, 0, batch)
@@ -3573,6 +3581,7 @@ class NeuralStemSeparator(private val context: Context) {
         const val MDX_HALF_BINS = MDX_N_FFT / 2 + 1 // 3841
         const val MDX_DIM_F = 3072
         const val MDX_DIM_T = 256
+        const val MDX_KIM_VOCAL_COMPENSATE = 1.009f
         const val DEFAULT_DIM_F = SPLEETER_DIM_F
         const val DEFAULT_DIM_T = SPLEETER_DIM_T
         private const val INV_SHORT_MAX = 1.0f / 32768.0f
