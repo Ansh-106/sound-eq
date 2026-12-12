@@ -882,6 +882,7 @@ private fun PlaylistTracksDropdown(
                             isPreviewPlaying = isChildPreviewing && isPreviewPlaying,
                             deck1Color = deck1Color,
                             deck2Color = deck2Color,
+                            cardBorder = cardBorder,
                             onTapPreview = { onTapChildPreview(child) },
                             onLoadDeck1 = { onLoadChildDeck1(child) },
                             onLoadDeck2 = { onLoadChildDeck2(child) }
@@ -911,6 +912,7 @@ private fun PlaylistChildTrackRow(
     isPreviewPlaying: Boolean,
     deck1Color: Color,
     deck2Color: Color,
+    cardBorder: Color,
     onTapPreview: () -> Unit,
     onLoadDeck1: () -> Unit,
     onLoadDeck2: () -> Unit
@@ -941,6 +943,17 @@ private fun PlaylistChildTrackRow(
                     fontWeight = FontWeight.Bold
                 ),
                 color = if (isPreviewSelected) deck1Color else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            YouTubeThumbnailBox(
+                thumbnailUrl = track.thumbnailUrl,
+                contentDescription = "${track.title} album art",
+                size = 38.dp,
+                cornerRadius = 6.dp,
+                borderColor = if (isPreviewSelected) deck1Color else cardBorder,
+                showPlayingOverlay = isPreviewPlaying,
+                accentColor = deck1Color,
+                modifier = Modifier.testTag("youtube_playlist_child_thumb_${track.id}")
             )
 
             Column(
@@ -1158,7 +1171,8 @@ private fun YouTubeThumbnailBox(
     cornerRadius: Dp,
     borderColor: Color,
     showPlayingOverlay: Boolean,
-    accentColor: Color
+    accentColor: Color,
+    modifier: Modifier = Modifier
 ) {
     val safeUrl = thumbnailUrl.orEmpty()
     val cachedInitial = remember(safeUrl) {
@@ -1174,7 +1188,7 @@ private fun YouTubeThumbnailBox(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(cornerRadius),
         border = BorderStroke(0.5.dp, borderColor),
-        modifier = Modifier
+        modifier = modifier
             .size(size)
             .clip(RoundedCornerShape(cornerRadius))
     ) {

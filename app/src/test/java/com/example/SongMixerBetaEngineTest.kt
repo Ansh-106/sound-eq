@@ -3070,6 +3070,274 @@ class SongMixerBetaViewModelLifecycleTest {
         assertNotNull("Chat reply must attach a concrete quick action", reply.suggestedAction)
     }
 
+    @Test
+    fun leakProofVocalRefinement_power3Wiener_temporalMedian_andSortingNetworks_rejectBleedCleanly() {
+        // 1. Exact median5 & median9 sorting networks on unsorted permutations & ties
+        assertEquals(3.0f, NeuralStemSeparator.median5(5f, 1f, 4f, 2f, 3f), 1e-6f)
+        assertEquals(2.0f, NeuralStemSeparator.median5(2f, 2f, 9f, 0f, 2f), 1e-6f)
+        assertEquals(5.0f, NeuralStemSeparator.median9(9f, 1f, 7f, 3f, 8f, 2f, 6f, 4f, 5f), 1e-6f)
+        assertEquals(5.0f, NeuralStemSeparator.median9(9f, 8f, 7f, 6f, 5f, 4f, 3f, 2f, 1f), 1e-6f)
+        assertEquals(4.0f, NeuralStemSeparator.median9(4f, 4f, 4f, 1f, 9f, 4f, 0f, 8f, 2f), 1e-6f)
+
+        // 2. 3-frame temporal refinement crushes 1-frame snare/hi-hat transient bleed into VOC
+        //    and bridges 1-frame vocal dropouts so held vocals don't glitch into DRM/HRM.
+        val crushedSpike = NeuralStemSeparator.temporalRefineVocalMask(0.02f, 0.72f, 0.03f)
+        assertTrue("1-frame percussive spike must be crushed below 0.16 (measured=$crushedSpike)", crushedSpike < 0.16f)
+
+        val bridgedDropout = NeuralStemSeparator.temporalRefineVocalMask(0.90f, 0.08f, 0.88f)
+        assertTrue("1-frame vocal dropout must be bridged above 0.70 (measured=$bridgedDropout)", bridgedDropout > 0.70f)
+
+        val steadyVocal = NeuralStemSeparator.temporalRefineVocalMask(0.92f, 0.94f, 0.91f)
+        assertTrue("Steady vocal mask must stay preserved above 0.92 (measured=$steadyVocal)", steadyVocal > 0.92f)
+
+        // 3. Power-3 Wiener + bleed floor/ceiling gate crushes 20% bleed and 80% ghosting
+        val scratch = NeuralStemSeparator.ChunkScratchBuffers(
+            dimF = NeuralStemSeparator.SPLEETER_DIM_F,
+            dimT = NeuralStemSeparator.SPLEETER_DIM_T,
+            workerCount = 4
+        )
+        val n = scratch.tensorElementCount
+        val mockOut = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        scratch.inputDirectBuffer.clear()
+        mockOut.clear()
+        scratch.inputDirectBuffer.put(0, 10.0f)
+        scratch.inputDirectBuffer.put(1, 10.0f)
+        scratch.inputDirectBuffer.put(2, 10.0f)
+        scratch.inputDirectBuffer.put(3, 10.0f)
+        mockOut.put(0, 2.0f) // 20% bleed -> Power-3 Wiener + floor gate < 0.01
+        mockOut.put(1, 5.0f) // 50% -> exact 0.50
+        mockOut.put(2, 8.0f) // 80% vocal -> Power-3 Wiener + ceiling gate > 0.99
+        mockOut.put(3, 10.0f)
+        scratch.buildMaskInPlaceFrom(mockOut)
+
+        val bleed20 = scratch.inputDirectBuffer.get(0)
+        val mid50 = scratch.inputDirectBuffer.get(1)
+        val voc80 = scratch.inputDirectBuffer.get(2)
+        val voc100 = scratch.inputDirectBuffer.get(3)
+        assertTrue("20% instrumental bleed must be crushed < 0.01 (measured=$bleed20)", bleed20 < 0.01f)
+        assertEquals(0.50f, mid50, 1e-4f)
+        assertTrue("80% vocal must stay > 0.99 to prevent vocal ghosting in DRM/HRM (measured=$voc80)", voc80 > 0.99f)
+        assertEquals(1.0f, voc100, 1e-4f)
+    }
+
+    @Test
+    fun leakProof2dStftHpss_separatesHarmonicsDrumsAndSubBassVocalsWithMinimalCrossBleed() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val cacheSubDir = File(app.cacheDir, "song_mixer_beta").apply { mkdirs() }
+        val sr = 48_000
+        val totalFrames = sr * 4 // 4 seconds = 192,000 stereo frames
+        val srcFile = File(cacheSubDir, "test_hpss_isolation.pcm")
+
+        // Deterministic PRNG for realistic broadband snare/hi-hat impulses (no flaky randomness)
+        var rngState = 0x5A17C3D1L
+        fun nextSignedNoise(): Double {
+            rngState = (rngState * 6364136223846793005L + 1442695040888963407L)
+            val bits = ((rngState ushr 33) and 0x7FFFFFFFL).toDouble() / 2147483647.0
+            return bits * 2.0 - 1.0
+        }
+
+        val hitCenters = listOf(24_000, 72_000, 120_000, 168_000) // Snare/hi-hat hits every 1.0s (at 0.5s, 1.5s, 2.5s, 3.5s)
+        val hitHalfLen = 220 // ~9 ms crisp transient burst
+        val rawBytes = ByteArray(totalFrames * 4)
+        for (f in 0 until totalFrames) {
+            val t = f.toDouble() / sr.toDouble()
+            // 1. Sub-50 Hz kick/sub-bass (42 Hz mono) — must NEVER leak into VOC
+            val subBass = 0.22 * kotlin.math.sin(2.0 * kotlin.math.PI * 42.0 * t)
+            // 2. Sustained wide stereo harmonic triad (440 Hz + 554.37 Hz + 659.25 Hz) — must stay in HRM, not DRM/VOC
+            val hrmL = 0.14 * kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * t) +
+                0.11 * kotlin.math.sin(2.0 * kotlin.math.PI * 554.37 * t) +
+                0.09 * kotlin.math.sin(2.0 * kotlin.math.PI * 659.25 * t)
+            val hrmR = -0.12 * kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * t + 0.8) +
+                0.11 * kotlin.math.sin(2.0 * kotlin.math.PI * 554.37 * t + 1.4) -
+                0.09 * kotlin.math.sin(2.0 * kotlin.math.PI * 659.25 * t + 0.5)
+            // 3. Center lead vocal tone (900 Hz mono) — must stay cleanly in VOC
+            val voc = 0.20 * kotlin.math.sin(2.0 * kotlin.math.PI * 900.0 * t)
+            // 4. Crisp broadband percussive snare/hi-hat burst — must route cleanly to DRM
+            var hitEnv = 0.0
+            for (hc in hitCenters) {
+                val d = kotlin.math.abs(f - hc)
+                if (d < hitHalfLen) {
+                    hitEnv = 0.5 * (1.0 + kotlin.math.cos(kotlin.math.PI * d / hitHalfLen.toDouble()))
+                    break
+                }
+            }
+            val snare = if (hitEnv > 0.0) hitEnv * 0.42 * nextSignedNoise() else 0.0
+
+            val l = ((subBass + hrmL + voc + snare).coerceIn(-0.98, 0.98) * 32767.0).toInt()
+            val r = ((subBass + hrmR + voc + snare).coerceIn(-0.98, 0.98) * 32767.0).toInt()
+            val off = f * 4
+            rawBytes[off] = (l and 0xFF).toByte()
+            rawBytes[off + 1] = ((l shr 8) and 0xFF).toByte()
+            rawBytes[off + 2] = (r and 0xFF).toByte()
+            rawBytes[off + 3] = ((r shr 8) and 0xFF).toByte()
+        }
+        srcFile.writeBytes(rawBytes)
+
+        val sep = NeuralStemSeparator(app)
+        try {
+            sep.testSkipModelValidation = true
+            val n = 2 * NeuralStemSeparator.SPLEETER_DIM_F * NeuralStemSeparator.SPLEETER_DIM_T
+            val mockOut = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+            val tmpArr = FloatArray(n)
+
+            // Realistic imperfect neural model output with deliberate bleed to prove post-masking rejects it:
+            // - 92% vocal confidence around 900 Hz vocal fundamental (bins 72..82)
+            // - 25% sub-bass leak below 60 Hz (bins 0..5) -> MUST be eliminated by sub-80 Hz vocal cut
+            // - 22% wide-synth bleed around chord bins (440/554/659 Hz) -> MUST be crushed by Power-3 + Mid-Side gate
+            sep.testChunkRunner = NeuralStemSeparator.ChunkModelRunner { _, _, inputBuf, dimF, dimT, onOutput ->
+                val count = 2 * dimF * dimT
+                val dup = inputBuf.duplicate().apply { clear() }
+                dup.get(tmpArr, 0, count)
+                for (c in 0 until 2) {
+                    val cOff = c * dimT * dimF
+                    for (t in 0 until dimT) {
+                        val rowOff = cOff + t * dimF
+                        for (k in 0 until dimF) {
+                            val ratio = when {
+                                k in 72..82 -> 0.92f // 900 Hz center vocal
+                                k <= 5 -> 0.25f      // Simulated sub-50 Hz kick leak in raw neural output
+                                k in 34..60 -> 0.22f // Simulated wide harmonic synth leak
+                                else -> 0.0f
+                            }
+                            tmpArr[rowOff + k] *= ratio
+                        }
+                    }
+                }
+                mockOut.clear()
+                mockOut.put(tmpArr, 0, count)
+                mockOut.rewind()
+                onOutput(mockOut)
+            }
+
+            val result = sep.separatePcmFileToStems(
+                deck = MixerDeckId.DECK_A,
+                sourcePcmFile = srcFile,
+                totalFrames = totalFrames,
+                outputCacheDir = cacheSubDir,
+                onProgress = {}
+            )
+            assertTrue("Isolation test separation must succeed", result.isSuccess)
+            val stems = result.getOrThrow()
+
+            fun loadLeftFloats(file: File): FloatArray {
+                val bytes = file.readBytes()
+                val out = FloatArray(bytes.size / 4)
+                for (i in out.indices) {
+                    val off = i * 4
+                    val s = ((bytes[off + 1].toInt() shl 8) or (bytes[off].toInt() and 0xFF)).toShort()
+                    out[i] = s / 32768f
+                }
+                return out
+            }
+
+            fun dftAmp(samples: FloatArray, start: Int, len: Int, freqHz: Double): Double {
+                var c = 0.0
+                var s = 0.0
+                for (i in 0 until len) {
+                    val x = samples[start + i].toDouble()
+                    val ph = 2.0 * kotlin.math.PI * freqHz * (start + i) / sr.toDouble()
+                    c += x * kotlin.math.cos(ph)
+                    s += x * kotlin.math.sin(ph)
+                }
+                return 2.0 * kotlin.math.hypot(c, s) / len.toDouble()
+            }
+
+            fun windowRms(samples: FloatArray, start: Int, len: Int): Double {
+                var sumSq = 0.0
+                for (i in 0 until len) {
+                    val v = samples[start + i].toDouble()
+                    sumSq += v * v
+                }
+                return kotlin.math.sqrt(sumSq / len.toDouble())
+            }
+
+            val mixL = loadLeftFloats(srcFile)
+            val vocL = loadLeftFloats(stems.vocalsFile)
+            val drmL = loadLeftFloats(stems.drumsFile)
+            val hrmL = loadLeftFloats(stems.harmonicsFile)
+
+            // Steady window at 2.0s (frames 96,000..104,192 — well away from snare hits at 1.5s & 2.5s)
+            val steadyStart = 96_000
+            val steadyLen = 8_192
+
+            // A. Sub-50 Hz kick/sub-bass MUST NOT leak into VOC
+            val vocSub42 = dftAmp(vocL, steadyStart, steadyLen, 42.0)
+            assertTrue("42 Hz sub-bass must be 100% excluded from VOC (measured=$vocSub42)", vocSub42 < 0.005)
+
+            // B. Sustained harmonic triad (440 + 554 + 659 Hz) MUST stay cleanly in HRM with minimal DRM/VOC bleed
+            val hrmChordAmp = dftAmp(hrmL, steadyStart, steadyLen, 440.0) +
+                dftAmp(hrmL, steadyStart, steadyLen, 554.37) +
+                dftAmp(hrmL, steadyStart, steadyLen, 659.25)
+            val drmChordAmp = dftAmp(drmL, steadyStart, steadyLen, 440.0) +
+                dftAmp(drmL, steadyStart, steadyLen, 554.37) +
+                dftAmp(drmL, steadyStart, steadyLen, 659.25)
+            val vocChordAmp = dftAmp(vocL, steadyStart, steadyLen, 440.0) +
+                dftAmp(vocL, steadyStart, steadyLen, 554.37) +
+                dftAmp(vocL, steadyStart, steadyLen, 659.25)
+            assertTrue(
+                "Sustained chord must stay overwhelmingly in HRM vs DRM (hrm=$hrmChordAmp vs drm=$drmChordAmp)",
+                hrmChordAmp > drmChordAmp * 6.0 && hrmChordAmp > 0.25
+            )
+            assertTrue(
+                "Wide stereo chord must be rejected from VOC (hrm=$hrmChordAmp vs voc=$vocChordAmp)",
+                hrmChordAmp > vocChordAmp * 10.0
+            )
+
+            // C. Center 900 Hz vocal MUST stay cleanly in VOC with minimal HRM/DRM bleed
+            val vocTone = dftAmp(vocL, steadyStart, steadyLen, 900.0)
+            val hrmTone = dftAmp(hrmL, steadyStart, steadyLen, 900.0)
+            val drmTone = dftAmp(drmL, steadyStart, steadyLen, 900.0)
+            assertTrue(
+                "900 Hz center vocal must stay overwhelmingly in VOC (voc=$vocTone, hrm=$hrmTone, drm=$drmTone)",
+                vocTone > 0.16 && vocTone > hrmTone * 10.0 && vocTone > drmTone * 10.0
+            )
+
+            // D. Crisp percussive snare/hi-hat burst at 1.5s (frame 72,000) MUST route cleanly into DRM vs HRM
+            // Measure high-passed energy (> 2 kHz, simple 2nd difference) inside the snare hit window
+            fun highBandRms(samples: FloatArray, start: Int, len: Int): Double {
+                var sumSq = 0.0
+                for (i in 2 until len) {
+                    val hp = samples[start + i] - 2f * samples[start + i - 1] + samples[start + i - 2]
+                    sumSq += hp * hp
+                }
+                return kotlin.math.sqrt(sumSq / (len - 2).toDouble())
+            }
+            val hitStart = 72_000 - 180
+            val hitLen = 360
+            val drmHitHpRms = highBandRms(drmL, hitStart, hitLen)
+            val hrmHitHpRms = highBandRms(hrmL, hitStart, hitLen)
+            val vocHitHpRms = highBandRms(vocL, hitStart, hitLen)
+            assertTrue(
+                "Percussive snare/hi-hat transient must isolate into DRM vs HRM (drm=$drmHitHpRms, hrm=$hrmHitHpRms)",
+                drmHitHpRms > hrmHitHpRms * 2.5 && drmHitHpRms > 0.12
+            )
+            assertTrue(
+                "Percussive snare/hi-hat transient must NOT leak into VOC (drm=$drmHitHpRms, voc=$vocHitHpRms)",
+                vocHitHpRms < drmHitHpRms * 0.10
+            )
+
+            // E. Bit-faithful 3-stem sum conservation across both steady harmonic frames and snare hits
+            var maxSumErr = 0f
+            for (idx in listOf(48_000, 72_000, 72_040, 96_500, 120_000, 144_000)) {
+                val err = kotlin.math.abs((vocL[idx] + drmL[idx] + hrmL[idx]) - mixL[idx])
+                if (err > maxSumErr) maxSumErr = err
+            }
+            assertTrue("Exact 3-stem conservation voc + drm + hrm == mix (maxErr=$maxSumErr)", maxSumErr < 0.002f)
+
+            // Sanity: steady window RMS in DRM should be tiny when no drum is playing
+            val drmSteadyRms = windowRms(drmL, steadyStart, steadyLen)
+            val hrmSteadyRms = windowRms(hrmL, steadyStart, steadyLen)
+            assertTrue(
+                "During drum-free harmonic section, DRM bleed must stay minimal (drmRms=$drmSteadyRms vs hrmRms=$hrmSteadyRms)",
+                drmSteadyRms < hrmSteadyRms * 0.25
+            )
+        } finally {
+            sep.closeNativeHandles()
+            srcFile.delete()
+            NeuralStemSeparator.wipeAllMixerTempCacheFiles(cacheSubDir)
+        }
+    }
+
     private fun waitUntil(timeoutMs: Long, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {

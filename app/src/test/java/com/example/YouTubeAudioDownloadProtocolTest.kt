@@ -960,4 +960,145 @@ class YouTubeAudioDownloadProtocolTest {
             vm.exitAndEraseAllRam()
         }
     }
+
+    @Test
+    fun playlistChildTracks_missingThumbnailsFallbackToHqDefaultAndFilterSelfEntry() {
+        // 1. InnerTube browse playlist JSON with missing/empty thumbnail arrays must auto-populate hqdefault.jpg
+        val browseJsonMissingThumbs = """
+            {
+              "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                  "tabs": [
+                    {
+                      "tabRenderer": {
+                        "content": {
+                          "sectionListRenderer": {
+                            "contents": [
+                              {
+                                "itemSectionRenderer": {
+                                  "contents": [
+                                    {
+                                      "playlistVideoListRenderer": {
+                                        "contents": [
+                                          {
+                                            "playlistVideoRenderer": {
+                                              "videoId": "dQw4w9WgXcQ",
+                                              "title": { "runs": [{ "text": "Track Without Thumb Field" }] },
+                                              "shortBylineText": { "runs": [{ "text": "Artist A" }] },
+                                              "lengthSeconds": "212"
+                                            }
+                                          },
+                                          {
+                                            "playlistVideoRenderer": {
+                                              "videoId": "AbCdEf12345",
+                                              "title": { "runs": [{ "text": "Track With Empty Thumbs Array" }] },
+                                              "shortBylineText": { "runs": [{ "text": "Artist B" }] },
+                                              "lengthText": { "simpleText": "3:30" },
+                                              "thumbnail": { "thumbnails": [] }
+                                            }
+                                          },
+                                          {
+                                            "playlistVideoRenderer": {
+                                              "videoId": "ZyXwVu98765",
+                                              "title": { "runs": [{ "text": "Track With Explicit Thumb" }] },
+                                              "shortBylineText": { "runs": [{ "text": "Artist C" }] },
+                                              "lengthSeconds": "195",
+                                              "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/ZyXwVu98765/mqdefault.jpg" }] }
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsed = YouTubeAudioSearchClient.parseInnerTubeBrowsePlaylistTracks(browseJsonMissingThumbs)
+        assertEquals(3, parsed.size)
+        assertEquals(
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+            parsed[0].thumbnailUrl
+        )
+        assertEquals(
+            "https://i.ytimg.com/vi/AbCdEf12345/hqdefault.jpg",
+            parsed[1].thumbnailUrl
+        )
+        assertEquals(
+            "https://i.ytimg.com/vi/ZyXwVu98765/mqdefault.jpg",
+            parsed[2].thumbnailUrl
+        )
+
+        // 2. Chapter-based jukebox items whose parent has a blank thumbnailUrl fall back to parent's hqdefault.jpg
+        val parentJukebox = YouTubeAudioTrack(
+            id = "JukeBox1234",
+            title = "90s Acoustic Jukebox",
+            artist = "Retro Channel",
+            durationSec = 2400,
+            thumbnailUrl = null,
+            videoUrl = "https://www.youtube.com/watch?v=JukeBox1234",
+            isPlaylist = true
+        )
+        val chapters = YouTubeAudioSearchClient.parseTimestampChaptersFromDescription(
+            description = "00:00 First Song\n04:10 Second Song",
+            parent = parentJukebox
+        )
+        assertEquals(2, chapters.size)
+        assertEquals(
+            "https://i.ytimg.com/vi/JukeBox1234/hqdefault.jpg",
+            chapters[0].thumbnailUrl
+        )
+        assertEquals(
+            "https://i.ytimg.com/vi/JukeBox1234/hqdefault.jpg",
+            chapters[1].thumbnailUrl
+        )
+
+        // 3. finalizePlaylistChildTracks drops duplicate self-entries (matching full-length duration or parent ID)
+        //    and fills missing child thumbnails with hqdefault.jpg
+        val rawJukeboxChildren = listOf(
+            YouTubeAudioTrack(
+                id = "dupSelfTrack",
+                title = "90s Acoustic Jukebox (Full Video)",
+                artist = "Retro Channel",
+                durationSec = 2400, // Exact same duration as parent jukebox -> duplicate self-entry!
+                thumbnailUrl = null,
+                videoUrl = "https://www.youtube.com/watch?v=OtherId1234",
+                isPlaylist = false
+            ),
+            YouTubeAudioTrack(
+                id = "JukeBox1234",
+                title = "Parent Self Match",
+                artist = "Retro Channel",
+                durationSec = 210,
+                thumbnailUrl = null,
+                videoUrl = "https://www.youtube.com/watch?v=JukeBox1234",
+                isPlaylist = false
+            ),
+            YouTubeAudioTrack(
+                id = "RealSong123",
+                title = "Real Individual Track",
+                artist = "Studio Singer",
+                durationSec = 235,
+                thumbnailUrl = "",
+                videoUrl = "https://www.youtube.com/watch?v=RealSong123",
+                isPlaylist = false
+            )
+        )
+        val finalized = YouTubeAudioSearchClient.finalizePlaylistChildTracks(parentJukebox, rawJukeboxChildren)
+        assertEquals(1, finalized.size)
+        assertEquals("RealSong123", finalized[0].id)
+        assertEquals(
+            "https://i.ytimg.com/vi/RealSong123/hqdefault.jpg",
+            finalized[0].thumbnailUrl
+        )
+    }
 }
