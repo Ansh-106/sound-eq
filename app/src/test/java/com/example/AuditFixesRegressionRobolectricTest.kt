@@ -661,4 +661,114 @@ class AuditFixesRegressionRobolectricTest {
             0.01f
         )
     }
+
+    @Test
+    fun backgroundDspGainAndClarity_prefersFrequencyResolution_usesUpperEdgeCutoffs_andMaintainsUnityLoudness() {
+        val dsp = HardwareDspController()
+        // 1. Prefer AOSP-supported VARIANT_FAVOR_FREQUENCY_RESOLUTION first to prevent false legacy Virtualizer fallback
+        val variants = dsp.resolveDynamicsProcessingVariantOrder()
+        assertEquals(
+            "First DynamicsProcessing variant must be VARIANT_FAVOR_FREQUENCY_RESOLUTION",
+            android.media.audiofx.DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+            variants.first()
+        )
+
+        // 2. 10-Band & 15-Band Pre-EQ cutoffs must be true upper-edge geometric midpoints ending at 20000 Hz
+        val btProfile = DeviceProfile.defaultFor(AudioTarget.BLUETOOTH)
+        val pre10 = dsp.buildEffectivePreEqBands(btProfile, AudioTarget.BLUETOOTH, 10)
+        assertEquals(10, pre10.size)
+        assertTrue("Band 0 upper edge should sit near ~44 Hz (got ${pre10[0].first})", pre10[0].first in 40f..48f)
+        assertEquals("Top Pre-EQ band must extend cleanly to 20000 Hz", 20000f, pre10.last().first, 1f)
+        val pre15 = dsp.buildEffectivePreEqBands(btProfile.copy(eqMode = EqMode.FIFTEEN_BAND), AudioTarget.BLUETOOTH, 15)
+        assertEquals(15, pre15.size)
+        assertEquals("Top 15-band Pre-EQ must extend cleanly to 20000 Hz", 20000f, pre15.last().first, 1f)
+
+        // 3. MBC thresholds stay clean (>= -11.5 dB) and ALL 4 bands have positive unity-restoring makeup (no -0.15 dB warmth hole)
+        for (bandIdx in 0 until 4) {
+            val spec = dsp.resolveMbcBandSpec(
+                bandIndex = bandIdx,
+                profile = btProfile,
+                isBtTarget = true,
+                dolbySynergyActive = false
+            )
+            assertTrue(
+                "MBC band $bandIdx threshold (${spec.thresholdDb} dB) must be >= -11.5 dB to avoid over-compressing music",
+                spec.thresholdDb >= -11.5f
+            )
+            assertTrue(
+                "MBC band $bandIdx postGainDb (${spec.postGainDb} dB) must be positive to offset -2.2 dB separation headroom",
+                spec.postGainDb >= 1.0f
+            )
+        }
+
+        // 4. Net perceived loudness with default Bluetooth profile + Sound Separation ON must stay near unity (no volume drop!)
+        val netLoudnessDb = dsp.computeLoudnessMatchGainDb(btProfile, AudioTarget.BLUETOOTH, clippingGuard = true)
+        assertTrue(
+            "Default Bluetooth profile net loudness ($netLoudnessDb dB) must not drop below -0.5 dB",
+            netLoudnessDb >= -0.5f
+        )
+    }
+
+    @Test
+    fun backgroundServiceColdStartHydration_andScreenOffRecenter_preventWrongTargetAndFrozenPan() {
+        val dataDir = java.io.File(app.filesDir, "studio_eq_data")
+        val storage = com.example.data.StudioStorageRepository(dataDir)
+        val savedBtProfile = DeviceProfile.defaultFor(AudioTarget.BLUETOOTH).copy(
+            profileName = "Saved Studio Headphones",
+            bands = listOf(1.5f, 1.8f, 0.8f, 0.2f, 0.0f, 0.5f, 1.2f, 1.4f, 1.0f, 1.2f)
+        )
+        storage.saveSettings(storage.loadSettings().copy(activeTarget = AudioTarget.AUTO, bypass = false))
+        val memory = storage.loadDeviceMemory()
+        memory[AudioTarget.BLUETOOTH] = savedBtProfile
+        storage.saveDeviceMemory(memory)
+
+        StudioAudioRuntime.resetHydrationStateForTest()
+        assertFalse(StudioAudioRuntime.hasHydratedProfile)
+        val btDevice = com.example.model.DetectedOutputDevice(
+            target = AudioTarget.BLUETOOTH,
+            deviceName = "Studio BT Reference",
+            kind = com.example.model.ConnectedOutputKind.BLUETOOTH_HEADPHONES,
+            rawType = android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        )
+        StudioAudioRuntime.hydrateFromStorageIfNeeded(app, btDevice)
+
+        assertTrue(StudioAudioRuntime.hasHydratedProfile)
+        assertEquals(
+            "Cold background service start with BT connected must hydrate BLUETOOTH target instead of PHONE_SPEAKER",
+            AudioTarget.BLUETOOTH,
+            StudioAudioRuntime.activeEffectiveTarget
+        )
+        assertEquals(
+            "Cold background service start must load persisted Bluetooth profile",
+            "Saved Studio Headphones",
+            StudioAudioRuntime.activeProfileSnapshot.profileName
+        )
+
+        // Simulate 360° orbit shifting MASTER far right-rear, then locking screen -> recenterHardwareMasterToAnchor()
+        StudioAudioRuntime.applyHardwareProfile(
+            profile = savedBtProfile,
+            effectiveTarget = AudioTarget.BLUETOOTH,
+            bypass = false,
+            clippingGuard = true
+        )
+        val baselineCenterDelta = StudioAudioRuntime.hardwareDsp.lastAppliedFlowLrDelta
+        StudioAudioRuntime.updateLiveMasterPosition(0.84f, 0.78f, applyHardwareDsp = true)
+        assertTrue(
+            "Off-center MASTER must shift hardware flowLrDelta positive before recenter",
+            StudioAudioRuntime.hardwareDsp.lastAppliedFlowLrDelta > baselineCenterDelta + 0.20f
+        )
+
+        StudioAudioRuntime.recenterHardwareMasterToAnchor()
+        val anchor = savedBtProfile.speakerPositions[com.example.model.SpeakerNode.MASTER.key]
+            ?: com.example.model.SpeakerCoordinate(0.50f, 0.50f)
+        assertEquals("MASTER X must snap back to centered anchor", anchor.x, StudioAudioRuntime.liveMasterX, 0.005f)
+        assertEquals("MASTER Y must snap back to centered anchor", anchor.y, StudioAudioRuntime.liveMasterY, 0.005f)
+        assertEquals(
+            "Hardware flowLrDelta must return cleanly to centered anchor baseline",
+            baselineCenterDelta,
+            StudioAudioRuntime.hardwareDsp.lastAppliedFlowLrDelta,
+            0.01f
+        )
+    }
 }
+

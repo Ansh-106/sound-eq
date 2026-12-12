@@ -686,8 +686,8 @@ enum class SoundSeparationMode(
 @Immutable
 data class DeviceProfile(
     val profileName: String = "Smart Auto-Routing",
-    val bands: List<Float> = listOf(3.5f, 4.2f, 2.0f, -1.5f, -2.8f, 1.2f, 3.4f, 2.6f, -1.8f, 2.5f),
-    val preampDb: Float = -1.2f, // Clamped -2.0..0.0 dB by default for zero volume drop
+    val bands: List<Float> = listOf(2.2f, 2.4f, 1.2f, 0.2f, -0.3f, 0.6f, 1.4f, 1.6f, 1.0f, 1.4f),
+    val preampDb: Float = -0.6f, // Clamped -2.0..0.0 dB by default for zero volume drop
     val bassBoost: Boolean = false,
     val vocalClarity: Boolean = false,
     val trebleAir: Boolean = false,
@@ -806,8 +806,8 @@ data class DeviceProfile(
             )
             AudioTarget.AUTO -> DeviceProfile(
                 profileName = "Smart Auto-Routing",
-                bands = listOf(3.5f, 4.2f, 2.0f, -1.5f, -2.8f, 1.2f, 3.4f, 2.2f, -1.6f, 2.2f),
-                preampDb = -1.2f,
+                bands = listOf(2.2f, 2.4f, 1.2f, 0.2f, -0.3f, 0.6f, 1.4f, 1.6f, 1.0f, 1.4f),
+                preampDb = -0.6f,
                 speakerProtection = true,
                 spatializerEnabled = true,
                 spatialWidth = 1.18f,

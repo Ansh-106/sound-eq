@@ -103,6 +103,10 @@ object StudioAudioRuntime {
         private set
 
     @Volatile
+    var hasHydratedProfile: Boolean = false
+        private set
+
+    @Volatile
     var activeBypass: Boolean = false
         private set
 
@@ -565,6 +569,7 @@ object StudioAudioRuntime {
         activeBypass = bypass
         activeLoudnessMatchedBypass = loudnessMatchedBypass
         activeClippingGuard = clippingGuard
+        hasHydratedProfile = true
 
         val anchor = profile.speakerPositions[SpeakerNode.MASTER.key] ?: SpeakerCoordinate(0.50f, 0.50f)
         val isMovingOrbit = !bypass &&
@@ -606,6 +611,68 @@ object StudioAudioRuntime {
             effectiveTarget = effectiveTarget,
             bypass = bypass
         )
+    }
+
+    /**
+     * Hydrates the user's saved EQ profile and true connected output target on cold Background
+     * Service startup (e.g. from the Quick Settings Tile or before ViewModel init completes),
+     * preventing stale `PHONE_SPEAKER` cuts from being pushed onto Bluetooth or Wired headphones.
+     */
+    fun hydrateFromStorageIfNeeded(
+        context: Context,
+        detected: DetectedOutputDevice = _liveOutputDevice.value
+    ) {
+        if (hasHydratedProfile) {
+            // If runtime was never explicitly bound to a non-default target and still sits on the
+            // initial PHONE_SPEAKER placeholder while a headphone/BT route is live, align target now.
+            if (activeEffectiveTarget == AudioTarget.PHONE_SPEAKER &&
+                detected.target != AudioTarget.PHONE_SPEAKER &&
+                activeProfileSnapshot.profileName == "Smart Auto-Routing"
+            ) {
+                activeEffectiveTarget = detected.target
+            }
+            return
+        }
+        val appCtx = context.applicationContext ?: context
+        val dataDir = File(appCtx.filesDir, "studio_eq_data")
+        runCatching {
+            val storage = com.example.data.StudioStorageRepository(dataDir)
+            val persisted = storage.loadSettings()
+            val memory = storage.loadDeviceMemory(persisted.manualDeviceTypeOverrides)
+            val preferred = storage.loadPreferredDeviceProfiles(persisted.manualDeviceTypeOverrides)
+            val resolvedTarget = if (persisted.activeTarget == AudioTarget.AUTO) {
+                detected.target
+            } else {
+                persisted.activeTarget
+            }
+            val resolvedProfile = when {
+                persisted.activeTarget == AudioTarget.AUTO && preferred.containsKey(detected.deviceName) ->
+                    preferred[detected.deviceName]!!
+                memory.containsKey(resolvedTarget) ->
+                    memory[resolvedTarget]!!
+                else ->
+                    DeviceProfile.defaultForKind(detected.kind, detected.deviceName)
+            }
+            activeProfileSnapshot = resolvedProfile
+            activeEffectiveTarget = resolvedTarget
+            activeBypass = persisted.bypass
+            activeClippingGuard = persisted.clippingGuard
+            activeLoudnessMatchedBypass = persisted.loudnessMatchedBypass
+            aiAccessEnabled = persisted.aiAccessEnabled
+            aiAutoEqActive = persisted.aiAutoEqEnabled
+            hasHydratedProfile = true
+        }.onFailure {
+            activeEffectiveTarget = detected.target
+            activeProfileSnapshot = DeviceProfile.defaultForKind(detected.kind, detected.deviceName)
+            hasHydratedProfile = true
+        }
+    }
+
+    internal fun resetHydrationStateForTest() {
+        hasHydratedProfile = false
+        activeEffectiveTarget = AudioTarget.PHONE_SPEAKER
+        activeProfileSnapshot = DeviceProfile.defaultFor(AudioTarget.AUTO)
+        activeBypass = false
     }
 
     private val tilePersistenceExecutor: ExecutorService by lazy {
@@ -1689,7 +1756,8 @@ object StudioAudioRuntime {
     fun updateLiveMasterPosition(
         x: Float,
         y: Float,
-        applyHardwareDsp: Boolean = true
+        applyHardwareDsp: Boolean = true,
+        forceDispatch: Boolean = false
     ) {
         val sx = if (x.isFinite()) x.coerceIn(0.08f, 0.92f) else 0.50f
         val sy = if (y.isFinite()) y.coerceIn(0.08f, 0.92f) else 0.50f
@@ -1713,7 +1781,8 @@ object StudioAudioRuntime {
                 profile = profile,
                 effectiveTarget = activeEffectiveTarget,
                 bypass = activeBypass,
-                clippingGuard = activeClippingGuard
+                clippingGuard = activeClippingGuard,
+                forceDispatch = forceDispatch
             )
             coreDspEngineInstance?.updateMaster360Position(
                 masterX = sx,
@@ -1746,6 +1815,26 @@ object StudioAudioRuntime {
             _liveMasterPosition.value = anchor
         }
         _liveMasterAzimuthDeg.value = 0f
+    }
+
+    /**
+     * Snaps the live 360° MASTER coordinate AND the attached hardware DSP stage cleanly back to
+     * the profile's centered anchor whenever background orbit pauses (screen off, video app focus,
+     * or playback idle), so hardware L/R panning & rear-pinna filtering never freeze off-center.
+     */
+    fun recenterHardwareMasterToAnchor() {
+        val anchor = activeProfileSnapshot.speakerPositions[SpeakerNode.MASTER.key]
+            ?: SpeakerCoordinate(0.50f, 0.50f)
+        val alreadyCentered = kotlin.math.abs(liveMasterX - anchor.x) <= 0.002f &&
+            kotlin.math.abs(liveMasterY - anchor.y) <= 0.002f
+        if (!alreadyCentered || kotlin.math.abs(hardwareDsp.lastAppliedFlowLrDelta) > 0.02f) {
+            updateLiveMasterPosition(
+                x = anchor.x,
+                y = anchor.y,
+                applyHardwareDsp = !activeBypass,
+                forceDispatch = true
+            )
+        }
     }
 
     fun releaseHardwareAndBanks() {

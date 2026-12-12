@@ -822,37 +822,48 @@ class HardwareDspController {
     }
 
     @RequiresApi(Build.VERSION_CODES.P)
-    private fun attachDynamicsProcessing(audioSessionId: Int, preEqBandCount: Int): Boolean {
-        return try {
-            val safeBands = preEqBandCount.coerceIn(10, 15)
-            // VARIANT_FAVOR_TIME_RESOLUTION keeps filterbank latency < 4 ms so Instagram, YouTube,
-            // TikTok, and video streaming apps stay 100% lip-synced with zero audio/video lag.
-            val config = DynamicsProcessing.Config.Builder(
-                DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION,
-                2,       // Independent L/R channels
-                true,    // 10/15-Band or PEQ Pre-EQ
-                safeBands,
-                true,    // 4-Band Multiband Compressor (Sub 20-160Hz, Low-Mid 160-600Hz, Vocal 600-3.5kHz, Air 3.5-16kHz)
-                4,
-                true,    // 8-Band Independent L/R 360° & Sound Separation Post-EQ (120..20000 Hz)
-                POST_EQ_BAND_COUNT,
-                true     // True-Peak Limiter (-0.5 dBTP)
-            ).build()
+    internal fun resolveDynamicsProcessingVariantOrder(): IntArray = intArrayOf(
+        // Standard AOSP & OEM HAL (Samsung/Pixel/Xiaomi/OnePlus/Motorola) variant.
+        // Trying VARIANT_FAVOR_TIME_RESOLUTION first fails on most devices and forces fallback to legacy Virtualizer.
+        DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+        DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION
+    )
 
-            val dp = DynamicsProcessing(COOPERATIVE_PRIORITY, audioSessionId, config)
-            dp.setControlStatusListener(controlListener)
-            dp.enabled = true
-            dynamicsProcessing = dp
-            resetHardwareWriteCache()
-            dynamicsAttachCount++
-            oemControlLost = false
-            isAttached = true
-            true
-        } catch (t: Throwable) {
-            runCatching { Log.w(TAG, "DynamicsProcessing attach unavailable on session $audioSessionId: ${t.message}") }
-            isAttached = false
-            false
+    @RequiresApi(Build.VERSION_CODES.P)
+    private fun attachDynamicsProcessing(audioSessionId: Int, preEqBandCount: Int): Boolean {
+        val safeBands = preEqBandCount.coerceIn(10, 15)
+        val variants = resolveDynamicsProcessingVariantOrder()
+        var lastError: Throwable? = null
+        for (variant in variants) {
+            try {
+                val config = DynamicsProcessing.Config.Builder(
+                    variant,
+                    2,       // Independent L/R channels
+                    true,    // 10/15-Band or PEQ Pre-EQ
+                    safeBands,
+                    true,    // 4-Band Multiband Compressor (Sub 20-160Hz, Low-Mid 160-600Hz, Vocal 600-3.5kHz, Air 3.5-20kHz)
+                    4,
+                    true,    // 8-Band Independent L/R 360° & Sound Separation Post-EQ (120..20000 Hz)
+                    POST_EQ_BAND_COUNT,
+                    true     // True-Peak Limiter (-0.5 dBTP)
+                ).build()
+
+                val dp = DynamicsProcessing(COOPERATIVE_PRIORITY, audioSessionId, config)
+                dp.setControlStatusListener(controlListener)
+                dp.enabled = true
+                dynamicsProcessing = dp
+                resetHardwareWriteCache()
+                dynamicsAttachCount++
+                oemControlLost = false
+                isAttached = true
+                return true
+            } catch (t: Throwable) {
+                lastError = t
+            }
         }
+        runCatching { Log.w(TAG, "DynamicsProcessing attach unavailable on session $audioSessionId: ${lastError?.message}") }
+        isAttached = false
+        return false
     }
 
     @Suppress("DEPRECATION")
@@ -1226,33 +1237,8 @@ class HardwareDspController {
                         outGains[i] = if (dolbySynergyActive) evaluated.coerceIn(-3.5f, 3.5f) else evaluated
                     }
                 }
-                // Convert center frequencies to strictly monotonic DynamicsProcessing cutoffs in-place
-                for (i in 0 until safeCount) {
-                    val rawCutoff = if (i == safeCount - 1) {
-                        20000f
-                    } else {
-                        val f0 = outCutoffs[i].coerceIn(20f, 19800f)
-                        val f1 = outCutoffs[i + 1].coerceIn(f0, 20000f)
-                        sqrt((f0 * f1).toDouble()).toFloat()
-                    }
-                    val minAllowed = if (i == 0) 20f else outCutoffs[i - 1] + 5f
-                    outCutoffs[i] = if (i == safeCount - 1) {
-                        max(rawCutoff, minAllowed).coerceAtMost(20000f)
-                    } else {
-                        rawCutoff.coerceIn(minAllowed, 19900f)
-                    }
-                }
-            }
-        }
-
-        if (profile.eqMode != EqMode.PARAMETRIC) {
-            for (i in 0 until safeCount) {
-                val minAllowed = if (i == 0) 20f else outCutoffs[i - 1] + 5f
-                outCutoffs[i] = if (i == safeCount - 1) {
-                    max(outCutoffs[i], minAllowed).coerceAtMost(20000f)
-                } else {
-                    outCutoffs[i].coerceIn(minAllowed, 19900f)
-                }
+                // Keep perceptual center frequencies in outCutoffs during tone-shaping below;
+                // converted to strictly monotonic DynamicsProcessing upper-edge cutoffs after tone-shaping.
             }
         }
 
@@ -1309,6 +1295,24 @@ class HardwareDspController {
             )
             outGains[i] = gain.coerceIn(-gainCap, gainCap)
         }
+
+        // Convert perceptual band centers (e.g. 31..16000 Hz) in-place to true Android DynamicsProcessing
+        // upper-edge geometric-midpoint cutoffs ending at 20000 Hz so every band covers its true octave.
+        for (i in 0 until safeCount) {
+            val rawCutoff = if (i == safeCount - 1) {
+                20000f
+            } else {
+                val f0 = outCutoffs[i].coerceIn(20f, 19800f)
+                val f1 = outCutoffs[i + 1].coerceIn(f0, 20000f)
+                sqrt((f0 * f1).toDouble()).toFloat()
+            }
+            val minAllowed = if (i == 0) 20f else outCutoffs[i - 1] + 5f
+            outCutoffs[i] = if (i == safeCount - 1) {
+                max(rawCutoff, minAllowed).coerceAtMost(20000f)
+            } else {
+                rawCutoff.coerceIn(minAllowed, 19900f)
+            }
+        }
     }
 
     internal fun computeLoudnessMatchGainDb(
@@ -1361,11 +1365,13 @@ class HardwareDspController {
             val s1 = resolveMbcBandSpec(1, shaped, isBt, dolbySynergyActive = isDolbySynergyActive)
             val s2 = resolveMbcBandSpec(2, shaped, isBt, dolbySynergyActive = isDolbySynergyActive)
             val s3 = resolveMbcBandSpec(3, shaped, isBt, dolbySynergyActive = isDolbySynergyActive)
-            val weighted = (s0.postGainDb * 0.25f) + (s1.postGainDb * 0.20f) + (s2.postGainDb * 0.35f) + (s3.postGainDb * 0.20f)
+            val weighted = ((s0.postGainDb * 0.25f) + (s1.postGainDb * 0.20f) + (s2.postGainDb * 0.35f) + (s3.postGainDb * 0.20f)) * 0.85f
             when (shaped.masterDsp) {
-                MasterDspMode.LATE_NIGHT_LOUDNESS -> maxOf(weighted, 1.8f)
+                MasterDspMode.LATE_NIGHT_LOUDNESS -> maxOf(weighted, 2.0f)
                 else -> weighted
             }
+        } else if (effectivePreamp < -1.0f && shaped.soundSeparationEnabled) {
+            min(abs(effectivePreamp) * 0.72f, 1.6f)
         } else 0f
         val netPerceivedDb = effectivePreamp + (preAvg * 0.55f) + (postAvg * 0.45f) + mbcLift
         return ((netPerceivedDb.coerceIn(-6.0f, 6.0f) * 10f).roundToInt() / 10f)
@@ -1548,9 +1554,13 @@ class HardwareDspController {
 
         // 4-Band Multiband Compressor (MBC) Mastering Stage:
         // Full Studio EQ mode unlocks superior sub-bass authority, boxiness suppression, vocal micro-presence,
-        // and silky studio air sheen (clearly outperforming stock Dolby Atmos without pumping or mud).
-        // When Dolby Atmos Synergy is active, post-gains and ratios scale gently to avoid double-compression.
+        // and silky studio air sheen without over-compressing or lowering perceived volume.
+        // When MBC Glue is OFF while Sound Separation reserves -2.2 dB pre-limiter headroom, pass clean
+        // 1:1 unity-ratio makeup gain through MBC so toggling Glue OFF never causes a sudden volume drop.
         val mbcActive = profile.multibandGlueEnabled && profile.multibandGlueAmount > 0.01f
+        val unityMakeupOnly = !mbcActive && profile.soundSeparationEnabled && effectivePreamp < -1.0f
+        val unityMakeupDb = if (unityMakeupOnly) min(abs(effectivePreamp) * 0.72f, 1.6f) else 0f
+        val mbcStageEnabled = mbcActive || unityMakeupOnly
         val glue = sanitizeFloat(profile.multibandGlueAmount, 0.5f).coerceIn(0f, 1f)
         val punch = sanitizeFloat(profile.transientPunchAmount, 0.5f).coerceIn(0f, 1f)
         val dolbyActive = isDolbySynergyActive
@@ -1561,6 +1571,8 @@ class HardwareDspController {
         }
         var mbcSig = 17L
         mbcSig = mbcSig * 31L + (if (mbcActive) 1L else 0L)
+        mbcSig = mbcSig * 31L + (if (unityMakeupOnly) 1L else 0L)
+        mbcSig = mbcSig * 31L + (unityMakeupDb * 10f).roundToInt()
         mbcSig = mbcSig * 31L + (if (isBtTarget) 1L else 0L)
         mbcSig = mbcSig * 31L + (if (dolbyActive) 1L else 0L)
         mbcSig = mbcSig * 31L + subCutoff.roundToInt()
@@ -1574,35 +1586,54 @@ class HardwareDspController {
         mbcSig = mbcSig * 31L + (if (spatialActive) 1L else 0L)
 
         if (mbcSig != lastHwMbcSignature) {
-            val mbc = DynamicsProcessing.Mbc(true, mbcActive, 4)
-            val mbcCutoffs = floatArrayOf(subCutoff, 600f, 3500f, 16000f)
+            val mbc = DynamicsProcessing.Mbc(true, mbcStageEnabled, 4)
+            val mbcCutoffs = floatArrayOf(subCutoff, 600f, 3500f, 20000f)
             for (b in 0 until 4) {
-                val spec = resolveMbcBandSpec(
-                    bandIndex = b,
-                    profile = profile,
-                    isBtTarget = isBtTarget,
-                    glue = glue,
-                    punch = punch,
-                    deHarsh = deHarsh,
-                    spatialActive = spatialActive,
-                    dolbySynergyActive = dolbyActive
-                )
-                mbc.setBand(
-                    b,
-                    DynamicsProcessing.MbcBand(
-                        mbcActive,
-                        mbcCutoffs[b],
-                        spec.attackMs,
-                        spec.releaseMs,
-                        spec.ratio,
-                        spec.thresholdDb,
-                        if (dolbyActive) 6f else 5.2f,
-                        -70f,
-                        1.0f,
-                        0f,
-                        spec.postGainDb
+                if (mbcActive) {
+                    val spec = resolveMbcBandSpec(
+                        bandIndex = b,
+                        profile = profile,
+                        isBtTarget = isBtTarget,
+                        glue = glue,
+                        punch = punch,
+                        deHarsh = deHarsh,
+                        spatialActive = spatialActive,
+                        dolbySynergyActive = dolbyActive
                     )
-                )
+                    mbc.setBand(
+                        b,
+                        DynamicsProcessing.MbcBand(
+                            true,
+                            mbcCutoffs[b],
+                            spec.attackMs,
+                            spec.releaseMs,
+                            spec.ratio,
+                            spec.thresholdDb,
+                            if (dolbyActive) 6f else 5.2f,
+                            -70f,
+                            1.0f,
+                            0f,
+                            spec.postGainDb
+                        )
+                    )
+                } else {
+                    mbc.setBand(
+                        b,
+                        DynamicsProcessing.MbcBand(
+                            unityMakeupOnly,
+                            mbcCutoffs[b],
+                            10f,
+                            80f,
+                            1.0f,
+                            0.0f,
+                            0.0f,
+                            -70f,
+                            1.0f,
+                            0f,
+                            unityMakeupDb
+                        )
+                    )
+                }
             }
             dp.setMbcAllChannelsTo(mbc)
             lastHwMbcSignature = mbcSig
@@ -1639,9 +1670,9 @@ class HardwareDspController {
                 true,
                 profile.truePeakLimiterEnabled,
                 0,
-                1.0f,
+                1.5f,
                 limiterReleaseMs,
-                10.0f,
+                8.0f,
                 safeCeiling,
                 0.0f
             )
@@ -1896,7 +1927,11 @@ class HardwareDspController {
 
             eq.enabled = true
             legacyBassBoost?.enabled = profile.bassBoost || profile.subExciterEnabled
-            legacyVirtualizer?.enabled = profile.spatializerEnabled || profile.msImagerEnabled
+            // Keep legacy Android Virtualizer disabled on phone speakers (unless strongly widened)
+            // and gentle on headphones so it never hollows out midrange or drops perceived volume.
+            val allowLegacyVirt = (profile.spatializerEnabled || profile.msImagerEnabled) &&
+                (!isPhoneSpeaker || profile.spatialWidth > 1.15f)
+            legacyVirtualizer?.enabled = allowLegacyVirt
             legacyLoudness?.enabled = true
 
             val deHarsh = sanitizeFloat(profile.spatialDeHarshAmount, 0.60f).coerceIn(0f, 1f)
@@ -1924,8 +1959,8 @@ class HardwareDspController {
             legacyBassBoost?.let { bb ->
                 if (bb.strengthSupported) {
                     val strength = when {
-                        profile.bassBoost -> if (isPhoneSpeaker) 450 else 700
-                        profile.subExciterEnabled -> (profile.subExciterAmount * (if (isPhoneSpeaker) 420f else 600f)).roundToInt()
+                        profile.bassBoost -> if (isPhoneSpeaker) 320 else 560
+                        profile.subExciterEnabled -> (profile.subExciterAmount * (if (isPhoneSpeaker) 280f else 480f)).roundToInt()
                         else -> 0
                     }.coerceIn(0, 1000)
                     bb.setStrength(strength.toShort())
@@ -1934,18 +1969,22 @@ class HardwareDspController {
 
             legacyVirtualizer?.let { virt ->
                 if (virt.strengthSupported) {
-                    val maxVirt = if (isPhoneSpeaker) 380 else 640
+                    val maxVirt = if (isPhoneSpeaker) 140 else 240
                     val normWidth = ((profile.spatialWidth - 0.5f) / 1.5f).coerceIn(0f, 1f)
-                    val strength = (normWidth * maxVirt.toFloat()).roundToInt().coerceIn(0, maxVirt)
+                    val strength = if (allowLegacyVirt) {
+                        (normWidth * maxVirt.toFloat()).roundToInt().coerceIn(0, maxVirt)
+                    } else {
+                        0
+                    }
                     virt.setStrength(strength.toShort())
                 }
             }
 
             legacyLoudness?.let { loud ->
                 val targetGainMb = when (profile.masterDsp) {
-                    MasterDspMode.LATE_NIGHT_LOUDNESS -> 300
-                    MasterDspMode.CLUB_PUNCH -> 180
-                    else -> ((profile.preampDb + 2.0f) * 90f).roundToInt().coerceIn(0, 180)
+                    MasterDspMode.LATE_NIGHT_LOUDNESS -> 320
+                    MasterDspMode.CLUB_PUNCH -> 240
+                    else -> ((profile.preampDb + 2.5f) * 100f).roundToInt().coerceIn(100, 260)
                 }
                 loud.setTargetGain(targetGainMb)
             }
@@ -2824,48 +2863,48 @@ class HardwareDspController {
                 (88f - (glue - 0.5f) * 16f).coerceIn(68f, 108f)
             },
             ratio = if (dolbySynergyActive) {
-                (1.45f + (glue - 0.5f) * 0.30f).coerceIn(1.25f, 1.85f)
+                (1.30f + (glue - 0.5f) * 0.25f).coerceIn(1.15f, 1.60f)
             } else {
-                (1.75f + (glue - 0.5f) * 0.45f).coerceIn(1.45f, 2.35f)
+                (1.55f + (glue - 0.5f) * 0.35f).coerceIn(1.30f, 2.05f)
             },
-            thresholdDb = if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) -14.5f else -15.5f,
+            thresholdDb = if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) -9.5f else -10.5f,
             postGainDb = if (dolbySynergyActive) {
-                (if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) 1.05f else 0.40f + glue * 0.45f)
+                (if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) 1.35f else 0.85f + glue * 0.40f)
             } else {
-                if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) 2.25f else (1.30f + glue * 0.90f)
+                if (profile.masterDsp == MasterDspMode.CLUB_PUNCH) 2.50f else (1.75f + glue * 0.65f)
             }
         )
         1 -> MbcBandSpec(
             attackMs = if (isBtTarget) 12f else 18f,
             releaseMs = if (isBtTarget) 85f else 110f,
-            ratio = (1.28f + (glue - 0.5f) * 0.20f).coerceIn(1.15f, 1.65f),
-            thresholdDb = -16.0f,
+            ratio = (1.18f + (glue - 0.5f) * 0.16f).coerceIn(1.08f, 1.45f),
+            thresholdDb = -11.0f,
             postGainDb = when {
-                dolbySynergyActive -> if (profile.soundSeparationEnabled) 0.10f else 0.20f
-                profile.soundSeparationEnabled -> -0.15f
-                else -> 0.35f
+                dolbySynergyActive -> if (profile.soundSeparationEnabled) 1.25f else 1.40f
+                profile.soundSeparationEnabled -> 1.05f
+                else -> 1.35f
             }
         )
         2 -> MbcBandSpec(
             attackMs = if (isBtTarget) 10f else 15f,
             releaseMs = if (isBtTarget) 80f else 98f,
-            ratio = if (dolbySynergyActive) 1.10f else 1.08f,
-            thresholdDb = -14.5f,
+            ratio = if (dolbySynergyActive) 1.08f else 1.06f,
+            thresholdDb = -10.0f,
             postGainDb = when {
-                dolbySynergyActive -> if (profile.soundSeparationEnabled || profile.vocalClarity) 0.80f else 0.55f
-                profile.soundSeparationEnabled || profile.vocalClarity -> 2.05f
-                else -> 1.45f
+                dolbySynergyActive -> if (profile.soundSeparationEnabled || profile.vocalClarity) 1.20f else 0.95f
+                profile.soundSeparationEnabled || profile.vocalClarity -> 2.35f
+                else -> 1.85f
             }
         )
         else -> MbcBandSpec(
             attackMs = if (isBtTarget) 12f else 17f,
             releaseMs = if (isBtTarget) 70f else 82f,
-            ratio = (1.32f + deHarsh * 0.35f).coerceIn(1.20f, 1.85f),
-            thresholdDb = if (spatialActive) -16.0f else -15.0f,
+            ratio = (1.22f + deHarsh * 0.24f).coerceIn(1.12f, 1.60f),
+            thresholdDb = if (spatialActive) -11.0f else -10.5f,
             postGainDb = when {
-                dolbySynergyActive -> if (profile.trebleAir) 0.65f else 0.40f
-                profile.trebleAir -> 1.75f
-                else -> 1.25f
+                dolbySynergyActive -> if (profile.trebleAir) 1.05f else 0.80f
+                profile.trebleAir -> 2.15f
+                else -> 1.70f
             }
         )
     }

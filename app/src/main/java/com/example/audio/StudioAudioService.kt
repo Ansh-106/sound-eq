@@ -269,6 +269,7 @@ class StudioAudioService : Service() {
                 isOrbitLoopRunning = false
                 StudioAudioRuntime.isOrbitLoopActive = false
                 lastOrbitTickMs = 0L
+                StudioAudioRuntime.recenterHardwareMasterToAnchor()
                 return
             }
             val musicPlaying = StudioAudioRuntime.isAudioActive.value
@@ -277,6 +278,7 @@ class StudioAudioService : Service() {
                 isOrbitLoopRunning = false
                 StudioAudioRuntime.isOrbitLoopActive = false
                 lastOrbitTickMs = 0L
+                StudioAudioRuntime.recenterHardwareMasterToAnchor()
                 return
             }
             StudioAudioRuntime.isOrbitLoopActive = true
@@ -342,6 +344,7 @@ class StudioAudioService : Service() {
         StudioAudioRuntime.registerRealTimeDeviceMonitor(applicationContext, refreshNow = false)
         registerSystemCallbacks()
         refreshDetectedAudioOutput()
+        StudioAudioRuntime.hydrateFromStorageIfNeeded(applicationContext, StudioAudioRuntime.liveOutputDevice.value)
         StudioAudioRuntime.refreshMusicVolumeRatio(applicationContext)
         dispatchDolbyAtmosRefreshAsync()
 
@@ -460,6 +463,7 @@ class StudioAudioService : Service() {
             isOrbitLoopRunning = false
             StudioAudioRuntime.isOrbitLoopActive = false
             lastOrbitTickMs = 0L
+            StudioAudioRuntime.recenterHardwareMasterToAnchor()
         }
         scheduleOrSuspendPolling()
         updateNotification(isSleeping = !interactive)
@@ -502,6 +506,7 @@ class StudioAudioService : Service() {
             StudioAudioRuntime.isOrbitLoopActive = false
             lastOrbitTickMs = 0L
             mainHandler.removeCallbacks(masterOrbitRunnable)
+            StudioAudioRuntime.recenterHardwareMasterToAnchor()
         }
     }
 
