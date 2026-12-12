@@ -172,6 +172,32 @@ class StudioStorageRepository(private val rootDir: File) {
                 )) || hasTrainedSepWeights
     }
 
+    enum class ByokCloudAiProvider(
+        val id: String,
+        val label: String,
+        val defaultModel: String
+    ) {
+        GEMINI("gemini", "Gemini", "gemini-2.5-flash"),
+        OPENAI_COMPATIBLE("openai_compat", "OpenAI-Compat", "gpt-4o-mini");
+
+        companion object {
+            fun fromId(id: String?): ByokCloudAiProvider =
+                entries.firstOrNull { it.id == id?.trim()?.lowercase(Locale.US) } ?: GEMINI
+        }
+    }
+
+    data class ByokCloudAiConfig(
+        val provider: ByokCloudAiProvider = ByokCloudAiProvider.GEMINI,
+        val apiKey: String = "",
+        val modelName: String = ByokCloudAiProvider.GEMINI.defaultModel,
+        val customEndpointUrl: String = ""
+    ) {
+        val hasApiKey: Boolean get() = apiKey.isNotBlank()
+        val maskedKey: String get() = maskApiKey(apiKey)
+        val effectiveModelName: String
+            get() = modelName.trim().ifBlank { provider.defaultModel }.take(80)
+    }
+
     private val canonicalRoot: File = rootDir.canonicalFile.also { if (!it.exists()) it.mkdirs() }
 
     private fun safeChild(fileName: String): File {
@@ -189,6 +215,7 @@ class StudioStorageRepository(private val rootDir: File) {
     private val songCacheFile get() = safeChild("song_iq_cache.json")
     private val settingsFile get() = safeChild("app_settings.json")
     private val tasteResidualsFile get() = safeChild("device_taste_residuals.json")
+    private val byokCloudAiFile get() = safeChild("byok_cloud_ai.json")
 
     @Synchronized
     fun loadDeviceMemory(
@@ -1065,6 +1092,91 @@ class StudioStorageRepository(private val rootDir: File) {
         return JSONObject().apply { put("d", devicesObj) }.toString()
     }
 
+    @Synchronized
+    fun loadByokCloudAiConfig(): ByokCloudAiConfig {
+        val file = byokCloudAiFile
+        if (!file.exists() || !file.isFile || file.length() > MAX_BYOK_JSON_BYTES) {
+            return ByokCloudAiConfig()
+        }
+        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return ByokCloudAiConfig()
+        return runCatching {
+            val o = JSONObject(raw)
+            val provider = ByokCloudAiProvider.fromId(o.optString("provider", ByokCloudAiProvider.GEMINI.id))
+            val key = o.optString("apiKey", "")
+                .trim()
+                .filter { !it.isISOControl() }
+                .take(MAX_BYOK_KEY_CHARS)
+            val model = o.optString("modelName", provider.defaultModel)
+                .trim()
+                .filter { !it.isISOControl() }
+                .take(80)
+                .ifBlank { provider.defaultModel }
+            val rawEndpoint = o.optString("customEndpointUrl", "").trim()
+            val safeEndpoint = if (provider == ByokCloudAiProvider.OPENAI_COMPATIBLE && rawEndpoint.isNotEmpty()) {
+                YouTubeAudioSearchClient.validateSafeHttpsUrl(rawEndpoint).orEmpty()
+            } else {
+                ""
+            }
+            ByokCloudAiConfig(
+                provider = provider,
+                apiKey = key,
+                modelName = model,
+                customEndpointUrl = safeEndpoint
+            )
+        }.getOrDefault(ByokCloudAiConfig())
+    }
+
+    /**
+     * Persists optional BYOK Cloud AI configuration atomically to [byokCloudAiFile].
+     * Never logs the API key and rejects any non-HTTPS or private/SSRF custom endpoint URLs.
+     */
+    @Synchronized
+    fun saveByokCloudAiConfig(config: ByokCloudAiConfig): ByokCloudAiConfig {
+        val cleanKey = config.apiKey
+            .trim()
+            .filter { !it.isISOControl() }
+            .take(MAX_BYOK_KEY_CHARS)
+        val cleanModel = config.modelName
+            .trim()
+            .filter { !it.isISOControl() }
+            .take(80)
+            .ifBlank { config.provider.defaultModel }
+        val cleanEndpoint = if (config.provider == ByokCloudAiProvider.OPENAI_COMPATIBLE && config.customEndpointUrl.isNotBlank()) {
+            YouTubeAudioSearchClient.validateSafeHttpsUrl(config.customEndpointUrl).orEmpty()
+        } else {
+            ""
+        }
+        val sanitized = ByokCloudAiConfig(
+            provider = config.provider,
+            apiKey = cleanKey,
+            modelName = cleanModel,
+            customEndpointUrl = cleanEndpoint
+        )
+        val json = JSONObject().apply {
+            put("version", 1)
+            put("provider", sanitized.provider.id)
+            put("apiKey", sanitized.apiKey)
+            put("modelName", sanitized.modelName)
+            put("customEndpointUrl", sanitized.customEndpointUrl)
+        }.toString()
+        if (json.toByteArray(Charsets.UTF_8).size <= MAX_BYOK_JSON_BYTES) {
+            writeAtomically(byokCloudAiFile, json)
+        }
+        return sanitized
+    }
+
+    @Synchronized
+    fun clearByokCloudAiConfig(): Boolean {
+        runCatching {
+            val tmp = safeChild("${byokCloudAiFile.name}.tmp")
+            if (tmp.exists()) tmp.delete()
+        }
+        return runCatching {
+            val f = byokCloudAiFile
+            !f.exists() || f.delete()
+        }.getOrDefault(false)
+    }
+
     private fun readTextSafely(file: File): String? {
         if (!file.exists() || file.length() > MAX_JSON_BYTES) return null
         return runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
@@ -1085,7 +1197,18 @@ class StudioStorageRepository(private val rootDir: File) {
 
     companion object {
         const val MAX_JSON_BYTES = 512 * 1024 // 512 KB strict security cap
+        const val MAX_BYOK_JSON_BYTES = 16 * 1024 // 16 KB strict cap for BYOK config
+        const val MAX_BYOK_KEY_CHARS = 256
         const val MAX_TASTE_RESIDUAL_BYTES = 8 * 1024 // 8 KB strict cap for per-device learned taste JSON
+
+        fun maskApiKey(rawKey: String): String {
+            val trimmed = rawKey.trim()
+            if (trimmed.isEmpty()) return ""
+            if (trimmed.length <= 8) {
+                return "••••${trimmed.takeLast(minOf(2, trimmed.length))}"
+            }
+            return "${trimmed.take(4)}••••${trimmed.takeLast(4)}"
+        }
         const val MAX_TASTE_DEVICES = 24
         const val TASTE_BAND_DELTA_MAX_DB = 2.5f
         const val TASTE_WIDTH_DELTA_MAX = 0.25f

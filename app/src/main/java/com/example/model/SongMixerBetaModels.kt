@@ -378,7 +378,15 @@ data class MixerAiCopilotState(
     val trainingEpisodes: Int = 0,
     val lastMixQualityScore: Float = 0.0f,
     val activeSuggestion: RemixSuggestionPlan? = null,
-    val chatHistory: List<MixerAiChatMessage> = emptyList()
+    val chatHistory: List<MixerAiChatMessage> = emptyList(),
+    val byokProviderId: String = "gemini",
+    val byokProviderLabel: String = "Gemini",
+    val hasByokKey: Boolean = false,
+    val byokMaskedKey: String = "",
+    val byokModelName: String = "gemini-2.5-flash",
+    val byokEndpointUrl: String = "",
+    val isCloudReplyLoading: Boolean = false,
+    val cloudReplyError: String? = null
 )
 
 @Immutable

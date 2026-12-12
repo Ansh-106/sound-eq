@@ -158,26 +158,33 @@ class RemixCopilotManifold100T(
                 (0.70f + 0.30f * after.beatOnsetEnergy.coerceIn(0f, 1f))
             val improvementBonus = ((bassDelta + vocalDelta + mudDelta) * 0.12f).coerceIn(-0.15f, 0.18f)
 
-            val quality = (
+            val qualityBeforePenalties = (
                 clashCleanliness * 0.42f +
                     headroomCleanliness * 0.24f +
                     vocalClarity * 0.18f +
                     punchRetention * 0.16f +
                     improvementBonus
-                ).coerceIn(0f, 1f)
+                )
 
+            var penalty = 0.0f
             val lr = 0.04f
-            if (after.bassClashScore > 0.35f) {
+
+            // Penalize excessive HPF / thinness collapse when bass disappears without an active clash
+            val bassThinCollapse = (after.masterBassRms < 0.06f && before.masterBassRms > 0.08f && after.bassClashScore < 0.28f) ||
+                (after.bassClashScore < 0.15f && after.masterBassRms < 0.045f)
+            if (bassThinCollapse) {
+                penalty += 0.14f
+                hpfDepthWeight = clampWeight(hpfDepthWeight - lr * 1.4f)
+                bassCarveWeight = clampWeight(bassCarveWeight + lr * 0.8f)
+            } else if (after.bassClashScore > 0.35f) {
                 bassCarveWeight = clampWeight(bassCarveWeight - lr * after.bassClashScore)
-                hpfDepthWeight = clampWeight(hpfDepthWeight + lr * after.bassClashScore)
-            } else if (after.bassClashScore < 0.12f && after.masterBassRms < 0.04f) {
-                bassCarveWeight = clampWeight(bassCarveWeight + lr * 0.5f)
-                hpfDepthWeight = clampWeight(hpfDepthWeight - lr * 0.5f)
+                hpfDepthWeight = clampWeight(hpfDepthWeight + lr * after.bassClashScore * 0.75f)
             }
 
-            if (after.vocalClashScore > 0.35f) {
-                vocalDuckWeight = clampWeight(vocalDuckWeight - lr * after.vocalClashScore)
-                midPocketWeight = clampWeight(midPocketWeight - lr * after.vocalClashScore * 0.8f)
+            if (after.vocalClashScore > 0.28f) {
+                penalty += (after.vocalClashScore - 0.28f) * 0.22f
+                vocalDuckWeight = clampWeight(vocalDuckWeight - lr * after.vocalClashScore * 1.25f)
+                midPocketWeight = clampWeight(midPocketWeight - lr * after.vocalClashScore * 1.10f)
             } else if (after.vocalClashScore < 0.12f && vocalDelta >= 0f) {
                 midPocketWeight = clampWeight(midPocketWeight + lr * 0.3f)
             }
@@ -190,9 +197,47 @@ class RemixCopilotManifold100T(
                 crossfadeSmoothWeight = clampWeight(crossfadeSmoothWeight + lr * 0.6f)
             }
 
+            val quality = (qualityBeforePenalties - penalty).coerceIn(0f, 1f)
             trainingEpisodes++
             lastQualityScore = quality
             return quality
+        }
+
+        /**
+         * One-tap live Audio Ears calibration: trims thinness/mud weights and nudges
+         * vocal/bass weights toward balanced studio response, then increments episode count.
+         */
+        @Synchronized
+        fun calibrateWeightsFromEars(ears: MixerAudioEarsTelemetry): Float {
+            if (ears.masterBassRms < 0.06f && ears.bassClashScore < 0.25f) {
+                hpfDepthWeight = clampWeight(hpfDepthWeight - 0.08f)
+                bassCarveWeight = clampWeight(bassCarveWeight + 0.06f)
+            } else if (ears.bassClashScore >= 0.40f) {
+                bassCarveWeight = clampWeight(bassCarveWeight - 0.05f)
+            }
+            if (ears.vocalClashScore >= 0.28f) {
+                vocalDuckWeight = clampWeight(vocalDuckWeight - 0.06f)
+                midPocketWeight = clampWeight(midPocketWeight - 0.05f)
+            }
+            if (ears.mudScore >= 0.35f) {
+                lpfWarmthWeight = clampWeight(lpfWarmthWeight - 0.04f)
+            }
+            val score = (
+                1.0f - (
+                    ears.bassClashScore * 0.40f +
+                        ears.vocalClashScore * 0.35f +
+                        ears.mudScore * 0.25f
+                    )
+                ).coerceIn(0f, 1f)
+            trainingEpisodes++
+            lastQualityScore = score
+            return score
+        }
+
+        @Synchronized
+        fun resetWeightsAndSave(): Boolean {
+            resetRamState()
+            return saveToDisk()
         }
 
         @Synchronized
@@ -502,12 +547,13 @@ class RemixCopilotManifold100T(
             rawLpfWarm = -(0.12f + vocClash * 0.04f).coerceIn(0.10f, 0.28f)
         }
 
-        // Apply learned self-training critic weights cleanly inside safe studio bounds
-        val bassCarveScalar = (rawBassCarve * critic.bassCarveWeight).coerceIn(0.34f, 0.78f)
-        val vocalDuckScalar = (rawVocalDuck * critic.vocalDuckWeight).coerceIn(0.0f, 0.34f)
-        val midPocketScalar = (rawMidPocket * critic.midPocketWeight).coerceIn(0.52f, 0.90f)
-        val hpfProtectScalar = (rawHpfProtect * critic.hpfDepthWeight).coerceIn(0.14f, 0.38f)
-        val lpfWarmScalar = (rawLpfWarm * critic.lpfWarmthWeight).coerceIn(-0.30f, -0.06f)
+        // Apply learned self-training critic weights inside safe studio warmth bounds
+        // (routine LIVE/AI blends keep LOW >= 0.70f and HPF <= +14% to avoid thin walkie-talkie EQ).
+        val bassCarveScalar = (rawBassCarve * critic.bassCarveWeight).coerceIn(MIN_ROUTINE_AI_LOW, 0.86f)
+        val vocalDuckScalar = 0.0f // 1-Vocal Rule: mute secondary vocals cleanly when lead VOC is active
+        val midPocketScalar = (rawMidPocket * critic.midPocketWeight).coerceIn(0.62f, 0.92f)
+        val hpfProtectScalar = (rawHpfProtect * critic.hpfDepthWeight).coerceIn(0.08f, MAX_ROUTINE_AI_HPF)
+        val lpfWarmScalar = (rawLpfWarm * critic.lpfWarmthWeight).coerceIn(-0.26f, -0.06f)
 
         // Start from current stems, then compute complementary EQ + LPF/HPF + clash-free stem targets.
         // Unused LPF/HPF defaults strictly to 0.0f so muting a stem never leaves a thin/walkie-talkie filter stuck.
@@ -543,8 +589,8 @@ class RemixCopilotManifold100T(
                         aLow = (1.00f + (effDrmA - 1.0f).coerceAtLeast(0f) * 0.25f).coerceIn(0.95f, 1.15f)
                         aFlt = 0.0f
                         if (effDrmB >= 0.45f || acousticBassClash) {
-                            bLow = bassCarveScalar.coerceAtMost(0.68f)
-                            bFlt = max(hpfProtectScalar, 0.18f)
+                            bLow = bassCarveScalar.coerceAtLeast(MIN_ROUTINE_AI_LOW)
+                            bFlt = hpfProtectScalar.coerceIn(0.10f, MAX_ROUTINE_AI_HPF)
                             if (hasBassClash) bDrm = min(effDrmB, 0.55f)
                         } else {
                             // Deck 2 drums already muted -> keep Deck 2 full natural bandwidth (filter 0.0)
@@ -563,8 +609,8 @@ class RemixCopilotManifold100T(
                         bLow = (1.00f + (effDrmB - 1.0f).coerceAtLeast(0f) * 0.25f).coerceIn(0.95f, 1.15f)
                         bFlt = 0.0f
                         if (effDrmA >= 0.45f || acousticBassClash) {
-                            aLow = bassCarveScalar.coerceAtMost(0.68f)
-                            aFlt = max(hpfProtectScalar, 0.18f)
+                            aLow = bassCarveScalar.coerceAtLeast(MIN_ROUTINE_AI_LOW)
+                            aFlt = hpfProtectScalar.coerceIn(0.10f, MAX_ROUTINE_AI_HPF)
                             if (hasBassClash) aDrm = min(effDrmA, 0.55f)
                         } else {
                             aLow = 0.94f
@@ -585,10 +631,10 @@ class RemixCopilotManifold100T(
                         aMid = 1.06f
                         aHigh = highMatchScalar.coerceIn(1.00f, 1.12f)
                         aFlt = 0.0f
-                        bMid = midPocketScalar.coerceAtMost(0.78f)
-                        bHigh = (highMatchScalar - 0.08f).coerceIn(0.84f, 0.98f)
-                        // Only apply HPF if both decks truly clash in sub-bass; otherwise keep LPF/HPF neutral (0.0)
-                        bFlt = if (hasBassClash) max(hpfProtectScalar * 0.85f, 0.14f) else 0.0f
+                        bMid = midPocketScalar.coerceAtMost(0.80f)
+                        bHigh = (highMatchScalar - 0.08f).coerceIn(0.86f, 0.98f)
+                        // Only apply subtle HPF (<= 14%) if both decks truly clash in sub-bass; otherwise keep neutral (0.0)
+                        bFlt = if (hasBassClash) hpfProtectScalar.coerceIn(0.08f, MAX_ROUTINE_AI_HPF) else 0.0f
                         if (hasVocalClash) bVoc = vocalDuckScalar
                     } else {
                         // Deck 1 VOC muted -> reset both filters to 0.0 so Deck 1 DRM/HRM stay warm and full-range!
@@ -603,9 +649,9 @@ class RemixCopilotManifold100T(
                         bMid = 1.06f
                         bHigh = highMatchScalar.coerceIn(1.00f, 1.12f)
                         bFlt = 0.0f
-                        aMid = midPocketScalar.coerceAtMost(0.78f)
-                        aHigh = (highMatchScalar - 0.08f).coerceIn(0.84f, 0.98f)
-                        aFlt = if (hasBassClash) max(hpfProtectScalar * 0.85f, 0.14f) else 0.0f
+                        aMid = midPocketScalar.coerceAtMost(0.80f)
+                        aHigh = (highMatchScalar - 0.08f).coerceIn(0.86f, 0.98f)
+                        aFlt = if (hasBassClash) hpfProtectScalar.coerceIn(0.08f, MAX_ROUTINE_AI_HPF) else 0.0f
                         if (hasVocalClash) aVoc = vocalDuckScalar
                     } else {
                         // Deck 2 VOC muted -> reset both filters to 0.0 so Deck 2 DRM/HRM stay warm and full-range!
@@ -658,24 +704,24 @@ class RemixCopilotManifold100T(
                 if (hasBassClash) {
                     if (activeIsA) {
                         aLow = 1.04f
-                        bLow = bassCarveScalar.coerceAtMost(0.68f)
-                        bFlt = max(hpfProtectScalar, 0.18f)
+                        bLow = bassCarveScalar.coerceAtLeast(MIN_ROUTINE_AI_LOW)
+                        bFlt = hpfProtectScalar.coerceIn(0.10f, MAX_ROUTINE_AI_HPF)
                         bDrm = min(effDrmB, 0.60f)
                     } else {
                         bLow = 1.04f
-                        aLow = bassCarveScalar.coerceAtMost(0.68f)
-                        aFlt = max(hpfProtectScalar, 0.18f)
+                        aLow = bassCarveScalar.coerceAtLeast(MIN_ROUTINE_AI_LOW)
+                        aFlt = hpfProtectScalar.coerceIn(0.10f, MAX_ROUTINE_AI_HPF)
                         aDrm = min(effDrmA, 0.60f)
                     }
                 }
                 if (hasVocalClash) {
                     if (activeIsA) {
                         aMid = 1.05f
-                        bMid = midPocketScalar.coerceAtMost(0.76f)
+                        bMid = midPocketScalar.coerceAtMost(0.78f)
                         bVoc = vocalDuckScalar
                     } else {
                         bMid = 1.05f
-                        aMid = midPocketScalar.coerceAtMost(0.76f)
+                        aMid = midPocketScalar.coerceAtMost(0.78f)
                         aVoc = vocalDuckScalar
                     }
                 }
@@ -701,9 +747,9 @@ class RemixCopilotManifold100T(
         // Additional cross-clash safety when user tweaked VOC/HRM while both DRMs are also hot
         if (changedSlot != SongMixerBetaEngine.StemSlot.DRUMS && hasBassClash) {
             if (activeIsA) {
-                bLow = min(bLow, bassCarveScalar.coerceAtMost(0.70f))
+                bLow = min(bLow, max(bassCarveScalar, MIN_ROUTINE_AI_LOW))
             } else {
-                aLow = min(aLow, bassCarveScalar.coerceAtMost(0.70f))
+                aLow = min(aLow, max(bassCarveScalar, MIN_ROUTINE_AI_LOW))
             }
         }
         if (changedSlot != SongMixerBetaEngine.StemSlot.VOCALS && hasVocalClash) {
@@ -714,29 +760,41 @@ class RemixCopilotManifold100T(
             }
         }
 
-        val deckATarget = RemixDeckSettings(
-            vocalsGain = clampGain(aVoc),
-            drumsGain = clampGain(aDrm),
-            harmonicsGain = clampGain(aHrm),
-            vocalsMuted = aVoc <= 0.02f,
-            drumsMuted = aDrm <= 0.02f,
-            harmonicsMuted = aHrm <= 0.02f,
-            eqLowGain = clampGain(aLow),
-            eqMidGain = clampGain(aMid),
-            eqHighGain = clampGain(aHigh),
-            filterPosition = clampFilter(aFlt)
+        val rawDeckATarget = sanitizeRoutineRemixSettings(
+            RemixDeckSettings(
+                vocalsGain = clampGain(aVoc),
+                drumsGain = clampGain(aDrm),
+                harmonicsGain = clampGain(aHrm),
+                vocalsMuted = aVoc <= 0.02f,
+                drumsMuted = aDrm <= 0.02f,
+                harmonicsMuted = aHrm <= 0.02f,
+                eqLowGain = clampGain(aLow),
+                eqMidGain = clampGain(aMid),
+                eqHighGain = clampGain(aHigh),
+                filterPosition = clampFilter(aFlt)
+            ),
+            allowRiserHpf = false
         )
-        val deckBTarget = RemixDeckSettings(
-            vocalsGain = clampGain(bVoc),
-            drumsGain = clampGain(bDrm),
-            harmonicsGain = clampGain(bHrm),
-            vocalsMuted = bVoc <= 0.02f,
-            drumsMuted = bDrm <= 0.02f,
-            harmonicsMuted = bHrm <= 0.02f,
-            eqLowGain = clampGain(bLow),
-            eqMidGain = clampGain(bMid),
-            eqHighGain = clampGain(bHigh),
-            filterPosition = clampFilter(bFlt)
+        val rawDeckBTarget = sanitizeRoutineRemixSettings(
+            RemixDeckSettings(
+                vocalsGain = clampGain(bVoc),
+                drumsGain = clampGain(bDrm),
+                harmonicsGain = clampGain(bHrm),
+                vocalsMuted = bVoc <= 0.02f,
+                drumsMuted = bDrm <= 0.02f,
+                harmonicsMuted = bHrm <= 0.02f,
+                eqLowGain = clampGain(bLow),
+                eqMidGain = clampGain(bMid),
+                eqHighGain = clampGain(bHigh),
+                filterPosition = clampFilter(bFlt)
+            ),
+            allowRiserHpf = false
+        )
+        val (deckATarget, deckBTarget) = enforceOneVocalRule(
+            leadDeck = leadDeck,
+            deckATarget = rawDeckATarget,
+            deckBTarget = rawDeckBTarget,
+            crossfader = safeXf
         )
 
         val bpmDiff = abs(bpmA - bpmB)
@@ -813,8 +871,8 @@ class RemixCopilotManifold100T(
         when (style) {
             AiDjStyle.VOCAL_MASHUP -> {
                 leadTarget = RemixDeckSettings(
-                    vocalsGain = 1.15f, drumsGain = 0.25f, harmonicsGain = 0.50f,
-                    eqLowGain = 0.56f, eqMidGain = 1.06f, eqHighGain = 1.04f, filterPosition = 0.14f
+                    vocalsGain = 1.15f, drumsGain = 0.28f, harmonicsGain = 0.56f,
+                    eqLowGain = 0.72f, eqMidGain = 1.06f, eqHighGain = 1.04f, filterPosition = 0.12f
                 )
                 otherTarget = RemixDeckSettings(
                     vocalsGain = 0.0f, drumsGain = 1.12f, harmonicsGain = 1.06f,
@@ -822,63 +880,63 @@ class RemixCopilotManifold100T(
                 )
                 targetCf = 0.0f
                 deltas = listOf(
-                    "$leadLabel: VOC 115%, DRM 25%, HPF +14%",
+                    "$leadLabel: VOC 115%, DRM 28%, LOW -2.8 dB, HPF +12%",
                     "$otherLabel: VOC MUTE, DRM 112%, HRM 106%, MID -2.2 dB"
                 )
             }
 
             AiDjStyle.DRUM_SWAP -> {
                 leadTarget = RemixDeckSettings(
-                    vocalsGain = 0.96f, drumsGain = 0.22f, harmonicsGain = 0.94f,
-                    eqLowGain = 0.42f, eqMidGain = 0.98f, eqHighGain = 1.02f, filterPosition = 0.20f
+                    vocalsGain = 0.96f, drumsGain = 0.25f, harmonicsGain = 0.94f,
+                    eqLowGain = 0.70f, eqMidGain = 0.98f, eqHighGain = 1.02f, filterPosition = 0.14f
                 )
                 otherTarget = RemixDeckSettings(
-                    vocalsGain = 0.12f, drumsGain = 1.20f, harmonicsGain = 0.84f,
-                    eqLowGain = 1.12f, eqMidGain = 0.84f, eqHighGain = 0.98f, filterPosition = 0.0f
+                    vocalsGain = 0.0f, drumsGain = 1.20f, harmonicsGain = 0.84f,
+                    vocalsMuted = true, eqLowGain = 1.12f, eqMidGain = 0.84f, eqHighGain = 0.98f, filterPosition = 0.0f
                 )
                 targetCf = 0.0f
                 deltas = listOf(
-                    "$leadLabel: DRM 22%, LOW -7.5 dB, HPF +20%",
-                    "$otherLabel: DRM 120%, LOW +1.0 dB, Filter OFF"
+                    "$leadLabel: DRM 25%, LOW -3.1 dB, HPF +14%",
+                    "$otherLabel: VOC MUTE, DRM 120%, LOW +1.0 dB, Filter OFF"
                 )
             }
 
             AiDjStyle.HARMONIC_LAYER -> {
                 leadTarget = RemixDeckSettings(
-                    vocalsGain = 0.88f, drumsGain = 0.95f, harmonicsGain = 1.08f,
-                    eqLowGain = 0.96f, eqMidGain = 0.96f, eqHighGain = 1.06f, filterPosition = 0.12f
+                    vocalsGain = 0.92f, drumsGain = 0.95f, harmonicsGain = 1.08f,
+                    eqLowGain = 0.96f, eqMidGain = 0.96f, eqHighGain = 1.06f, filterPosition = 0.10f
                 )
                 otherTarget = RemixDeckSettings(
-                    vocalsGain = 0.08f, drumsGain = 0.40f, harmonicsGain = 1.08f,
-                    eqLowGain = 0.62f, eqMidGain = 0.88f, eqHighGain = 0.92f, filterPosition = -0.16f
+                    vocalsGain = 0.0f, drumsGain = 0.42f, harmonicsGain = 1.08f,
+                    vocalsMuted = true, eqLowGain = 0.72f, eqMidGain = 0.88f, eqHighGain = 0.94f, filterPosition = -0.14f
                 )
                 targetCf = 0.0f
                 deltas = listOf(
-                    "$leadLabel: HRM 108%, HPF +12%",
-                    "$otherLabel: HRM 108%, VOC 8%, LPF -16%"
+                    "$leadLabel: HRM 108%, HPF +10%",
+                    "$otherLabel: VOC MUTE, HRM 108%, LPF -14%"
                 )
             }
 
             AiDjStyle.HOT_CUE_PHRASE_JUMP -> {
                 leadTarget = RemixDeckSettings(
-                    vocalsGain = 0.92f, drumsGain = 0.85f, harmonicsGain = 0.92f,
-                    eqLowGain = 0.72f, eqMidGain = 0.96f, eqHighGain = 1.00f, filterPosition = 0.0f
+                    vocalsGain = 0.94f, drumsGain = 0.85f, harmonicsGain = 0.92f,
+                    eqLowGain = 0.74f, eqMidGain = 0.96f, eqHighGain = 1.00f, filterPosition = 0.0f
                 )
                 otherTarget = RemixDeckSettings(
-                    vocalsGain = 0.20f, drumsGain = 1.14f, harmonicsGain = 1.04f,
-                    eqLowGain = 1.06f, eqMidGain = 0.88f, eqHighGain = 1.04f, filterPosition = 0.0f
+                    vocalsGain = 0.0f, drumsGain = 1.14f, harmonicsGain = 1.04f,
+                    vocalsMuted = true, eqLowGain = 1.06f, eqMidGain = 0.88f, eqHighGain = 1.04f, filterPosition = 0.0f
                 )
                 targetCf = if (leadIsA) 0.15f else -0.15f
                 deltas = listOf(
-                    "$otherLabel: On-beat C2/C4 Phrase Jump, DRM 114%, Filter OFF",
-                    "$leadLabel: Clean pocket LOW -2.8 dB"
+                    "$otherLabel: On-beat C2/C4 Phrase Jump, VOC MUTE, DRM 114%, Filter OFF",
+                    "$leadLabel: Clean pocket LOW -2.6 dB"
                 )
             }
 
             AiDjStyle.TENSION_BUILD_DROP -> {
                 leadTarget = RemixDeckSettings(
                     vocalsGain = 1.06f, drumsGain = 0.72f, harmonicsGain = 1.02f,
-                    eqLowGain = 0.55f, eqMidGain = 1.02f, eqHighGain = 1.08f, filterPosition = 0.24f
+                    eqLowGain = 0.70f, eqMidGain = 1.02f, eqHighGain = 1.08f, filterPosition = 0.24f
                 )
                 otherTarget = RemixDeckSettings(
                     vocalsGain = 0.0f, drumsGain = 1.16f, harmonicsGain = 0.96f,
@@ -886,15 +944,15 @@ class RemixCopilotManifold100T(
                 )
                 targetCf = 0.0f
                 deltas = listOf(
-                    "$leadLabel: Timed 4B->2B tension sweep HPF +24%",
+                    "$leadLabel: Timed 4B->2B tension sweep (<4s) HPF +24%",
                     "$otherLabel: Armed for clean Filter-0% Drop"
                 )
             }
 
             AiDjStyle.CLUB_DROP -> {
                 leadTarget = RemixDeckSettings(
-                    vocalsGain = 1.10f, drumsGain = 0.0f, harmonicsGain = 0.42f,
-                    drumsMuted = true, eqLowGain = 0.40f, eqMidGain = 1.04f, eqHighGain = 1.08f, filterPosition = 0.18f
+                    vocalsGain = 1.10f, drumsGain = 0.0f, harmonicsGain = 0.45f,
+                    drumsMuted = true, eqLowGain = 0.70f, eqMidGain = 1.04f, eqHighGain = 1.08f, filterPosition = 0.14f
                 )
                 otherTarget = RemixDeckSettings(
                     vocalsGain = 0.0f, drumsGain = 1.28f, harmonicsGain = 1.04f,
@@ -903,30 +961,30 @@ class RemixCopilotManifold100T(
                 targetCf = if (leadIsA) 0.25f else -0.25f
                 deltas = listOf(
                     "$otherLabel: Club Drop DRM 128%, LOW +1.3 dB, Filter OFF",
-                    "$leadLabel: VOC 110%, DRM MUTE, HPF +18%"
+                    "$leadLabel: VOC 110%, DRM MUTE, HPF +14%"
                 )
             }
 
             AiDjStyle.DEEP_FILTER_GROOVE -> {
                 leadTarget = RemixDeckSettings(
-                    vocalsGain = 0.90f, drumsGain = 0.96f, harmonicsGain = 1.06f,
-                    eqLowGain = 1.04f, eqMidGain = 0.94f, eqHighGain = 0.92f, filterPosition = -0.16f
+                    vocalsGain = 0.92f, drumsGain = 0.96f, harmonicsGain = 1.06f,
+                    eqLowGain = 1.04f, eqMidGain = 0.94f, eqHighGain = 0.94f, filterPosition = -0.14f
                 )
                 otherTarget = RemixDeckSettings(
                     vocalsGain = 0.0f, drumsGain = 0.84f, harmonicsGain = 1.04f,
-                    vocalsMuted = true, eqLowGain = 0.68f, eqMidGain = 0.86f, eqHighGain = 0.94f, filterPosition = -0.22f
+                    vocalsMuted = true, eqLowGain = 0.72f, eqMidGain = 0.86f, eqHighGain = 0.94f, filterPosition = -0.20f
                 )
                 targetCf = 0.0f
                 deltas = listOf(
-                    "$leadLabel: Warm Deep Groove LPF -16%, HRM 106%",
-                    "$otherLabel: VOC MUTE, LPF -22%, smooth sub trim"
+                    "$leadLabel: Warm Deep Groove LPF -14%, HRM 106%",
+                    "$otherLabel: VOC MUTE, LPF -20%, smooth sub trim"
                 )
             }
 
             AiDjStyle.HARD_CUT_SCRATCH -> {
                 leadTarget = RemixDeckSettings(
-                    vocalsGain = 0.15f, drumsGain = 0.35f, harmonicsGain = 0.35f,
-                    eqLowGain = 0.45f, eqMidGain = 0.85f, eqHighGain = 0.95f, filterPosition = 0.0f
+                    vocalsGain = 0.0f, drumsGain = 0.35f, harmonicsGain = 0.35f,
+                    vocalsMuted = true, eqLowGain = 0.70f, eqMidGain = 0.85f, eqHighGain = 0.95f, filterPosition = 0.0f
                 )
                 otherTarget = RemixDeckSettings(
                     vocalsGain = 1.06f, drumsGain = 1.22f, harmonicsGain = 1.04f,
@@ -935,13 +993,16 @@ class RemixCopilotManifold100T(
                 targetCf = if (leadIsA) 0.72f else -0.72f
                 deltas = listOf(
                     "$otherLabel: Hard Cut Lead DRM 122%, Full Bandwidth Filter OFF",
-                    "$leadLabel: Snappy cut-out for instant energy switch"
+                    "$leadLabel: Snappy VOC MUTE cut-out for instant switch"
                 )
             }
         }
 
-        val aTarget = if (leadIsA) leadTarget else otherTarget
-        val bTarget = if (leadIsA) otherTarget else leadTarget
+        val allowRiser = style == AiDjStyle.TENSION_BUILD_DROP
+        val rawA = sanitizeRoutineRemixSettings(if (leadIsA) leadTarget else otherTarget, allowRiserHpf = allowRiser)
+        val rawB = sanitizeRoutineRemixSettings(if (leadIsA) otherTarget else leadTarget, allowRiserHpf = allowRiser)
+        val effectiveLead = if (style == AiDjStyle.HARD_CUT_SCRATCH) leadDeck.opposite() else leadDeck
+        val (aTarget, bTarget) = enforceOneVocalRule(effectiveLead, rawA, rawB, targetCf)
         return RemixSuggestionPlan(
             presetId100T = presetId,
             archetypeLabel = style.label,
@@ -1050,31 +1111,36 @@ class RemixCopilotManifold100T(
             (containsAny(text, "deck 1 vocal", "deck 1 voc", "d1 voc", "1 vocal", "song 1 vocal", "vocals 1", "vocal 1") &&
                 containsAny(text, "deck 2", "d2", "beat", "drum", "2 beat", "instrumental")) ||
                 containsAny(text, "vocals a + beat b", "vocals 1 + beat 2") -> {
-                val aTarget = RemixDeckSettings(
-                    vocalsGain = 1.18f, drumsGain = 0.0f, harmonicsGain = 0.35f,
-                    drumsMuted = true, eqLowGain = 0.55f, eqMidGain = 1.08f, eqHighGain = 1.06f, filterPosition = 0.18f
+                val aTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 1.18f, drumsGain = 0.0f, harmonicsGain = 0.38f,
+                        drumsMuted = true, eqLowGain = 0.72f, eqMidGain = 1.08f, eqHighGain = 1.06f, filterPosition = 0.14f
+                    )
                 )
-                val bTarget = RemixDeckSettings(
-                    vocalsGain = 0.0f, drumsGain = 1.14f, harmonicsGain = 0.92f,
-                    vocalsMuted = true, eqLowGain = 1.08f, eqMidGain = 0.78f, eqHighGain = 0.94f, filterPosition = -0.10f
+                val bTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 0.0f, drumsGain = 1.14f, harmonicsGain = 0.92f,
+                        vocalsMuted = true, eqLowGain = 1.08f, eqMidGain = 0.78f, eqHighGain = 0.94f, filterPosition = -0.10f
+                    )
                 )
+                val (cleanA, cleanB) = enforceOneVocalRule(MixerDeckId.DECK_A, aTarget, bTarget, 0.0f)
                 val plan = RemixSuggestionPlan(
                     presetId100T = presetId,
                     archetypeLabel = "Vocals 1 + Beat 2 Mashup",
-                    summary = buildCompactReadout(aTarget, bTarget),
+                    summary = buildCompactReadout(cleanA, cleanB),
                     deltaLines = listOf(
-                        "Deck 1: VOC 118%, DRM MUTE, HRM 35%, HPF +18%",
+                        "Deck 1: VOC 118%, DRM MUTE, HRM 38%, HPF +14%",
                         "Deck 2: VOC MUTE, DRM 114%, MID -2.2 dB, LPF -10%",
                         "BPM Sync: Lock Deck 2 tempo to Deck 1"
                     ),
-                    deckATarget = aTarget,
-                    deckBTarget = bTarget,
+                    deckATarget = cleanA,
+                    deckBTarget = cleanB,
                     crossfaderTarget = 0.0f,
                     syncBpmTargetDeck = MixerDeckId.DECK_B,
                     quickActions = basePlan.quickActions
                 )
                 RemixChatResolution(
-                    replyText = "Mashup ready: \"$d1Name\" vocals isolated with HPF +18% over \"$d2Name\" drums/groove with a -2.2 dB mid vocal pocket.",
+                    replyText = "Mashup ready: \"$d1Name\" vocals kept warm with gentle HPF +14% over \"$d2Name\" drums/groove with a -2.2 dB mid pocket.",
                     plan = plan
                 )
             }
@@ -1082,105 +1148,121 @@ class RemixCopilotManifold100T(
             (containsAny(text, "deck 2 vocal", "deck 2 voc", "d2 voc", "2 vocal", "song 2 vocal", "vocals 2", "vocal 2") &&
                 containsAny(text, "deck 1", "d1", "beat", "drum", "1 beat", "instrumental")) ||
                 containsAny(text, "vocals b + beat a", "vocals 2 + beat 1") -> {
-                val aTarget = RemixDeckSettings(
-                    vocalsGain = 0.0f, drumsGain = 1.14f, harmonicsGain = 0.92f,
-                    vocalsMuted = true, eqLowGain = 1.08f, eqMidGain = 0.78f, eqHighGain = 0.94f, filterPosition = -0.10f
+                val aTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 0.0f, drumsGain = 1.14f, harmonicsGain = 0.92f,
+                        vocalsMuted = true, eqLowGain = 1.08f, eqMidGain = 0.78f, eqHighGain = 0.94f, filterPosition = -0.10f
+                    )
                 )
-                val bTarget = RemixDeckSettings(
-                    vocalsGain = 1.18f, drumsGain = 0.0f, harmonicsGain = 0.35f,
-                    drumsMuted = true, eqLowGain = 0.55f, eqMidGain = 1.08f, eqHighGain = 1.06f, filterPosition = 0.18f
+                val bTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 1.18f, drumsGain = 0.0f, harmonicsGain = 0.38f,
+                        drumsMuted = true, eqLowGain = 0.72f, eqMidGain = 1.08f, eqHighGain = 1.06f, filterPosition = 0.14f
+                    )
                 )
+                val (cleanA, cleanB) = enforceOneVocalRule(MixerDeckId.DECK_B, aTarget, bTarget, 0.0f)
                 val plan = RemixSuggestionPlan(
                     presetId100T = presetId,
                     archetypeLabel = "Vocals 2 + Beat 1 Mashup",
-                    summary = buildCompactReadout(aTarget, bTarget),
+                    summary = buildCompactReadout(cleanA, cleanB),
                     deltaLines = listOf(
                         "Deck 1: VOC MUTE, DRM 114%, MID -2.2 dB, LPF -10%",
-                        "Deck 2: VOC 118%, DRM MUTE, HRM 35%, HPF +18%",
+                        "Deck 2: VOC 118%, DRM MUTE, HRM 38%, HPF +14%",
                         "BPM Sync: Lock Deck 2 tempo to Deck 1"
                     ),
-                    deckATarget = aTarget,
-                    deckBTarget = bTarget,
+                    deckATarget = cleanA,
+                    deckBTarget = cleanB,
                     crossfaderTarget = 0.0f,
                     syncBpmTargetDeck = MixerDeckId.DECK_B,
                     quickActions = basePlan.quickActions
                 )
                 RemixChatResolution(
-                    replyText = "Mashup ready: \"$d2Name\" vocals over \"$d1Name\" beat with clean sub-bass isolation and vocal mid-pocket carving.",
+                    replyText = "Mashup ready: \"$d2Name\" vocals over \"$d1Name\" beat with natural body (LOW -2.8 dB, HPF +14%) and vocal mid-pocket carving.",
                     plan = plan
                 )
             }
 
             containsAny(text, "acapella", "vocal solo", "vocal intro", "voice only") -> {
                 val focusDeck2 = containsAny(text, "deck 2", "d2", "song 2")
-                val aTarget = if (!focusDeck2) {
-                    RemixDeckSettings(
-                        vocalsGain = 1.24f, drumsGain = 0.0f, harmonicsGain = 0.12f,
-                        drumsMuted = true, eqLowGain = 0.35f, eqMidGain = 1.10f, eqHighGain = 1.06f, filterPosition = 0.24f
-                    )
-                } else {
-                    RemixDeckSettings(
-                        vocalsGain = 0.0f, drumsGain = 0.55f, harmonicsGain = 0.75f,
-                        vocalsMuted = true, eqLowGain = 0.72f, eqMidGain = 0.76f, eqHighGain = 0.88f, filterPosition = -0.22f
-                    )
-                }
-                val bTarget = if (focusDeck2) {
-                    RemixDeckSettings(
-                        vocalsGain = 1.24f, drumsGain = 0.0f, harmonicsGain = 0.12f,
-                        drumsMuted = true, eqLowGain = 0.35f, eqMidGain = 1.10f, eqHighGain = 1.06f, filterPosition = 0.24f
-                    )
-                } else {
-                    RemixDeckSettings(
-                        vocalsGain = 0.0f, drumsGain = 0.55f, harmonicsGain = 0.75f,
-                        vocalsMuted = true, eqLowGain = 0.72f, eqMidGain = 0.76f, eqHighGain = 0.88f, filterPosition = -0.22f
-                    )
-                }
+                val soloLead = if (focusDeck2) MixerDeckId.DECK_B else MixerDeckId.DECK_A
+                val aTarget = sanitizeRoutineRemixSettings(
+                    if (!focusDeck2) {
+                        RemixDeckSettings(
+                            vocalsGain = 1.22f, drumsGain = 0.0f, harmonicsGain = 0.16f,
+                            drumsMuted = true, eqLowGain = 0.70f, eqMidGain = 1.10f, eqHighGain = 1.06f, filterPosition = 0.14f
+                        )
+                    } else {
+                        RemixDeckSettings(
+                            vocalsGain = 0.0f, drumsGain = 0.55f, harmonicsGain = 0.75f,
+                            vocalsMuted = true, eqLowGain = 0.76f, eqMidGain = 0.76f, eqHighGain = 0.88f, filterPosition = -0.18f
+                        )
+                    }
+                )
+                val bTarget = sanitizeRoutineRemixSettings(
+                    if (focusDeck2) {
+                        RemixDeckSettings(
+                            vocalsGain = 1.22f, drumsGain = 0.0f, harmonicsGain = 0.16f,
+                            drumsMuted = true, eqLowGain = 0.70f, eqMidGain = 1.10f, eqHighGain = 1.06f, filterPosition = 0.14f
+                        )
+                    } else {
+                        RemixDeckSettings(
+                            vocalsGain = 0.0f, drumsGain = 0.55f, harmonicsGain = 0.75f,
+                            vocalsMuted = true, eqLowGain = 0.76f, eqMidGain = 0.76f, eqHighGain = 0.88f, filterPosition = -0.18f
+                        )
+                    }
+                )
+                val (cleanA, cleanB) = enforceOneVocalRule(soloLead, aTarget, bTarget, 0.0f)
                 val plan = RemixSuggestionPlan(
                     presetId100T = presetId,
                     archetypeLabel = "Acapella Intro Blend",
-                    summary = buildCompactReadout(aTarget, bTarget),
+                    summary = buildCompactReadout(cleanA, cleanB),
                     deltaLines = listOf(
-                        "Lead Acapella: VOC 124%, DRM MUTE, HPF +24%",
-                        "Backing Bed: VOC MUTE, HRM 75%, LPF -22%"
+                        "Lead Acapella: VOC 122%, DRM MUTE, LOW -3.1 dB, HPF +14%",
+                        "Backing Bed: VOC MUTE, HRM 75%, LPF -18%"
                     ),
-                    deckATarget = aTarget,
-                    deckBTarget = bTarget,
+                    deckATarget = cleanA,
+                    deckBTarget = cleanB,
                     crossfaderTarget = 0.0f,
                     syncBpmTargetDeck = MixerDeckId.DECK_B,
                     quickActions = basePlan.quickActions
                 )
                 RemixChatResolution(
-                    replyText = "Acapella intro sculpted: soloed vocal with HPF +24% floating over a warm LPF -22% instrumental bed.",
+                    replyText = "Acapella intro sculpted: natural lead vocal (HPF +14%, LOW -3.1 dB) floating over a warm LPF -18% instrumental bed.",
                     plan = plan
                 )
             }
 
             containsAny(text, "bass swap", "smooth bass", "swap bass", "kick clash", "sub clash") -> {
-                val aTarget = RemixDeckSettings(
-                    vocalsGain = 0.92f, drumsGain = 0.35f, harmonicsGain = 0.92f,
-                    eqLowGain = 0.42f, eqMidGain = 0.96f, eqHighGain = 1.02f, filterPosition = 0.22f
+                val aTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 0.92f, drumsGain = 0.35f, harmonicsGain = 0.92f,
+                        eqLowGain = 0.70f, eqMidGain = 0.96f, eqHighGain = 1.02f, filterPosition = 0.14f
+                    )
                 )
-                val bTarget = RemixDeckSettings(
-                    vocalsGain = 0.20f, drumsGain = 1.18f, harmonicsGain = 0.86f,
-                    eqLowGain = 1.12f, eqMidGain = 0.84f, eqHighGain = 0.96f, filterPosition = 0.0f
+                val bTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 0.0f, drumsGain = 1.18f, harmonicsGain = 0.86f,
+                        vocalsMuted = true, eqLowGain = 1.12f, eqMidGain = 0.84f, eqHighGain = 0.96f, filterPosition = 0.0f
+                    )
                 )
+                val (cleanA, cleanB) = enforceOneVocalRule(MixerDeckId.DECK_A, aTarget, bTarget, 0.0f)
                 val plan = RemixSuggestionPlan(
                     presetId100T = presetId,
                     archetypeLabel = "Clean Bass Swap",
-                    summary = buildCompactReadout(aTarget, bTarget),
+                    summary = buildCompactReadout(cleanA, cleanB),
                     deltaLines = listOf(
-                        "Deck 1: DRM 35%, LOW -7.5 dB, HPF +22%",
-                        "Deck 2: DRM 118%, LOW +1.0 dB, VOC 20%",
+                        "Deck 1: DRM 35%, LOW -3.1 dB, HPF +14%",
+                        "Deck 2: VOC MUTE, DRM 118%, LOW +1.0 dB",
                         "Zero sub-bass phase cancellation"
                     ),
-                    deckATarget = aTarget,
-                    deckBTarget = bTarget,
+                    deckATarget = cleanA,
+                    deckBTarget = cleanB,
                     crossfaderTarget = 0.0f,
                     syncBpmTargetDeck = MixerDeckId.DECK_B,
                     quickActions = basePlan.quickActions
                 )
                 RemixChatResolution(
-                    replyText = "Smooth bass swap configured: Deck 1 sub-lows carved (-7.5 dB + HPF +22%) so Deck 2 kick & 808 hit cleanly with zero phase mud.",
+                    replyText = "Smooth bass swap configured: Deck 1 sub-lows trimmed cleanly (-3.1 dB + HPF +14%) so Deck 2 kick & 808 hit hard with zero mud.",
                     plan = plan,
                     requestedStyle = AiDjStyle.DRUM_SWAP,
                     releaseLoops = true
@@ -1188,90 +1270,107 @@ class RemixCopilotManifold100T(
             }
 
             containsAny(text, "mud", "muddy", "clean", "clear", "clash", "fix") -> {
-                val aTarget = RemixDeckSettings(
-                    vocalsGain = 1.04f, drumsGain = 0.98f, harmonicsGain = 0.88f,
-                    eqLowGain = 0.96f, eqMidGain = 0.92f, eqHighGain = 1.06f, filterPosition = 0.08f
+                val aTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 1.04f, drumsGain = 0.98f, harmonicsGain = 0.88f,
+                        eqLowGain = 0.96f, eqMidGain = 0.92f, eqHighGain = 1.06f, filterPosition = 0.08f
+                    )
                 )
-                val bTarget = RemixDeckSettings(
-                    vocalsGain = 0.15f, drumsGain = 0.50f, harmonicsGain = 0.78f,
-                    eqLowGain = 0.56f, eqMidGain = 0.74f, eqHighGain = 0.92f, filterPosition = 0.20f
+                val bTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 0.0f, drumsGain = 0.50f, harmonicsGain = 0.78f,
+                        vocalsMuted = true, eqLowGain = 0.70f, eqMidGain = 0.74f, eqHighGain = 0.92f, filterPosition = 0.14f
+                    )
                 )
+                val (cleanA, cleanB) = enforceOneVocalRule(MixerDeckId.DECK_A, aTarget, bTarget, crossfader)
                 val plan = RemixSuggestionPlan(
                     presetId100T = presetId,
                     archetypeLabel = "De-Mud Clarity Sync",
-                    summary = buildCompactReadout(aTarget, bTarget),
+                    summary = buildCompactReadout(cleanA, cleanB),
                     deltaLines = listOf(
                         "Deck 1: VOC 104%, HIGH +0.5 dB, HPF +8%",
-                        "Deck 2: LOW -5.0 dB, MID -2.6 dB, HPF +20%"
+                        "Deck 2: VOC MUTE, LOW -3.1 dB, MID -2.6 dB, HPF +14%"
                     ),
-                    deckATarget = aTarget,
-                    deckBTarget = bTarget,
+                    deckATarget = cleanA,
+                    deckBTarget = cleanB,
                     crossfaderTarget = null,
                     syncBpmTargetDeck = MixerDeckId.DECK_B,
                     quickActions = basePlan.quickActions
                 )
                 RemixChatResolution(
-                    replyText = "De-mud polish ready: carved Deck 2 lows (-5.0 dB) & mid clash (-2.6 dB) with HPF +20% to open headroom.",
+                    replyText = "De-mud polish ready: carved Deck 2 lows (-3.1 dB) & mid clash (-2.6 dB) with smooth HPF +14% and 1-Vocal Rule headroom.",
                     plan = plan
                 )
             }
 
             containsAny(text, "build up", "buildup", "riser", "tension", "sweep") -> {
-                val aTarget = RemixDeckSettings(
-                    vocalsGain = 1.08f, drumsGain = 0.65f, harmonicsGain = 1.05f,
-                    eqLowGain = 0.45f, eqMidGain = 1.04f, eqHighGain = 1.12f, filterPosition = 0.42f
+                val aTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 1.08f, drumsGain = 0.65f, harmonicsGain = 1.05f,
+                        eqLowGain = 0.70f, eqMidGain = 1.04f, eqHighGain = 1.10f, filterPosition = 0.32f
+                    ),
+                    allowRiserHpf = true
                 )
-                val bTarget = RemixDeckSettings(
-                    vocalsGain = 0.0f, drumsGain = 1.10f, harmonicsGain = 0.90f,
-                    vocalsMuted = true, eqLowGain = 0.60f, eqMidGain = 0.90f, eqHighGain = 1.08f, filterPosition = 0.28f
+                val bTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 0.0f, drumsGain = 1.10f, harmonicsGain = 0.90f,
+                        vocalsMuted = true, eqLowGain = 0.76f, eqMidGain = 0.90f, eqHighGain = 1.06f, filterPosition = 0.22f
+                    ),
+                    allowRiserHpf = true
                 )
+                val (cleanA, cleanB) = enforceOneVocalRule(MixerDeckId.DECK_A, aTarget, bTarget, 0.0f)
                 val plan = RemixSuggestionPlan(
                     presetId100T = presetId,
                     archetypeLabel = "Tension Build-Up Sweep",
-                    summary = buildCompactReadout(aTarget, bTarget),
+                    summary = buildCompactReadout(cleanA, cleanB),
                     deltaLines = listOf(
-                        "Deck 1: HPF +42%, LOW -6.9 dB, HIGH +1.0 dB",
-                        "Deck 2: VOC MUTE, DRM 110%, HPF +28%",
-                        "Ready to release filters on the drop"
+                        "Deck 1: Timed Riser (<4s) HPF +32%, LOW -3.1 dB, HIGH +0.8 dB",
+                        "Deck 2: VOC MUTE, DRM 110%, HPF +22%",
+                        "Auto-resets HPF to 0% on the drop"
                     ),
-                    deckATarget = aTarget,
-                    deckBTarget = bTarget,
+                    deckATarget = cleanA,
+                    deckBTarget = cleanB,
                     crossfaderTarget = 0.0f,
                     syncBpmTargetDeck = MixerDeckId.DECK_B,
                     quickActions = basePlan.quickActions
                 )
                 RemixChatResolution(
-                    replyText = "Build-up engaged: swept HPF up on both decks (+42% / +28%) and trimmed lows so your next drop slams hard.",
+                    replyText = "Short build-up riser engaged (<4s): swept HPF up (+32% / +22%) ready to snap straight back to Filter 0% on the drop.",
                     plan = plan,
                     requestedStyle = AiDjStyle.TENSION_BUILD_DROP
                 )
             }
 
             containsAny(text, "club drop", "drop", "festival", "slam", "hard", "punch") -> {
-                val aTarget = RemixDeckSettings(
-                    vocalsGain = 1.12f, drumsGain = 0.0f, harmonicsGain = 0.40f,
-                    drumsMuted = true, eqLowGain = 0.40f, eqMidGain = 1.04f, eqHighGain = 1.08f, filterPosition = 0.20f
+                val aTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 1.12f, drumsGain = 0.0f, harmonicsGain = 0.44f,
+                        drumsMuted = true, eqLowGain = 0.70f, eqMidGain = 1.04f, eqHighGain = 1.08f, filterPosition = 0.14f
+                    )
                 )
-                val bTarget = RemixDeckSettings(
-                    vocalsGain = 0.0f, drumsGain = 1.28f, harmonicsGain = 1.04f,
-                    vocalsMuted = true, eqLowGain = 1.16f, eqMidGain = 0.86f, eqHighGain = 1.10f, filterPosition = 0.0f
+                val bTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 0.0f, drumsGain = 1.28f, harmonicsGain = 1.04f,
+                        vocalsMuted = true, eqLowGain = 1.16f, eqMidGain = 0.86f, eqHighGain = 1.10f, filterPosition = 0.0f
+                    )
                 )
+                val (cleanA, cleanB) = enforceOneVocalRule(MixerDeckId.DECK_A, aTarget, bTarget, 0.15f)
                 val plan = RemixSuggestionPlan(
                     presetId100T = presetId,
                     archetypeLabel = "Club Drop Impact",
-                    summary = buildCompactReadout(aTarget, bTarget),
+                    summary = buildCompactReadout(cleanA, cleanB),
                     deltaLines = listOf(
-                        "Deck 1: VOC 112%, DRM MUTE, HPF +20%",
-                        "Deck 2: DRM 128%, LOW +1.3 dB, HIGH +0.8 dB, Filter 0%"
+                        "Deck 1: VOC 112%, DRM MUTE, LOW -3.1 dB, HPF +14%",
+                        "Deck 2: VOC MUTE, DRM 128%, LOW +1.3 dB, Filter 0%"
                     ),
-                    deckATarget = aTarget,
-                    deckBTarget = bTarget,
+                    deckATarget = cleanA,
+                    deckBTarget = cleanB,
                     crossfaderTarget = 0.15f,
                     syncBpmTargetDeck = MixerDeckId.DECK_B,
                     quickActions = basePlan.quickActions
                 )
                 RemixChatResolution(
-                    replyText = "Club drop armed: Deck 2 drums pushed to 128% with full sub-bass (+1.3 dB) while Deck 1 vocals ride cleanly above with HPF +20%.",
+                    replyText = "Club drop armed: Deck 2 drums pushed to 128% with full sub-bass (+1.3 dB) while Deck 1 vocals stay natural at HPF +14%.",
                     plan = plan,
                     requestedStyle = AiDjStyle.CLUB_DROP,
                     releaseLoops = true
@@ -1279,30 +1378,35 @@ class RemixCopilotManifold100T(
             }
 
             containsAny(text, "mashup", "blend", "mix", "smooth", "transition", "lpf", "hpf") -> {
-                val aTarget = RemixDeckSettings(
-                    vocalsGain = 1.14f, drumsGain = 0.45f, harmonicsGain = 0.80f,
-                    eqLowGain = 0.62f, eqMidGain = 1.04f, eqHighGain = 1.02f, filterPosition = 0.16f
+                val aTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 1.14f, drumsGain = 0.48f, harmonicsGain = 0.82f,
+                        eqLowGain = 0.72f, eqMidGain = 1.04f, eqHighGain = 1.02f, filterPosition = 0.14f
+                    )
                 )
-                val bTarget = RemixDeckSettings(
-                    vocalsGain = 0.10f, drumsGain = 1.10f, harmonicsGain = 0.90f,
-                    eqLowGain = 1.06f, eqMidGain = 0.80f, eqHighGain = 0.96f, filterPosition = -0.14f
+                val bTarget = sanitizeRoutineRemixSettings(
+                    RemixDeckSettings(
+                        vocalsGain = 0.0f, drumsGain = 1.10f, harmonicsGain = 0.90f,
+                        vocalsMuted = true, eqLowGain = 1.06f, eqMidGain = 0.80f, eqHighGain = 0.96f, filterPosition = -0.14f
+                    )
                 )
+                val (cleanA, cleanB) = enforceOneVocalRule(MixerDeckId.DECK_A, aTarget, bTarget, 0.0f)
                 val plan = RemixSuggestionPlan(
                     presetId100T = presetId,
                     archetypeLabel = "LPF/HPF Studio Blend",
-                    summary = buildCompactReadout(aTarget, bTarget),
+                    summary = buildCompactReadout(cleanA, cleanB),
                     deltaLines = listOf(
-                        "Deck 1: VOC 114%, LOW -4.2 dB, HPF +16%",
-                        "Deck 2: VOC 10%, DRM 110%, MID -1.9 dB, LPF -14%"
+                        "Deck 1: VOC 114%, LOW -2.8 dB, HPF +14%",
+                        "Deck 2: VOC MUTE, DRM 110%, MID -1.9 dB, LPF -14%"
                     ),
-                    deckATarget = aTarget,
-                    deckBTarget = bTarget,
+                    deckATarget = cleanA,
+                    deckBTarget = cleanB,
                     crossfaderTarget = 0.0f,
                     syncBpmTargetDeck = MixerDeckId.DECK_B,
                     quickActions = basePlan.quickActions
                 )
                 RemixChatResolution(
-                    replyText = "Smooth LPF/HPF blend dialed in: Deck 1 sits bright above HPF +16% while Deck 2 groove sits warm under LPF -14%.",
+                    replyText = "Smooth blend dialed in: Deck 1 warm above HPF +14% while Deck 2 groove sits under LPF -14% with Deck 2 vocals muted.",
                     plan = plan,
                     requestedStyle = AiDjStyle.VOCAL_MASHUP,
                     releaseLoops = true
@@ -1339,20 +1443,28 @@ class RemixCopilotManifold100T(
             applyEqAndFilter = true
         )
 
+        val safeLowCarve = bassCarveScalar.coerceAtLeast(MIN_ROUTINE_AI_LOW)
+        val safeHpf = hpfProtectScalar.coerceIn(0.10f, MAX_ROUTINE_AI_HPF)
+        val safeHpfPct = (safeHpf * 100f).roundToInt()
+
         val vocals1Beat2 = RemixQuickAction(
             id = "vocals_1_beat_2",
             label = "Vocals 1 + Beat 2",
-            shortSummary = "D1 VOC 116% HPF +18% • D2 DRM 114% MID carve",
-            deckATarget = RemixDeckSettings(
-                vocalsGain = 1.16f, drumsGain = 0.0f, harmonicsGain = 0.38f,
-                drumsMuted = true, eqLowGain = bassCarveScalar.coerceAtMost(0.58f),
-                eqMidGain = 1.06f, eqHighGain = 1.04f, filterPosition = max(hpfProtectScalar, 0.18f)
+            shortSummary = "D1 VOC 116% HPF +$safeHpfPct% • D2 VOC MUTE DRM 114%",
+            deckATarget = sanitizeRoutineRemixSettings(
+                RemixDeckSettings(
+                    vocalsGain = 1.16f, drumsGain = 0.0f, harmonicsGain = 0.38f,
+                    drumsMuted = true, eqLowGain = safeLowCarve,
+                    eqMidGain = 1.06f, eqHighGain = 1.04f, filterPosition = safeHpf
+                )
             ),
-            deckBTarget = RemixDeckSettings(
-                vocalsGain = 0.0f, drumsGain = 1.14f, harmonicsGain = 0.92f,
-                vocalsMuted = true, eqLowGain = 1.08f,
-                eqMidGain = midPocketScalar.coerceAtMost(0.78f), eqHighGain = 0.94f,
-                filterPosition = lpfWarmScalar.coerceAtLeast(-0.14f)
+            deckBTarget = sanitizeRoutineRemixSettings(
+                RemixDeckSettings(
+                    vocalsGain = 0.0f, drumsGain = 1.14f, harmonicsGain = 0.92f,
+                    vocalsMuted = true, eqLowGain = 1.08f,
+                    eqMidGain = midPocketScalar.coerceAtMost(0.78f), eqHighGain = 0.94f,
+                    filterPosition = lpfWarmScalar.coerceAtLeast(-0.14f)
+                )
             ),
             crossfaderTarget = 0.0f,
             syncBpmTargetDeck = MixerDeckId.DECK_B
@@ -1361,17 +1473,21 @@ class RemixCopilotManifold100T(
         val vocals2Beat1 = RemixQuickAction(
             id = "vocals_2_beat_1",
             label = "Vocals 2 + Beat 1",
-            shortSummary = "D1 DRM 114% MID carve • D2 VOC 116% HPF +18%",
-            deckATarget = RemixDeckSettings(
-                vocalsGain = 0.0f, drumsGain = 1.14f, harmonicsGain = 0.92f,
-                vocalsMuted = true, eqLowGain = 1.08f,
-                eqMidGain = midPocketScalar.coerceAtMost(0.78f), eqHighGain = 0.94f,
-                filterPosition = lpfWarmScalar.coerceAtLeast(-0.14f)
+            shortSummary = "D1 VOC MUTE DRM 114% • D2 VOC 116% HPF +$safeHpfPct%",
+            deckATarget = sanitizeRoutineRemixSettings(
+                RemixDeckSettings(
+                    vocalsGain = 0.0f, drumsGain = 1.14f, harmonicsGain = 0.92f,
+                    vocalsMuted = true, eqLowGain = 1.08f,
+                    eqMidGain = midPocketScalar.coerceAtMost(0.78f), eqHighGain = 0.94f,
+                    filterPosition = lpfWarmScalar.coerceAtLeast(-0.14f)
+                )
             ),
-            deckBTarget = RemixDeckSettings(
-                vocalsGain = 1.16f, drumsGain = 0.0f, harmonicsGain = 0.38f,
-                drumsMuted = true, eqLowGain = bassCarveScalar.coerceAtMost(0.58f),
-                eqMidGain = 1.06f, eqHighGain = 1.04f, filterPosition = max(hpfProtectScalar, 0.18f)
+            deckBTarget = sanitizeRoutineRemixSettings(
+                RemixDeckSettings(
+                    vocalsGain = 1.16f, drumsGain = 0.0f, harmonicsGain = 0.38f,
+                    drumsMuted = true, eqLowGain = safeLowCarve,
+                    eqMidGain = 1.06f, eqHighGain = 1.04f, filterPosition = safeHpf
+                )
             ),
             crossfaderTarget = 0.0f,
             syncBpmTargetDeck = MixerDeckId.DECK_B
@@ -1380,15 +1496,19 @@ class RemixCopilotManifold100T(
         val lpfHpfBlend = RemixQuickAction(
             id = "lpf_hpf_blend",
             label = "LPF/HPF Blend",
-            shortSummary = "D1 HPF +16% • D2 LPF -16% & Bass Guard",
-            deckATarget = RemixDeckSettings(
-                vocalsGain = 1.08f, drumsGain = 0.48f, harmonicsGain = 0.85f,
-                eqLowGain = bassCarveScalar.coerceAtMost(0.66f),
-                eqMidGain = 1.04f, eqHighGain = 1.04f, filterPosition = 0.16f
+            shortSummary = "D1 HPF +14% • D2 VOC MUTE LPF -14%",
+            deckATarget = sanitizeRoutineRemixSettings(
+                RemixDeckSettings(
+                    vocalsGain = 1.08f, drumsGain = 0.48f, harmonicsGain = 0.85f,
+                    eqLowGain = safeLowCarve,
+                    eqMidGain = 1.04f, eqHighGain = 1.04f, filterPosition = 0.14f
+                )
             ),
-            deckBTarget = RemixDeckSettings(
-                vocalsGain = 0.12f, drumsGain = 1.10f, harmonicsGain = 0.88f,
-                eqLowGain = 1.06f, eqMidGain = 0.82f, eqHighGain = 0.94f, filterPosition = -0.16f
+            deckBTarget = sanitizeRoutineRemixSettings(
+                RemixDeckSettings(
+                    vocalsGain = 0.0f, drumsGain = 1.10f, harmonicsGain = 0.88f,
+                    vocalsMuted = true, eqLowGain = 1.06f, eqMidGain = 0.82f, eqHighGain = 0.94f, filterPosition = -0.14f
+                )
             ),
             crossfaderTarget = 0.0f,
             syncBpmTargetDeck = syncDeck
@@ -1397,14 +1517,18 @@ class RemixCopilotManifold100T(
         val cleanBassSwap = RemixQuickAction(
             id = "clean_bass_swap",
             label = "Clean Bass Swap",
-            shortSummary = "D1 LOW -6.5 dB HPF +22% • D2 DRM 118% Sub Lock",
-            deckATarget = RemixDeckSettings(
-                vocalsGain = 0.96f, drumsGain = 0.35f, harmonicsGain = 0.90f,
-                eqLowGain = 0.47f, eqMidGain = 0.98f, eqHighGain = 1.02f, filterPosition = 0.22f
+            shortSummary = "D1 LOW -3.1 dB HPF +14% • D2 VOC MUTE DRM 118%",
+            deckATarget = sanitizeRoutineRemixSettings(
+                RemixDeckSettings(
+                    vocalsGain = 0.96f, drumsGain = 0.35f, harmonicsGain = 0.90f,
+                    eqLowGain = 0.70f, eqMidGain = 0.98f, eqHighGain = 1.02f, filterPosition = 0.14f
+                )
             ),
-            deckBTarget = RemixDeckSettings(
-                vocalsGain = 0.18f, drumsGain = 1.18f, harmonicsGain = 0.86f,
-                eqLowGain = 1.10f, eqMidGain = 0.84f, eqHighGain = 0.96f, filterPosition = 0.0f
+            deckBTarget = sanitizeRoutineRemixSettings(
+                RemixDeckSettings(
+                    vocalsGain = 0.0f, drumsGain = 1.18f, harmonicsGain = 0.86f,
+                    vocalsMuted = true, eqLowGain = 1.10f, eqMidGain = 0.84f, eqHighGain = 0.96f, filterPosition = 0.0f
+                )
             ),
             crossfaderTarget = 0.0f,
             syncBpmTargetDeck = MixerDeckId.DECK_B
@@ -1621,6 +1745,153 @@ class RemixCopilotManifold100T(
         return false
     }
 
+    fun enforceOneVocalRule(
+        leadDeck: MixerDeckId,
+        deckATarget: RemixDeckSettings,
+        deckBTarget: RemixDeckSettings,
+        crossfader: Float = 0.0f
+    ): Pair<RemixDeckSettings, RemixDeckSettings> {
+        val safeXf = sanitize(crossfader, 0f).coerceIn(-1f, 1f)
+        if (abs(safeXf) >= 0.85f) {
+            return deckATarget to deckBTarget
+        }
+        val leadSettings = if (leadDeck == MixerDeckId.DECK_A) deckATarget else deckBTarget
+        val otherSettings = if (leadDeck == MixerDeckId.DECK_A) deckBTarget else deckATarget
+        val leadVocActive = !leadSettings.vocalsMuted && sanitize(leadSettings.vocalsGain, 0f) >= 0.35f
+        val otherVocActive = !otherSettings.vocalsMuted && sanitize(otherSettings.vocalsGain, 0f) > 0.01f
+        if (!leadVocActive || !otherVocActive) {
+            return deckATarget to deckBTarget
+        }
+        val mutedOther = otherSettings.copy(vocalsGain = 0.0f, vocalsMuted = true)
+        return if (leadDeck == MixerDeckId.DECK_A) {
+            deckATarget to mutedOther
+        } else {
+            mutedOther to deckBTarget
+        }
+    }
+
+    fun sanitizeRoutineRemixSettings(
+        raw: RemixDeckSettings,
+        allowRiserHpf: Boolean = false
+    ): RemixDeckSettings {
+        val maxHpf = if (allowRiserHpf) MAX_RISER_AI_HPF else MAX_ROUTINE_AI_HPF
+        val voc = clampGain(raw.vocalsGain)
+        val drm = clampGain(raw.drumsGain)
+        val hrm = clampGain(raw.harmonicsGain)
+        val low = clampGain(sanitize(raw.eqLowGain, 1.0f).coerceIn(MIN_ROUTINE_AI_LOW, 1.50f))
+        val mid = clampGain(sanitize(raw.eqMidGain, 1.0f).coerceIn(0.45f, 1.50f))
+        val high = clampGain(sanitize(raw.eqHighGain, 1.0f).coerceIn(0.55f, 1.50f))
+        val flt = clampFilter(sanitize(raw.filterPosition, 0.0f).coerceIn(-0.45f, maxHpf))
+        return raw.copy(
+            vocalsGain = voc,
+            drumsGain = drm,
+            harmonicsGain = hrm,
+            vocalsMuted = raw.vocalsMuted || voc <= 0.02f,
+            drumsMuted = raw.drumsMuted || drm <= 0.02f,
+            harmonicsMuted = raw.harmonicsMuted || hrm <= 0.02f,
+            eqLowGain = low,
+            eqMidGain = mid,
+            eqHighGain = high,
+            filterPosition = flt
+        )
+    }
+
+    /**
+     * Parses structured JSON returned by an optional BYOK Cloud AI DJ model and enforces strict
+     * safety bounds (`LOW >= 0.70f`, `HPF <= +14%`, valid crossfader, NaN-safe floats, and 1-Vocal Rule).
+     */
+    fun parseAndClampCloudAiRemixJson(
+        rawJson: String,
+        deckA: DeckUiState,
+        deckB: DeckUiState,
+        crossfader: Float,
+        leadDeck: MixerDeckId = MixerDeckId.DECK_A,
+        allowRiserHpf: Boolean = false
+    ): RemixChatResolution? {
+        val trimmed = rawJson.trim()
+        val jsonStart = trimmed.indexOf('{')
+        val jsonEnd = trimmed.lastIndexOf('}')
+        if (jsonStart < 0 || jsonEnd <= jsonStart) return null
+        val jsonBody = trimmed.substring(jsonStart, jsonEnd + 1)
+
+        return runCatching {
+            val obj = JSONObject(jsonBody)
+            val replyText = obj.optString("replyText").trim()
+                .ifBlank { "Cloud AI mix plan applied cleanly." }
+                .take(420)
+            val archetype = obj.optString("archetypeLabel").trim()
+                .ifBlank { "Cloud AI Blend" }
+                .take(40)
+            val hasCf = obj.has("crossfaderTarget") && !obj.isNull("crossfaderTarget")
+            val cfTarget = if (hasCf) {
+                val rawCf = obj.optDouble("crossfaderTarget", crossfader.toDouble()).toFloat()
+                if (rawCf.isFinite()) rawCf.coerceIn(-1f, 1f) else null
+            } else {
+                null
+            }
+
+            fun parseDeckObj(key: String, fallback: DeckUiState): RemixDeckSettings {
+                val d = obj.optJSONObject(key)
+                if (d == null) {
+                    return sanitizeRoutineRemixSettings(
+                        RemixDeckSettings(
+                            vocalsGain = fallback.vocalsGain,
+                            drumsGain = fallback.drumsGain,
+                            harmonicsGain = fallback.harmonicsGain,
+                            vocalsMuted = fallback.vocalsMuted,
+                            drumsMuted = fallback.drumsMuted,
+                            harmonicsMuted = fallback.harmonicsMuted,
+                            eqLowGain = fallback.eqLowGain,
+                            eqMidGain = fallback.eqMidGain,
+                            eqHighGain = fallback.eqHighGain,
+                            filterPosition = fallback.filterPosition
+                        ),
+                        allowRiserHpf = allowRiserHpf
+                    )
+                }
+                val raw = RemixDeckSettings(
+                    vocalsGain = d.optDouble("vocalsGain", fallback.vocalsGain.toDouble()).toFloat(),
+                    drumsGain = d.optDouble("drumsGain", fallback.drumsGain.toDouble()).toFloat(),
+                    harmonicsGain = d.optDouble("harmonicsGain", fallback.harmonicsGain.toDouble()).toFloat(),
+                    vocalsMuted = d.optBoolean("vocalsMuted", fallback.vocalsMuted),
+                    drumsMuted = d.optBoolean("drumsMuted", fallback.drumsMuted),
+                    harmonicsMuted = d.optBoolean("harmonicsMuted", fallback.harmonicsMuted),
+                    eqLowGain = d.optDouble("eqLowGain", fallback.eqLowGain.toDouble()).toFloat(),
+                    eqMidGain = d.optDouble("eqMidGain", fallback.eqMidGain.toDouble()).toFloat(),
+                    eqHighGain = d.optDouble("eqHighGain", fallback.eqHighGain.toDouble()).toFloat(),
+                    filterPosition = d.optDouble("filterPosition", fallback.filterPosition.toDouble()).toFloat()
+                )
+                return sanitizeRoutineRemixSettings(raw, allowRiserHpf = allowRiserHpf)
+            }
+
+            val aRaw = parseDeckObj("deckATarget", deckA)
+            val bRaw = parseDeckObj("deckBTarget", deckB)
+            val effectiveXf = cfTarget ?: crossfader
+            val (aSafe, bSafe) = enforceOneVocalRule(leadDeck, aRaw, bRaw, effectiveXf)
+
+            val base = solveRemixPlan(deckA, deckB, effectiveXf)
+            val plan = RemixSuggestionPlan(
+                presetId100T = base.presetId100T,
+                archetypeLabel = archetype,
+                summary = buildCompactReadout(aSafe, bSafe),
+                deltaLines = listOf(
+                    "D1: ${formatDeckBrief(aSafe)}",
+                    "D2: ${formatDeckBrief(bSafe)}"
+                ),
+                deckATarget = aSafe,
+                deckBTarget = bSafe,
+                crossfaderTarget = cfTarget,
+                syncBpmTargetDeck = base.syncBpmTargetDeck,
+                quickActions = base.quickActions
+            )
+            RemixChatResolution(
+                replyText = replyText,
+                plan = plan,
+                releaseLoops = obj.optBoolean("releaseLoops", false)
+            )
+        }.getOrNull()
+    }
+
     @Synchronized
     override fun close() {
         val existing = reader
@@ -1636,6 +1907,10 @@ class RemixCopilotManifold100T(
         const val MAX_WEIGHTS_FILE_BYTES = 8 * 1024 // < 8 KB compact persisted weights
         const val MIN_CRITIC_WEIGHT = 0.75f
         const val MAX_CRITIC_WEIGHT = 1.30f
+        const val MAX_ROUTINE_AI_HPF = 0.14f
+        const val MIN_ROUTINE_AI_LOW = 0.70f
+        const val MAX_RISER_AI_HPF = 0.34f
+        const val MAX_RISER_DURATION_MS = 3_800L
         const val EXPECTED_MAGIC = "RMC1"
         const val BANK_VERSION = 1
         const val HEADER_BYTES = 16

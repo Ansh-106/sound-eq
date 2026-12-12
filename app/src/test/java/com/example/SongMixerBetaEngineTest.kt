@@ -29,6 +29,7 @@ import com.example.viewmodel.SongMixerBetaViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -2913,8 +2914,8 @@ class SongMixerBetaViewModelLifecycleTest {
             assertTrue(mashup.plan.deckBTarget.drumsGain >= 1.10f)
 
             val bassSwap = manifold.parseRemixChatPrompt("smooth bass swap", deckA, deckB, 0f)
-            assertTrue(bassSwap.plan.deckATarget.eqLowGain < 0.55f)
-            assertTrue(bassSwap.plan.deckATarget.filterPosition >= 0.18f)
+            assertTrue("Smooth bass swap must stay >= 0.70f (no walkie-talkie)", bassSwap.plan.deckATarget.eqLowGain in 0.70f..0.78f)
+            assertTrue("Routine bass swap HPF must stay <= 0.14f", bassSwap.plan.deckATarget.filterPosition in 0.10f..0.14f)
             assertTrue(bassSwap.plan.deckBTarget.eqLowGain >= 1.05f)
 
             val buildUp = manifold.parseRemixChatPrompt("build up tension", deckA, deckB, 0f)
@@ -2980,7 +2981,7 @@ class SongMixerBetaViewModelLifecycleTest {
             vm.applyCopilotQuickAction(chip)
             assertTrue(vm.state.value.deckA.drumsMuted)
             assertTrue(vm.state.value.deckB.vocalsMuted)
-            assertTrue(vm.state.value.deckA.filterPosition >= 0.16f)
+            assertTrue(vm.state.value.deckA.filterPosition in 0.10f..0.14f)
 
             // Reset stems back to active on both decks before enabling Master AI Access
             vm.applyCopilotPlan(
@@ -2998,34 +2999,34 @@ class SongMixerBetaViewModelLifecycleTest {
 
             vm.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 1.30f)
             assertTrue(
-                "AI Access ON + Deck 1 DRM boost must carve Deck 2 LOW EQ (measured=${vm.state.value.deckB.eqLowGain})",
-                vm.state.value.deckB.eqLowGain <= 0.70f
+                "AI Access ON + Deck 1 DRM boost must carve Deck 2 LOW EQ safely >= 0.70f (measured=${vm.state.value.deckB.eqLowGain})",
+                vm.state.value.deckB.eqLowGain in 0.70f..0.80f
             )
             assertTrue(
-                "AI Access ON + Deck 1 DRM boost must engage Deck 2 HPF (measured=${vm.state.value.deckB.filterPosition})",
-                vm.state.value.deckB.filterPosition >= 0.16f
+                "AI Access ON + Deck 1 DRM boost must engage gentle Deck 2 HPF <= 0.14f (measured=${vm.state.value.deckB.filterPosition})",
+                vm.state.value.deckB.filterPosition in 0.10f..0.14f
             )
 
-            // Verify Engine applies 3-band EQ smoothly even in STEMS mode (no audio clipping, real low-band attenuation)
+            // Verify Engine applies 3-band EQ smoothly even in STEMS mode (no audio clipping, gentle non-walkie-talkie low-band trim)
             engine.setPlayingForTest(MixerDeckId.DECK_B, true)
             engine.setCrossfader(1.0f) // Full Deck B
             val carvedOut = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
-            repeat(6) { engine.mixBlockZeroAlloc(carvedOut) }
+            repeat(10) { engine.mixBlockZeroAlloc(carvedOut) }
             val carvedRms = computeRms(carvedOut)
             engine.applyDeckEqAndFilter(MixerDeckId.DECK_B, 1.0f, 1.0f, 1.0f, 0.0f)
             val flatOut = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
-            repeat(8) { engine.mixBlockZeroAlloc(flatOut) }
+            repeat(10) { engine.mixBlockZeroAlloc(flatOut) }
             val flatRms = computeRms(flatOut)
             assertTrue(
-                "Carved LOW EQ + HPF in STEMS mode must measurably attenuate 80 Hz sub-bass (carved=$carvedRms vs flat=$flatRms)",
-                carvedRms < flatRms * 0.78f
+                "Carved LOW EQ + HPF in STEMS mode must gently trim 80 Hz sub-bass without walkie-talkie collapse (carved=$carvedRms vs flat=$flatRms)",
+                carvedRms < flatRms * 0.96f
             )
 
             // Chat when AI Access ON: auto-applies directly to mixer settings
             vm.sendCopilotChatMessage("smooth bass swap")
             val replyOn = vm.state.value.aiCopilot.chatHistory.last()
             assertTrue("Chat must auto-apply when AI Access is ON", replyOn.autoApplied)
-            assertTrue(vm.state.value.deckA.eqLowGain < 0.55f)
+            assertTrue(vm.state.value.deckA.eqLowGain in 0.70f..0.78f)
             assertTrue(vm.state.value.deckB.drumsGain >= 1.15f)
 
             // 3. exitAndEraseAllRam() closes 100T manifold and wipes chat, suggestions, and access state
@@ -3114,7 +3115,8 @@ class SongMixerBetaViewModelLifecycleTest {
         val steadyVocal = NeuralStemSeparator.temporalRefineVocalMask(0.92f, 0.94f, 0.91f)
         assertTrue("Steady vocal mask must stay preserved above 0.92 (measured=$steadyVocal)", steadyVocal > 0.92f)
 
-        // 3. Power-3 Wiener + bleed floor/ceiling gate crushes 20% bleed and 80% ghosting
+        // 3. Smooth Power-2.0 Soft Wiener suppresses 20% bleed cleanly (~0.059) without walkie-talkie gating,
+        //    preserves 0.50 mid-point, and retains > 0.94 vocal clarity at 80%
         val scratch = NeuralStemSeparator.ChunkScratchBuffers(
             dimF = NeuralStemSeparator.SPLEETER_DIM_F,
             dimT = NeuralStemSeparator.SPLEETER_DIM_T,
@@ -3128,9 +3130,9 @@ class SongMixerBetaViewModelLifecycleTest {
         scratch.inputDirectBuffer.put(1, 10.0f)
         scratch.inputDirectBuffer.put(2, 10.0f)
         scratch.inputDirectBuffer.put(3, 10.0f)
-        mockOut.put(0, 2.0f) // 20% bleed -> Power-3 Wiener + floor gate < 0.01
+        mockOut.put(0, 2.0f) // 20% bleed -> Power-2.0 Soft Wiener 4/(4+64) = ~0.0588
         mockOut.put(1, 5.0f) // 50% -> exact 0.50
-        mockOut.put(2, 8.0f) // 80% vocal -> Power-3 Wiener + ceiling gate > 0.99
+        mockOut.put(2, 8.0f) // 80% vocal -> Power-2.0 Soft Wiener 64/(64+4) = ~0.9412
         mockOut.put(3, 10.0f)
         scratch.buildMaskInPlaceFrom(mockOut)
 
@@ -3138,9 +3140,9 @@ class SongMixerBetaViewModelLifecycleTest {
         val mid50 = scratch.inputDirectBuffer.get(1)
         val voc80 = scratch.inputDirectBuffer.get(2)
         val voc100 = scratch.inputDirectBuffer.get(3)
-        assertTrue("20% instrumental bleed must be crushed < 0.01 (measured=$bleed20)", bleed20 < 0.01f)
+        assertTrue("20% instrumental bleed must be smoothly suppressed < 0.08 (measured=$bleed20)", bleed20 < 0.08f && bleed20 >= NeuralStemSeparator.MIN_SOFT_MASK_FLOOR)
         assertEquals(0.50f, mid50, 1e-4f)
-        assertTrue("80% vocal must stay > 0.99 to prevent vocal ghosting in DRM/HRM (measured=$voc80)", voc80 > 0.99f)
+        assertTrue("80% vocal must stay > 0.93 to prevent vocal ghosting without metallic pinching (measured=$voc80)", voc80 > 0.93f)
         assertEquals(1.0f, voc100, 1e-4f)
     }
 
@@ -3675,20 +3677,20 @@ class SongMixerBetaViewModelLifecycleTest {
             vm.sendCopilotChatMessage("build up tension")
             val t0 = System.currentTimeMillis()
             vm.stepAutonomousAiDjTick(forceCriticEval = false, nowMs = t0 + 100L)
-            // Advance past Lead Groove (18s) into Creative Mashup (Tension Build & Drop)
-            vm.stepAutonomousAiDjTick(forceCriticEval = false, nowMs = t0 + 19_000L)
+            // Advance past Lead Groove (32s) into Creative Mashup (Tension Build & Drop)
+            vm.stepAutonomousAiDjTick(forceCriticEval = false, nowMs = t0 + 33_000L)
             repeat(4) { engine.mixBlockZeroAlloc(out) }
-            vm.stepAutonomousAiDjTick(forceCriticEval = true, nowMs = t0 + 19_500L) // enters TENSION_BUILD_DROP (4B loop)
+            vm.stepAutonomousAiDjTick(forceCriticEval = true, nowMs = t0 + 33_500L) // enters TENSION_BUILD_DROP (4B loop)
             val after4B = vm.state.value
             assertTrue("Tension Build must engage timed 4B loop", after4B.deckA.activeLoopBeats == 4 || after4B.deckB.activeLoopBeats == 4)
 
             repeat(4) { engine.mixBlockZeroAlloc(out) }
-            vm.stepAutonomousAiDjTick(forceCriticEval = true, nowMs = t0 + 21_500L) // tightens to 2B roll
+            vm.stepAutonomousAiDjTick(forceCriticEval = true, nowMs = t0 + 35_500L) // tightens to 2B roll
             val after2B = vm.state.value
             assertTrue("Tension Build must tighten to timed 2B roll", after2B.deckA.activeLoopBeats == 2 || after2B.deckB.activeLoopBeats == 2)
 
             repeat(4) { engine.mixBlockZeroAlloc(out) }
-            vm.stepAutonomousAiDjTick(forceCriticEval = true, nowMs = t0 + 23_600L) // 4s elapsed -> releases loop + resets HPF to 0.0f
+            vm.stepAutonomousAiDjTick(forceCriticEval = true, nowMs = t0 + 37_500L) // 3.8s+ elapsed -> releases loop + resets HPF to 0.0f
             val afterDrop = vm.state.value
             assertEquals("Drop must release Deck 1 loop cleanly", null, afterDrop.deckA.activeLoopBeats)
             assertEquals("Drop must release Deck 2 loop cleanly", null, afterDrop.deckB.activeLoopBeats)
@@ -3746,14 +3748,14 @@ class SongMixerBetaViewModelLifecycleTest {
 
             vm.setAiDjAutonomousEnabled(true)
             val t0 = System.currentTimeMillis()
-            // Move past LEAD_GROOVE (18s) into CREATIVE_MASHUP so LEAD_GROOVE doesn't strip loops early
+            // Move past LEAD_GROOVE (32s) into CREATIVE_MASHUP so LEAD_GROOVE doesn't strip loops early
             vm.stepAutonomousAiDjTick(nowMs = t0 + 100L)
             assertEquals(com.example.model.AiDjPhase.LEAD_GROOVE, vm.state.value.aiCopilot.aiDjPhase)
-            vm.stepAutonomousAiDjTick(nowMs = t0 + 19_000L)
+            vm.stepAutonomousAiDjTick(nowMs = t0 + 33_000L)
             assertEquals(com.example.model.AiDjPhase.CREATIVE_MASHUP, vm.state.value.aiCopilot.aiDjPhase)
 
             // 1. Engage 4B loop at tLoop -> must stay active within budget, then auto-release after 8s max duration
-            val tLoop = t0 + 19_500L
+            val tLoop = t0 + 33_500L
             assertTrue("Initial 4B loop must engage cleanly", vm.engageTimedAiLoop(MixerDeckId.DECK_A, 4, nowMs = tLoop))
             assertEquals(4, engine.snapshotState().deckA.activeLoopBeats)
 
@@ -3822,8 +3824,8 @@ class SongMixerBetaViewModelLifecycleTest {
                 leadSnap.crossfader <= -0.75f
             )
 
-            // Phase 2: CREATIVE_MASHUP (after 18s+ Lead Groove -> glides toward center ~0.0f & picks Style #1)
-            clockMs += 16_000L
+            // Phase 2: CREATIVE_MASHUP (after 30-45s Lead Groove -> glides toward center ~0.0f & picks Style #1)
+            clockMs += 30_000L
             vm.stepAutonomousAiDjTick(nowMs = clockMs) // transitions LEAD_GROOVE -> CREATIVE_MASHUP
             assertEquals(com.example.model.AiDjPhase.CREATIVE_MASHUP, vm.state.value.aiCopilot.aiDjPhase)
             repeat(8) {
@@ -3868,7 +3870,7 @@ class SongMixerBetaViewModelLifecycleTest {
             )
 
             // Cycle 2 CREATIVE_MASHUP: must choose a DIFFERENT creative style (never repeating twice in a row)
-            clockMs += 25_000L
+            clockMs += 36_000L
             vm.stepAutonomousAiDjTick(nowMs = clockMs) // enters Cycle 2 CREATIVE_MASHUP
             clockMs += 500L
             vm.stepAutonomousAiDjTick(nowMs = clockMs) // applies Cycle 2 style
@@ -4024,6 +4026,317 @@ class SongMixerBetaViewModelLifecycleTest {
         } finally {
             engine.releaseAndWipeAllMemory()
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun neuralStemUpgrade_softWienerMask_lowCutPreservesChestWarmth_andDualTierSelection() {
+        // 1. Dual-tier ONNX selection: >= 600 MB free & non-lowMem picks MDX_NET_HQ; low-RAM picks SPLEETER_LITE
+        assertEquals(
+            NeuralStemSeparator.StemModelTier.MDX_NET_HQ,
+            NeuralStemSeparator.selectRecommendedModelTier(750L * 1024L * 1024L, isLowMem = false)
+        )
+        assertEquals(
+            NeuralStemSeparator.StemModelTier.SPLEETER_LITE,
+            NeuralStemSeparator.selectRecommendedModelTier(480L * 1024L * 1024L, isLowMem = false)
+        )
+        assertEquals(
+            NeuralStemSeparator.StemModelTier.SPLEETER_LITE,
+            NeuralStemSeparator.selectRecommendedModelTier(950L * 1024L * 1024L, isLowMem = true)
+        )
+
+        // 2. Smooth Power-2.0 Soft Wiener Mask keeps active floor >= 0.015f, smooth 0.5 mid, strong vocal, NaN-safe
+        assertEquals(0f, NeuralStemSeparator.computeSoftWienerMask(0f, 0f), 1e-6f)
+        assertEquals(0f, NeuralStemSeparator.computeSoftWienerMask(Float.NaN, Float.POSITIVE_INFINITY), 1e-6f)
+        assertEquals(
+            NeuralStemSeparator.MIN_SOFT_MASK_FLOOR,
+            NeuralStemSeparator.computeSoftWienerMask(0.01f, 10.0f),
+            1e-4f
+        )
+        assertEquals(0.5f, NeuralStemSeparator.computeSoftWienerMask(5.0f, 10.0f), 1e-4f)
+        assertTrue(NeuralStemSeparator.computeSoftWienerMask(9.2f, 10.0f) > 0.99f)
+
+        // 3. Multi-frame temporal-frequency Wiener residual mask suppresses isolated 1-frame transient spikes
+        val transientMask = NeuralStemSeparator.computeTemporalFrequencyWienerResidualMask(
+            prevM = 0.08f,
+            curM = 0.85f,
+            nextM = 0.08f,
+            leftBinM = 0.12f,
+            rightBinM = 0.10f
+        )
+        assertTrue("Isolated transient spike must be suppressed cleanly (mask=$transientMask)", transientMask < 0.25f)
+
+        val sustainedFormantMask = NeuralStemSeparator.computeTemporalFrequencyWienerResidualMask(
+            prevM = 0.88f,
+            curM = 0.90f,
+            nextM = 0.87f,
+            leftBinM = 0.84f,
+            rightBinM = 0.82f
+        )
+        assertTrue("Sustained vocal formant must stay open cleanly (mask=$sustainedFormantMask)", sustainedFormantMask > 0.85f)
+
+        // 4. Low-cut starts cleanly below ~70 Hz (bin 7 @ 48k/4096 = 82 Hz) & HF taper widens to ~16.9 kHz
+        assertEquals(7, NeuralStemSeparator.VOCAL_LOW_CUT_BINS)
+        assertTrue(NeuralStemSeparator.SPLEETER_HF_TAPER_BINS >= 400)
+    }
+
+    @Test
+    fun aiDjAntiWalkieTalkieCaps_oneVocalRule_andCriticSelfCalibration() {
+        val tempDir = java.nio.file.Files.createTempDirectory("ai_dj_anti_walkie_test").toFile()
+        val manifold = com.example.dsp.RemixCopilotManifold100T(tempDir)
+        try {
+            manifold.ensureInitialized()
+            val deckA = com.example.model.DeckUiState(
+                deckId = MixerDeckId.DECK_A,
+                isLoaded = true,
+                trackTitle = "Dance Anthem",
+                detectedBpm = 126f
+            )
+            val deckB = com.example.model.DeckUiState(
+                deckId = MixerDeckId.DECK_B,
+                isLoaded = true,
+                trackTitle = "Vocal Club Mix",
+                detectedBpm = 126f
+            )
+            val hotEars = com.example.model.MixerAudioEarsTelemetry(
+                masterHeadroomDb = 2.0f,
+                bassClashScore = 0.92f,
+                vocalClashScore = 0.88f,
+                mudScore = 0.78f
+            )
+
+            // 1. Live solver respects LOW >= 0.70f and routine HPF <= 0.14f even under heavy clash
+            val solved = manifold.solveRemixPlan(deckA, deckB, crossfader = 0.0f, ears = hotEars)
+            assertTrue("Deck A LOW must stay >= 0.70f (actual=${solved.deckATarget.eqLowGain})", solved.deckATarget.eqLowGain >= 0.70f)
+            assertTrue("Deck B LOW must stay >= 0.70f (actual=${solved.deckBTarget.eqLowGain})", solved.deckBTarget.eqLowGain >= 0.70f)
+            assertTrue("Deck A HPF must stay <= 0.14f (actual=${solved.deckATarget.filterPosition})", solved.deckATarget.filterPosition <= 0.14f)
+            assertTrue("Deck B HPF must stay <= 0.14f (actual=${solved.deckBTarget.filterPosition})", solved.deckBTarget.filterPosition <= 0.14f)
+
+            // 2. Style presets follow 1-Vocal Rule (never vocals on both decks) & routine HPF/LOW guard
+            for (style in com.example.model.AiDjStyle.entries) {
+                val stylePlan = manifold.buildStylePresetPlan(style, deckA, deckB, MixerDeckId.DECK_A, 0.0f)
+                val vocAActive = !stylePlan.deckATarget.vocalsMuted && stylePlan.deckATarget.vocalsGain >= 0.35f
+                val vocBActive = !stylePlan.deckBTarget.vocalsMuted && stylePlan.deckBTarget.vocalsGain >= 0.35f
+                assertFalse("1-Vocal Rule violated on style=$style", vocAActive && vocBActive)
+                assertTrue("Style $style Deck A LOW >= 0.70", stylePlan.deckATarget.eqLowGain >= 0.70f)
+                assertTrue("Style $style Deck B LOW >= 0.70", stylePlan.deckBTarget.eqLowGain >= 0.70f)
+                if (style != com.example.model.AiDjStyle.TENSION_BUILD_DROP) {
+                    assertTrue("Routine style $style HPF <= 0.14", stylePlan.deckATarget.filterPosition <= 0.14f)
+                    assertTrue("Routine style $style HPF <= 0.14", stylePlan.deckBTarget.filterPosition <= 0.14f)
+                } else {
+                    assertTrue("Riser style HPF <= 0.34", stylePlan.deckATarget.filterPosition <= 0.34f)
+                }
+            }
+
+            // 3. Sanitize helper rejects NaN, clamps LOW >= 0.70f, distinguishes routine vs riser HPF
+            val badRoutine = manifold.sanitizeRoutineRemixSettings(
+                com.example.model.RemixDeckSettings(eqLowGain = 0.12f, filterPosition = 0.85f),
+                allowRiserHpf = false
+            )
+            assertEquals(0.70f, badRoutine.eqLowGain, 1e-4f)
+            assertEquals(0.14f, badRoutine.filterPosition, 1e-4f)
+
+            val safeRiser = manifold.sanitizeRoutineRemixSettings(
+                com.example.model.RemixDeckSettings(eqLowGain = 0.25f, filterPosition = 0.85f),
+                allowRiserHpf = true
+            )
+            assertEquals(0.70f, safeRiser.eqLowGain, 1e-4f)
+            assertEquals(0.34f, safeRiser.filterPosition, 1e-4f)
+
+            // 4. Critic penalizes bass thinness collapse & calibrates/resets weights cleanly
+            val beforeFull = com.example.model.MixerAudioEarsTelemetry(
+                masterBassRms = 0.18f,
+                masterVocalRms = 0.12f,
+                bassClashScore = 0.12f
+            )
+            val afterCollapsed = com.example.model.MixerAudioEarsTelemetry(
+                masterBassRms = 0.02f,
+                masterVocalRms = 0.12f,
+                bassClashScore = 0.08f
+            )
+            val preHpf = manifold.critic.hpfDepthWeight
+            manifold.critic.evaluateAndTrain(beforeFull, afterCollapsed)
+            assertTrue("Bass thinness collapse must reduce hpfDepthWeight", manifold.critic.hpfDepthWeight < preHpf)
+
+            val calScore = manifold.critic.calibrateWeightsFromEars(afterCollapsed)
+            assertTrue(calScore in 0f..1f)
+            assertTrue(manifold.critic.trainingEpisodes >= 2)
+            assertTrue(manifold.critic.resetWeightsAndSave())
+            assertEquals(0, manifold.critic.trainingEpisodes)
+            assertEquals(1.0f, manifold.critic.hpfDepthWeight, 1e-4f)
+        } finally {
+            manifold.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun byokCloudAiBrain_persistsMaskedConfig_blocksSsrfAndClampsAdversarialJson_withLocalFallbackAndRamWipe() {
+        val app = RuntimeEnvironment.getApplication()
+        val dataDir = File(app.filesDir, "studio_eq_data")
+        val repo = com.example.data.StudioStorageRepository(dataDir)
+        repo.clearByokCloudAiConfig()
+
+        // 1. Key masking + atomic save/load + private/HTTP endpoint rejection
+        assertEquals("AIza••••9xyz", com.example.data.StudioStorageRepository.maskApiKey("AIzaTestSecretKey9xyz"))
+        val savedCfg = repo.saveByokCloudAiConfig(
+            com.example.data.StudioStorageRepository.ByokCloudAiConfig(
+                provider = com.example.data.StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE,
+                apiKey = "sk-test-secret-1234",
+                modelName = "gpt-4o-mini",
+                customEndpointUrl = "https://192.168.1.50/v1/chat/completions" // SSRF private IPv4 must be stripped
+            )
+        )
+        assertEquals("", savedCfg.customEndpointUrl)
+        assertEquals("sk-t••••1234", savedCfg.maskedKey)
+        val reloaded = repo.loadByokCloudAiConfig()
+        assertEquals("sk-test-secret-1234", reloaded.apiKey)
+        assertEquals("", reloaded.customEndpointUrl)
+
+        // 2. Adversarial LLM JSON output must be safety-clamped & obey 1-Vocal Rule
+        val tempManifoldDir = java.nio.file.Files.createTempDirectory("cloud_clamp_test").toFile()
+        val manifold = com.example.dsp.RemixCopilotManifold100T(tempManifoldDir)
+        val vm = com.example.viewmodel.SongMixerBetaViewModel(app)
+        try {
+            manifold.ensureInitialized()
+            val deckA = com.example.model.DeckUiState(deckId = MixerDeckId.DECK_A, isLoaded = true, trackTitle = "Song 1", detectedBpm = 124f)
+            val deckB = com.example.model.DeckUiState(deckId = MixerDeckId.DECK_B, isLoaded = true, trackTitle = "Song 2", detectedBpm = 124f)
+            val adversarialJson = """
+                {
+                  "replyText": "Heavy cut blend",
+                  "archetypeLabel": "Adversarial",
+                  "crossfaderTarget": 0.0,
+                  "releaseLoops": true,
+                  "deckATarget": {"vocalsGain": 1.0, "vocalsMuted": false, "eqLowGain": 0.05, "filterPosition": 0.92},
+                  "deckBTarget": {"vocalsGain": 0.95, "vocalsMuted": false, "eqLowGain": 0.15, "filterPosition": 0.75}
+                }
+            """.trimIndent()
+            val clamped = manifold.parseAndClampCloudAiRemixJson(
+                rawJson = adversarialJson,
+                deckA = deckA,
+                deckB = deckB,
+                crossfader = 0.0f,
+                leadDeck = MixerDeckId.DECK_A,
+                allowRiserHpf = false
+            )!!
+            assertEquals(0.70f, clamped.plan.deckATarget.eqLowGain, 1e-4f)
+            assertEquals(0.70f, clamped.plan.deckBTarget.eqLowGain, 1e-4f)
+            assertEquals(0.14f, clamped.plan.deckATarget.filterPosition, 1e-4f)
+            assertEquals(0.14f, clamped.plan.deckBTarget.filterPosition, 1e-4f)
+            assertTrue("1-Vocal Rule must mute secondary Deck B vocals", clamped.plan.deckBTarget.vocalsMuted)
+            assertEquals(0.0f, clamped.plan.deckBTarget.vocalsGain, 1e-4f)
+
+            // 3. ViewModel BYOK Gemini header dispatch, HTTP 500 fallback, and full RAM wipe on exit
+            repo.clearByokCloudAiConfig()
+            vm.onMixerOpened()
+            val engine = vm.getEngineForTest()!!
+            waitUntil(timeoutMs = 5_000L) { vm.state.value.aiCopilot.isManifoldReady }
+            engine.loadTestPcm(MixerDeckId.DECK_A, synthSimpleToneStereo(110f, 8.0f, 0.45f), "Track A", bpm = 124f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, synthSimpleToneStereo(220f, 8.0f, 0.45f), "Track B", bpm = 124f)
+            vm.setAiFullAccessEnabled(true)
+
+            // Blocked endpoint check in ViewModel
+            vm.saveByokCloudAiConfig(
+                providerId = "openai_compat",
+                apiKey = "sk-test-9999",
+                modelName = "gpt-4o-mini",
+                endpointUrl = "http://localhost:8080/v1/chat/completions"
+            )
+            assertTrue(
+                "Blocked HTTP/localhost endpoint must surface validation error",
+                vm.state.value.aiCopilot.cloudReplyError?.contains("Blocked", ignoreCase = true) == true
+            )
+
+            // Valid Gemini BYOK config
+            vm.saveByokCloudAiConfig(
+                providerId = "gemini",
+                apiKey = "AIzaTestGeminiKey1234",
+                modelName = "gemini-2.5-flash"
+            )
+            assertTrue(vm.state.value.aiCopilot.hasByokKey)
+            assertEquals("AIza••••1234", vm.state.value.aiCopilot.byokMaskedKey)
+
+            var capturedHeaderKey: String? = null
+            var capturedUrl = ""
+            var returnError500 = false
+            val mockClient = okhttp3.OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    capturedHeaderKey = req.header("x-goog-api-key")
+                    capturedUrl = req.url.toString()
+                    val code = if (returnError500) 500 else 200
+                    val bodyStr = if (returnError500) {
+                        """{"error":{"message":"server error"}}"""
+                    } else {
+                        val innerJson = """{"replyText":"Smooth bass swap ready","archetypeLabel":"Cloud Warm Blend","crossfaderTarget":0.15,"releaseLoops":true,"deckATarget":{"vocalsGain":1.0,"vocalsMuted":false,"eqLowGain":0.20,"filterPosition":0.60},"deckBTarget":{"vocalsGain":0.9,"vocalsMuted":false,"eqLowGain":0.78,"filterPosition":0.0}}"""
+                        org.json.JSONObject().put(
+                            "candidates",
+                            org.json.JSONArray().put(
+                                org.json.JSONObject().put(
+                                    "content",
+                                    org.json.JSONObject().put(
+                                        "parts",
+                                        org.json.JSONArray().put(
+                                            org.json.JSONObject().put("text", innerJson)
+                                        )
+                                    )
+                                )
+                            )
+                        ).toString()
+                    }
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(code)
+                        .message(if (returnError500) "Server Error" else "OK")
+                        .body(
+                            with(okhttp3.ResponseBody.Companion) {
+                                bodyStr.toResponseBody("application/json; charset=utf-8".toMediaType())
+                            }
+                        )
+                        .build()
+                }
+                .build()
+
+            vm.testCloudAiClientOverride = mockClient
+            vm.testCloudAiBypassNetworkCheck = true
+
+            // Case A: Gemini HTTP 200 succeeds, passes key ONLY in header, clamps output cleanly
+            vm.sendCopilotChatMessage("smooth bass swap blend")
+            waitUntil(timeoutMs = 5_000L) {
+                !vm.state.value.aiCopilot.isCloudReplyLoading &&
+                    vm.state.value.aiCopilot.chatHistory.any { !it.isFromUser && it.text.contains("Cloud (Gemini):") }
+            }
+            assertEquals("AIzaTestGeminiKey1234", capturedHeaderKey)
+            assertFalse("API key must NEVER appear in URL query string", capturedUrl.contains("AIzaTestGeminiKey1234"))
+            assertTrue("Deck A LOW must stay clamped >= 0.70f", vm.state.value.deckA.eqLowGain >= 0.70f)
+            assertTrue("Deck A HPF must stay clamped <= 0.14f", vm.state.value.deckA.filterPosition <= 0.14f)
+            assertTrue("1-Vocal Rule must mute Deck B vocals", vm.state.value.deckB.vocalsMuted)
+
+            // Case B: HTTP 500 falls back cleanly to Local 100T engine
+            val prevCount = vm.state.value.aiCopilot.chatHistory.size
+            returnError500 = true
+            vm.sendCopilotChatMessage("more energy")
+            waitUntil(timeoutMs = 5_000L) {
+                !vm.state.value.aiCopilot.isCloudReplyLoading &&
+                    vm.state.value.aiCopilot.chatHistory.size >= prevCount + 2
+            }
+            assertTrue(
+                "HTTP error must surface fallback note while returning local 100T reply",
+                vm.state.value.aiCopilot.cloudReplyError?.contains("Local 100T", ignoreCase = true) == true
+            )
+
+            // Case C: Full RAM wipe clears BYOK state in memory on exit (and clearByokCloudAiConfig wipes disk)
+            vm.exitAndEraseAllRam()
+            assertFalse(vm.state.value.aiCopilot.hasByokKey)
+            assertEquals("", vm.state.value.aiCopilot.byokMaskedKey)
+        } finally {
+            vm.testCloudAiClientOverride = null
+            vm.testCloudAiBypassNetworkCheck = false
+            vm.exitAndEraseAllRam()
+            repo.clearByokCloudAiConfig()
+            manifold.close()
+            tempManifoldDir.deleteRecursively()
         }
     }
 

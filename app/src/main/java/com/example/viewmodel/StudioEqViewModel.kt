@@ -256,6 +256,79 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         persistTasteResidualsAsync()
     }
 
+    fun saveByokCloudAiConfig(
+        providerId: String,
+        apiKey: String,
+        modelName: String,
+        endpointUrl: String = ""
+    ) {
+        val provider = StudioStorageRepository.ByokCloudAiProvider.fromId(providerId)
+        val trimmedEndpoint = endpointUrl.trim()
+        if (provider == StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE && trimmedEndpoint.isNotEmpty()) {
+            val validated = com.example.data.YouTubeAudioSearchClient.validateSafeHttpsUrl(trimmedEndpoint)
+            if (validated == null) {
+                _uiState.update {
+                    it.copy(snackbarMessage = "Blocked invalid or private HTTPS endpoint URL")
+                }
+                return
+            }
+        }
+        val existing = storage.loadByokCloudAiConfig()
+        val effectiveKey = apiKey.trim().ifBlank { existing.apiKey }
+        val saved = storage.saveByokCloudAiConfig(
+            StudioStorageRepository.ByokCloudAiConfig(
+                provider = provider,
+                apiKey = effectiveKey,
+                modelName = modelName.trim().ifBlank { provider.defaultModel },
+                customEndpointUrl = trimmedEndpoint
+            )
+        )
+        _uiState.update {
+            it.copy(
+                byokProviderId = saved.provider.id,
+                byokMaskedKey = saved.maskedKey,
+                byokModelName = saved.effectiveModelName,
+                byokEndpointUrl = saved.customEndpointUrl,
+                hasByokApiKey = saved.hasApiKey,
+                snackbarMessage = if (saved.hasApiKey) {
+                    "Saved ${saved.provider.label} BYOK key (${saved.maskedKey})"
+                } else {
+                    "Saved Cloud AI Brain settings (Local 100T active)"
+                }
+            )
+        }
+        SongMixerBetaViewModel.activeInstance?.refreshByokConfig()
+    }
+
+    fun clearByokCloudAiConfig() {
+        storage.clearByokCloudAiConfig()
+        val emptyCfg = StudioStorageRepository.ByokCloudAiConfig()
+        _uiState.update {
+            it.copy(
+                byokProviderId = emptyCfg.provider.id,
+                byokMaskedKey = "",
+                byokModelName = emptyCfg.effectiveModelName,
+                byokEndpointUrl = "",
+                hasByokApiKey = false,
+                snackbarMessage = "Cleared Cloud AI API key — using Local 100T engine"
+            )
+        }
+        SongMixerBetaViewModel.activeInstance?.refreshByokConfig()
+    }
+
+    fun refreshByokConfig() {
+        val cfg = storage.loadByokCloudAiConfig()
+        _uiState.update {
+            it.copy(
+                byokProviderId = cfg.provider.id,
+                byokMaskedKey = cfg.maskedKey,
+                byokModelName = cfg.effectiveModelName,
+                byokEndpointUrl = cfg.customEndpointUrl,
+                hasByokApiKey = cfg.hasApiKey
+            )
+        }
+    }
+
     private fun currentLiveFftOrDefault(track: MediaTrackInfo): FloatArray {
         synchronized(liveFftLock) {
             if (hasPrevLiveFft) {
@@ -351,6 +424,8 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
         val effectiveInitialDolbySynergy = StudioAudioRuntime.hardwareDsp.dolbySynergyAutoEnabled
         val initialDolbyAutoEngaged = StudioAudioRuntime.dolbySynergyAutoEngaged.value
 
+        val initialByok = storage.loadByokCloudAiConfig()
+
         _uiState.value = StudioEqUiState(
             activeTarget = settings.activeTarget,
             profile = initialProfile,
@@ -439,7 +514,12 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 ?: SpeakerCoordinate(0.50f, 0.50f),
             bankRecordCount = bankEngine.dspTotalRecords,
             eqLutRecordCount = bankEngine.eqTotalRecords,
-            stereoPreLayoutRecordCount = bankEngine.stereoTotalRecords
+            stereoPreLayoutRecordCount = bankEngine.stereoTotalRecords,
+            byokProviderId = initialByok.provider.id,
+            byokMaskedKey = initialByok.maskedKey,
+            byokModelName = initialByok.effectiveModelName,
+            byokEndpointUrl = initialByok.customEndpointUrl,
+            hasByokApiKey = initialByok.hasApiKey
         )
         StudioAudioRuntime.aiAutoEqActive = effectiveAiAuto
         StudioAudioRuntime.updateLockedFlowNodes(settings.lockedFlowNodes)
@@ -5145,5 +5225,9 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
 
     companion object {
         private val activeVmInstance = AtomicReference<StudioEqViewModel?>(null)
+
+        internal fun refreshByokFromExternal() {
+            activeVmInstance.get()?.refreshByokConfig()
+        }
     }
 }

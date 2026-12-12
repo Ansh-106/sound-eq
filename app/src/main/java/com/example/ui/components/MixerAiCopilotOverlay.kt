@@ -59,6 +59,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -97,6 +98,10 @@ fun MixerAiCopilotOverlay(
     onApplyPlan: (RemixSuggestionPlan) -> Unit,
     onSendChatMessage: (String) -> Unit,
     onToggleAiDj: (Boolean) -> Unit = {},
+    onCalibrateWeights: () -> Unit = {},
+    onResetWeights: () -> Unit = {},
+    onSaveByokConfig: (providerId: String, apiKey: String, modelName: String, endpointUrl: String) -> Unit = { _, _, _, _ -> },
+    onClearByokConfig: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val studioColors = LocalStudioColors.current
@@ -626,6 +631,371 @@ fun MixerAiCopilotOverlay(
                                 }
                             }
                         }
+
+                        // Compact Self-Training Critic Telemetry + Calibrate / Reset / Cloud BYOK Strip
+                        var showByokDrawer by rememberSaveable { mutableStateOf(false) }
+                        var byokProviderInput by rememberSaveable(copilotState.byokProviderId) {
+                            mutableStateOf(copilotState.byokProviderId)
+                        }
+                        var byokKeyInput by rememberSaveable { mutableStateOf("") }
+                        var byokModelInput by rememberSaveable(copilotState.byokModelName) {
+                            mutableStateOf(copilotState.byokModelName)
+                        }
+                        var byokEndpointInput by rememberSaveable(copilotState.byokEndpointUrl) {
+                            mutableStateOf(copilotState.byokEndpointUrl)
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = "Ep ${copilotState.trainingEpisodes} • Q ${(copilotState.lastMixQualityScore * 100f).toInt()}%",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 8.sp,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.testTag("ai_copilot_weights_readout")
+                            )
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(5.dp),
+                                border = BorderStroke(1.dp, studioColors.cardBorder),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .clickable(onClick = onCalibrateWeights)
+                                    .testTag("ai_copilot_calibrate_weights_button")
+                            ) {
+                                Text(
+                                    text = "Calibrate",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 8.sp,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = studioColors.liveEmerald,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(5.dp),
+                                border = BorderStroke(1.dp, studioColors.cardBorder),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .clickable(onClick = onResetWeights)
+                                    .testTag("ai_copilot_reset_weights_button")
+                            ) {
+                                Text(
+                                    text = "Reset Wt",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 8.sp
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                            Surface(
+                                color = if (copilotState.hasByokKey) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                shape = RoundedCornerShape(5.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (copilotState.hasByokKey) MaterialTheme.colorScheme.primary else studioColors.cardBorder
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .clickable { showByokDrawer = !showByokDrawer }
+                                    .testTag("ai_copilot_byok_toggle")
+                            ) {
+                                Text(
+                                    text = if (copilotState.hasByokKey) {
+                                        "BYOK: ${copilotState.byokProviderLabel}"
+                                    } else {
+                                        "Local 100T • +Key"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 8.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = if (copilotState.hasByokKey) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+
+                        if (showByokDrawer) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
+                                shape = RoundedCornerShape(7.dp),
+                                border = BorderStroke(1.dp, studioColors.cardBorder),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("ai_copilot_byok_drawer")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(7.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        listOf("gemini" to "Gemini", "openai_compat" to "OpenAI-Compat").forEach { (id, label) ->
+                                            val selected = byokProviderInput == id
+                                            Surface(
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                                                } else {
+                                                    MaterialTheme.colorScheme.surface
+                                                },
+                                                shape = RoundedCornerShape(5.dp),
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (selected) MaterialTheme.colorScheme.primary else studioColors.cardBorder
+                                                ),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .clickable {
+                                                        byokProviderInput = id
+                                                        byokModelInput = if (id == "gemini") "gemini-2.5-flash" else "gpt-4o-mini"
+                                                    }
+                                            ) {
+                                                Text(
+                                                    text = label,
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 8.sp,
+                                                        fontWeight = FontWeight.Bold
+                                                    ),
+                                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                                )
+                                            }
+                                        }
+                                        if (copilotState.hasByokKey) {
+                                            Text(
+                                                text = copilotState.byokMaskedKey,
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 8.sp
+                                                ),
+                                                color = studioColors.liveEmerald,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+
+                                    // API key field (masked visually)
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surface,
+                                        shape = RoundedCornerShape(5.dp),
+                                        border = BorderStroke(1.dp, studioColors.cardBorder),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(28.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(horizontal = 7.dp),
+                                            contentAlignment = Alignment.CenterStart
+                                        ) {
+                                            if (byokKeyInput.isEmpty()) {
+                                                Text(
+                                                    text = if (copilotState.hasByokKey) {
+                                                        "Saved: ${copilotState.byokMaskedKey} (enter to replace)"
+                                                    } else {
+                                                        "Paste optional API key (stored locally only)"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            BasicTextField(
+                                                value = byokKeyInput,
+                                                onValueChange = { byokKeyInput = it },
+                                                singleLine = true,
+                                                visualTransformation = PasswordVisualTransformation(),
+                                                textStyle = MaterialTheme.typography.labelSmall.copy(
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 10.sp
+                                                ),
+                                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("ai_copilot_byok_key_input")
+                                            )
+                                        }
+                                    }
+
+                                    // Model name field
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surface,
+                                        shape = RoundedCornerShape(5.dp),
+                                        border = BorderStroke(1.dp, studioColors.cardBorder),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(26.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(horizontal = 7.dp),
+                                            contentAlignment = Alignment.CenterStart
+                                        ) {
+                                            if (byokModelInput.isEmpty()) {
+                                                Text(
+                                                    text = "Model (e.g. gemini-2.5-flash / gpt-4o-mini)",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                            BasicTextField(
+                                                value = byokModelInput,
+                                                onValueChange = { byokModelInput = it },
+                                                singleLine = true,
+                                                textStyle = MaterialTheme.typography.labelSmall.copy(
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 9.sp
+                                                ),
+                                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                    }
+
+                                    if (byokProviderInput == "openai_compat") {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.surface,
+                                            shape = RoundedCornerShape(5.dp),
+                                            border = BorderStroke(1.dp, studioColors.cardBorder),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(26.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .padding(horizontal = 7.dp),
+                                                contentAlignment = Alignment.CenterStart
+                                            ) {
+                                                if (byokEndpointInput.isEmpty()) {
+                                                    Text(
+                                                        text = "HTTPS Endpoint (default api.openai.com/v1/chat/completions)",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                BasicTextField(
+                                                    value = byokEndpointInput,
+                                                    onValueChange = { byokEndpointInput = it },
+                                                    singleLine = true,
+                                                    textStyle = MaterialTheme.typography.labelSmall.copy(
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 9.sp
+                                                    ),
+                                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Surface(
+                                            color = studioColors.liveEmerald.copy(alpha = 0.20f),
+                                            shape = RoundedCornerShape(5.dp),
+                                            border = BorderStroke(1.dp, studioColors.liveEmerald),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .clickable {
+                                                    onSaveByokConfig(
+                                                        byokProviderInput,
+                                                        byokKeyInput,
+                                                        byokModelInput,
+                                                        byokEndpointInput
+                                                    )
+                                                    byokKeyInput = ""
+                                                }
+                                                .testTag("ai_copilot_byok_save_button")
+                                        ) {
+                                            Text(
+                                                text = "Save Key",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                ),
+                                                color = studioColors.liveEmerald,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
+
+                                        if (copilotState.hasByokKey) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.surface,
+                                                shape = RoundedCornerShape(5.dp),
+                                                border = BorderStroke(1.dp, studioColors.cardBorder),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .clickable {
+                                                        byokKeyInput = ""
+                                                        onClearByokConfig()
+                                                    }
+                                                    .testTag("ai_copilot_byok_clear_button")
+                                            ) {
+                                                Text(
+                                                    text = "Clear Key",
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 9.sp
+                                                    ),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    copilotState.cloudReplyError?.let { err ->
+                                        Text(
+                                            text = err,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
+                                            color = studioColors.bypassAmber,
+                                            maxLines = 2
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // 4. Expandable Local AI Chat Panel
@@ -635,6 +1005,8 @@ fun MixerAiCopilotOverlay(
                             messages = copilotState.chatHistory,
                             aiFullAccessEnabled = copilotState.aiFullAccessEnabled,
                             compactHeight = isShortLandscape,
+                            isCloudLoading = copilotState.isCloudReplyLoading,
+                            cloudNotice = copilotState.cloudReplyError,
                             onApplyPlan = onApplyPlan,
                             onSendChatMessage = onSendChatMessage
                         )
@@ -650,6 +1022,8 @@ private fun CopilotChatSection(
     messages: List<MixerAiChatMessage>,
     aiFullAccessEnabled: Boolean,
     compactHeight: Boolean,
+    isCloudLoading: Boolean = false,
+    cloudNotice: String? = null,
     onApplyPlan: (RemixSuggestionPlan) -> Unit,
     onSendChatMessage: (String) -> Unit
 ) {
@@ -794,6 +1168,28 @@ private fun CopilotChatSection(
                     }
                 }
             }
+        }
+
+        if (isCloudLoading) {
+            Text(
+                text = "Cloud BYOK thinking...",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 8.sp
+                ),
+                color = MaterialTheme.colorScheme.primary
+            )
+        } else if (!cloudNotice.isNullOrBlank()) {
+            Text(
+                text = cloudNotice,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 8.sp
+                ),
+                color = studioColors.bypassAmber,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
 
         // Chat Input + Send Button

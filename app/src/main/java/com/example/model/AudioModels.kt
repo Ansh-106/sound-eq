@@ -1223,7 +1223,12 @@ data class StudioEqUiState(
     val learnedTasteSampleCount: Int = 0,
     val learnedTasteDeviceLabel: String = "Phone Internal Speaker",
     val estimatedRamMb: Float = 0f,
-    val snackbarMessage: String? = null
+    val snackbarMessage: String? = null,
+    val byokProviderId: String = "gemini",
+    val byokMaskedKey: String = "",
+    val byokModelName: String = "gemini-2.5-flash",
+    val byokEndpointUrl: String = "",
+    val hasByokApiKey: Boolean = false
 ) {
     val isDolbySynergyActive: Boolean
         get() = dolbyAtmosSynergyAuto

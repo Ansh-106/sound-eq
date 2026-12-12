@@ -518,6 +518,10 @@ fun StudioEqAppShell(
                     onApplyCopilotQuickAction = activeMixerViewModel::applyCopilotQuickAction,
                     onApplyCopilotPlan = { plan -> activeMixerViewModel.applyCopilotPlan(plan) },
                     onSendCopilotChatMessage = activeMixerViewModel::sendCopilotChatMessage,
+                    onCalibrateAiWeights = activeMixerViewModel::calibrateCopilotWeights,
+                    onResetAiWeights = activeMixerViewModel::resetCopilotWeights,
+                    onSaveByokConfig = activeMixerViewModel::saveByokCloudAiConfig,
+                    onClearByokConfig = activeMixerViewModel::clearByokCloudAiConfig,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -1054,6 +1058,8 @@ fun StudioEqAppShell(
                                 onToggleAiSoundSeparationStrength = viewModel::setAiSoundSeparationStrengthEnabled,
                                 onToggleAiPresets = viewModel::setSectionAiPresets,
                                 onUnlockAllAiOverrides = viewModel::unlockDspManualOverrides,
+                                onSaveByokConfig = viewModel::saveByokCloudAiConfig,
+                                onClearByokConfig = viewModel::clearByokCloudAiConfig,
                                 isLandscape = isLandscape
                             )
                         }

@@ -159,7 +159,11 @@ fun SongMixerBetaScreen(
     onToggleCopilotChat: (() -> Unit)? = null,
     onApplyCopilotQuickAction: ((RemixQuickAction) -> Unit)? = null,
     onApplyCopilotPlan: ((RemixSuggestionPlan) -> Unit)? = null,
-    onSendCopilotChatMessage: ((String) -> Unit)? = null
+    onSendCopilotChatMessage: ((String) -> Unit)? = null,
+    onCalibrateAiWeights: (() -> Unit)? = null,
+    onResetAiWeights: (() -> Unit)? = null,
+    onSaveByokConfig: ((String, String, String, String) -> Unit)? = null,
+    onClearByokConfig: (() -> Unit)? = null
 ) {
     // Preserve hybrid mode, deck mode & curve toggles across configuration changes via rememberSaveable
     var savedHybridModeId by rememberSaveable { mutableStateOf(state.mode.id) }
@@ -515,6 +519,18 @@ fun SongMixerBetaScreen(
             val handleSendChat: (String) -> Unit = onSendCopilotChatMessage ?: { prompt ->
                 SongMixerBetaViewModel.activeInstance?.sendCopilotChatMessage(prompt)
             }
+            val handleCalibrateWeights: () -> Unit = onCalibrateAiWeights ?: {
+                SongMixerBetaViewModel.activeInstance?.calibrateCopilotWeights()
+            }
+            val handleResetWeights: () -> Unit = onResetAiWeights ?: {
+                SongMixerBetaViewModel.activeInstance?.resetCopilotWeights()
+            }
+            val handleSaveByok: (String, String, String, String) -> Unit = onSaveByokConfig ?: { p, k, m, e ->
+                SongMixerBetaViewModel.activeInstance?.saveByokCloudAiConfig(p, k, m, e)
+            }
+            val handleClearByok: () -> Unit = onClearByokConfig ?: {
+                SongMixerBetaViewModel.activeInstance?.clearByokCloudAiConfig()
+            }
 
             val screenMaxWidth = maxWidth
             val screenMaxHeight = maxHeight
@@ -530,6 +546,10 @@ fun SongMixerBetaScreen(
                     onApplyQuickAction = handleApplyQuick,
                     onApplyPlan = handleApplyPlan,
                     onSendChatMessage = handleSendChat,
+                    onCalibrateWeights = handleCalibrateWeights,
+                    onResetWeights = handleResetWeights,
+                    onSaveByokConfig = handleSaveByok,
+                    onClearByokConfig = handleClearByok,
                     modifier = Modifier.fillMaxSize()
                 )
             }

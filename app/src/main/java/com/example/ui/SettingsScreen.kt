@@ -75,6 +75,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
@@ -113,6 +114,8 @@ fun SettingsScreen(
     onToggleAiSoundSeparationStrength: (Boolean) -> Unit = {},
     onToggleAiPresets: (Boolean) -> Unit = {},
     onUnlockAllAiOverrides: () -> Unit = {},
+    onSaveByokConfig: (providerId: String, apiKey: String, modelName: String, endpointUrl: String) -> Unit = { _, _, _, _ -> },
+    onClearByokConfig: () -> Unit = {},
     isLandscape: Boolean = false,
     modifier: Modifier = Modifier
 ) {
@@ -1159,6 +1162,183 @@ fun SettingsScreen(
         }
     }
 
+    fun LazyListScope.byokCloudAiCardItem() {
+        item(key = "byok_cloud_ai_card") {
+            var providerInput by rememberSaveable(state.byokProviderId) {
+                mutableStateOf(state.byokProviderId)
+            }
+            var apiKeyInput by rememberSaveable { mutableStateOf("") }
+            var modelInput by rememberSaveable(state.byokModelName) {
+                mutableStateOf(state.byokModelName)
+            }
+            var endpointInput by rememberSaveable(state.byokEndpointUrl) {
+                mutableStateOf(state.byokEndpointUrl)
+            }
+
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 680.dp)
+                    .testTag("byok_cloud_ai_settings_card"),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "CLOUD AI DJ BRAIN (OPTIONAL BYOK)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Local 100T AI works 100% offline. Optionally add your own Gemini or OpenAI-compatible key.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = "Optional Cloud AI DJ Brain",
+                            tint = if (state.hasByokApiKey) studioColors.liveEmerald else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (state.hasByokApiKey) {
+                                "Active Brain: Cloud BYOK (${state.byokModelName}) • Key ${state.byokMaskedKey}"
+                            } else {
+                                "Active Brain: Local 100T Manifold (100% Offline • No Key Required)"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (state.hasByokApiKey) studioColors.liveEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = providerInput == "gemini",
+                            onClick = {
+                                providerInput = "gemini"
+                                modelInput = "gemini-2.5-flash"
+                            },
+                            label = { Text("Gemini") },
+                            modifier = Modifier.testTag("settings_byok_provider_gemini")
+                        )
+                        FilterChip(
+                            selected = providerInput == "openai_compat",
+                            onClick = {
+                                providerInput = "openai_compat"
+                                modelInput = "gpt-4o-mini"
+                            },
+                            label = { Text("OpenAI-Compat") },
+                            modifier = Modifier.testTag("settings_byok_provider_openai")
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = apiKeyInput,
+                        onValueChange = { apiKeyInput = it },
+                        label = {
+                            Text(
+                                if (state.hasByokApiKey) {
+                                    "Replace API Key (saved: ${state.byokMaskedKey})"
+                                } else {
+                                    "Optional API Key (stored privately on device)"
+                                }
+                            )
+                        },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_byok_api_key_input")
+                    )
+
+                    OutlinedTextField(
+                        value = modelInput,
+                        onValueChange = { modelInput = it },
+                        label = { Text("Model ID (e.g. gemini-2.5-flash or gpt-4o-mini)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_byok_model_input")
+                    )
+
+                    if (providerInput == "openai_compat") {
+                        OutlinedTextField(
+                            value = endpointInput,
+                            onValueChange = { endpointInput = it },
+                            label = { Text("Custom HTTPS Chat Completions URL (optional)") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_byok_endpoint_input")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                onSaveByokConfig(
+                                    providerInput,
+                                    apiKeyInput,
+                                    modelInput,
+                                    endpointInput
+                                )
+                                apiKeyInput = ""
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("settings_byok_save_button")
+                        ) {
+                            Text("Save Key", style = MaterialTheme.typography.labelLarge)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                apiKeyInput = ""
+                                onClearByokConfig()
+                            },
+                            enabled = state.hasByokApiKey,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(0.5.dp, studioColors.cardBorder),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("settings_byok_clear_button")
+                        ) {
+                            Text("Clear Key", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun LazyListScope.batteryOptimizationCardItem() {
         // 4. Single Deduplicated OEM Battery Optimization Whitelist Component
         item(key = "battery_optimization_whitelist") {
@@ -1186,6 +1366,7 @@ fun SettingsScreen(
             ) {
                 aiAccessCardItem()
                 proAudioSettingsItem()
+                byokCloudAiCardItem()
             }
             LazyColumn(
                 modifier = Modifier
@@ -1210,6 +1391,7 @@ fun SettingsScreen(
         ) {
             aiAccessCardItem()
             proAudioSettingsItem()
+            byokCloudAiCardItem()
             perAppProfilesCardItem()
             diagnosticsCardItem()
             permissionsCardItem()

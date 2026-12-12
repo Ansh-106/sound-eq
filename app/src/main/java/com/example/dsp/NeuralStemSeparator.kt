@@ -152,9 +152,43 @@ class NeuralStemSeparator(private val context: Context) {
 
     fun getModelFile(): File = File(getModelDirectory(), MODEL_FILE_NAME)
 
+    fun getMdxModelFile(): File {
+        val dir = getModelDirectory()
+        val primaryMdx = File(dir, MDX_MODEL_FILE_NAME)
+        if (primaryMdx.exists() && primaryMdx.isFile && primaryMdx.length() >= MIN_VALID_MODEL_BYTES) {
+            return primaryMdx
+        }
+        val legacyMdx = File(dir, MDX_LEGACY_KIM_FILE_NAME)
+        if (legacyMdx.exists() && legacyMdx.isFile && legacyMdx.length() >= MIN_VALID_MODEL_BYTES) {
+            return legacyMdx
+        }
+        return primaryMdx
+    }
+
+    fun getRecommendedModelTier(): StemModelTier {
+        val (availBytes, lowMem) = getMemoryAvailability()
+        return selectRecommendedModelTier(availBytes, lowMem)
+    }
+
+    fun getActiveModelFile(): File {
+        val tier = getRecommendedModelTier()
+        if (tier == StemModelTier.MDX_NET_HQ) {
+            val mdx = getMdxModelFile()
+            if (mdx.exists() && mdx.isFile && mdx.length() >= MIN_VALID_MODEL_BYTES && hasValidOnnxHeader(mdx)) {
+                return mdx
+            }
+        }
+        return getModelFile()
+    }
+
+    fun isMdxModelDownloaded(): Boolean {
+        val f = getMdxModelFile()
+        return f.exists() && f.isFile && f.length() >= MIN_VALID_MODEL_BYTES
+    }
+
     fun isModelDownloaded(): Boolean {
         val f = getModelFile()
-        return f.exists() && f.isFile && f.length() >= MIN_VALID_MODEL_BYTES
+        return (f.exists() && f.isFile && f.length() >= MIN_VALID_MODEL_BYTES) || isMdxModelDownloaded()
     }
 
     fun hasActiveNativeSession(): Boolean = synchronized(sessionLock) {
@@ -211,7 +245,7 @@ class NeuralStemSeparator(private val context: Context) {
      */
     suspend fun prewarmSession(): Boolean = withContext(Dispatchers.IO) {
         if (!isModelDownloaded() || !hasSufficientRamForNeuralStems()) return@withContext false
-        val modelFile = getModelFile()
+        val modelFile = getActiveModelFile()
         if (!hasValidOnnxHeader(modelFile)) return@withContext false
         return@withContext try {
             ensureSessionLocked(modelFile)
@@ -333,109 +367,157 @@ class NeuralStemSeparator(private val context: Context) {
         onProgress: (Float) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         val dir = getModelDirectory()
-        // Automatically reclaim disk space from retired larger models if present
+        // Reclaim disk space only from retired quantized models
         for (legacyName in LEGACY_MODEL_FILE_NAMES) {
             val legacyModel = File(dir, legacyName)
             if (legacyModel.exists()) {
                 runCatching { legacyModel.delete() }
             }
         }
-        val dest = getModelFile()
-        if (isModelDownloaded() && hasValidOnnxHeader(dest)) {
+        val recommendedTier = getRecommendedModelTier()
+        if (recommendedTier == StemModelTier.MDX_NET_HQ && isMdxModelDownloaded()) {
+            val mdxExisting = getMdxModelFile()
+            if (hasValidOnnxHeader(mdxExisting)) {
+                onProgress(1f)
+                return@withContext Result.success(mdxExisting)
+            }
+        }
+        val spleeterDest = getModelFile()
+        if (recommendedTier == StemModelTier.SPLEETER_LITE &&
+            spleeterDest.exists() && spleeterDest.isFile &&
+            spleeterDest.length() >= MIN_VALID_MODEL_BYTES &&
+            hasValidOnnxHeader(spleeterDest)
+        ) {
             onProgress(1f)
-            return@withContext Result.success(dest)
+            return@withContext Result.success(spleeterDest)
         }
         if (!YouTubeAudioSearchClient.isNetworkAvailable(appContext)) {
+            val active = getActiveModelFile()
+            if (active.exists() && active.length() >= MIN_VALID_MODEL_BYTES && hasValidOnnxHeader(active)) {
+                onProgress(1f)
+                return@withContext Result.success(active)
+            }
             return@withContext Result.failure(IllegalStateException("Offline: internet required to download AI stem model"))
         }
 
         if (!dir.exists()) dir.mkdirs()
 
-        val urls = listOf(PRIMARY_MODEL_URL, MIRROR_MODEL_URL, SECONDARY_MIRROR_MODEL_URL)
+        val downloadTargets: List<Pair<File, List<String>>> = if (recommendedTier == StemModelTier.MDX_NET_HQ) {
+            listOf(
+                File(dir, MDX_MODEL_FILE_NAME) to listOf(MDX_PRIMARY_MODEL_URL, MDX_MIRROR_MODEL_URL),
+                spleeterDest to listOf(PRIMARY_MODEL_URL, MIRROR_MODEL_URL, SECONDARY_MIRROR_MODEL_URL)
+            )
+        } else {
+            listOf(
+                spleeterDest to listOf(PRIMARY_MODEL_URL, MIRROR_MODEL_URL, SECONDARY_MIRROR_MODEL_URL)
+            )
+        }
+
         var lastError: Throwable? = null
-        for (candidateUrl in urls) {
-            currentCoroutineContext().ensureActive()
-            val safeUrl = YouTubeAudioSearchClient.validateSafeHttpsUrl(candidateUrl) ?: continue
-            val tmpFile = File(dir, "$MODEL_FILE_NAME.tmp.${System.nanoTime()}")
-            try {
-                val request = Request.Builder()
-                    .url(safeUrl)
-                    .get()
-                    .header("Accept", "application/octet-stream, */*")
-                    .header("User-Agent", MODEL_DOWNLOAD_USER_AGENT)
-                    .build()
+        for ((dest, urls) in downloadTargets) {
+            if (dest.exists() && dest.isFile && dest.length() >= MIN_VALID_MODEL_BYTES && hasValidOnnxHeader(dest)) {
+                onProgress(1f)
+                return@withContext Result.success(dest)
+            }
+            for (candidateUrl in urls) {
+                currentCoroutineContext().ensureActive()
+                val safeUrl = YouTubeAudioSearchClient.validateSafeHttpsUrl(candidateUrl) ?: continue
+                val tmpFile = File(dir, "${dest.name}.tmp.${System.nanoTime()}")
+                try {
+                    val request = Request.Builder()
+                        .url(safeUrl)
+                        .get()
+                        .header("Accept", "application/octet-stream, */*")
+                        .header("User-Agent", MODEL_DOWNLOAD_USER_AGENT)
+                        .build()
 
-                getOrCreateModelHttpClient().newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        throw IllegalStateException("HTTP ${response.code} downloading AI stem model")
-                    }
-                    val body = response.body ?: throw IllegalStateException("Empty AI stem model body")
-                    val contentLength = body.contentLength()
-                    if (contentLength > MAX_VALID_MODEL_BYTES) {
-                        throw IllegalStateException("AI model exceeds size cap ($contentLength bytes)")
-                    }
-                    val contentType = response.header("Content-Type")?.lowercase(Locale.US).orEmpty()
-                    if (contentType.contains("text/html")) {
-                        throw IllegalStateException("Unexpected HTML response while downloading AI model")
-                    }
+                    getOrCreateModelHttpClient().newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            throw IllegalStateException("HTTP ${response.code} downloading AI stem model")
+                        }
+                        val body = response.body ?: throw IllegalStateException("Empty AI stem model body")
+                        val contentLength = body.contentLength()
+                        if (contentLength > MAX_VALID_MODEL_BYTES) {
+                            throw IllegalStateException("AI model exceeds size cap ($contentLength bytes)")
+                        }
+                        val contentType = response.header("Content-Type")?.lowercase(Locale.US).orEmpty()
+                        if (contentType.contains("text/html")) {
+                            throw IllegalStateException("Unexpected HTML response while downloading AI model")
+                        }
 
-                    var totalRead = 0L
-                    var lastReportedPct = -1
-                    val buf = ByteArray(16 * 1024)
-                    val digest = MessageDigest.getInstance("SHA-256")
+                        var totalRead = 0L
+                        var lastReportedPct = -1
+                        val buf = ByteArray(16 * 1024)
+                        val digest = MessageDigest.getInstance("SHA-256")
 
-                    BufferedInputStream(body.byteStream(), 32 * 1024).use { input ->
-                        BufferedOutputStream(FileOutputStream(tmpFile), 32 * 1024).use { output ->
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val read = input.read(buf)
-                                if (read <= 0) break
-                                totalRead += read
-                                if (totalRead > MAX_VALID_MODEL_BYTES) {
-                                    throw IllegalStateException("Downloaded AI model exceeded safety cap")
-                                }
-                                digest.update(buf, 0, read)
-                                output.write(buf, 0, read)
-                                if (contentLength > 0L) {
-                                    val frac = (totalRead.toFloat() / contentLength.toFloat()).coerceIn(0f, 1f)
-                                    val pct = (frac * 100f).toInt()
-                                    if (pct != lastReportedPct) {
-                                        lastReportedPct = pct
-                                        onProgress(frac)
+                        BufferedInputStream(body.byteStream(), 32 * 1024).use { input ->
+                            BufferedOutputStream(FileOutputStream(tmpFile), 32 * 1024).use { output ->
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    totalRead += read
+                                    if (totalRead > MAX_VALID_MODEL_BYTES) {
+                                        throw IllegalStateException("Downloaded AI model exceeded safety cap")
+                                    }
+                                    digest.update(buf, 0, read)
+                                    output.write(buf, 0, read)
+                                    if (contentLength > 0L) {
+                                        val frac = (totalRead.toFloat() / contentLength.toFloat()).coerceIn(0f, 1f)
+                                        val pct = (frac * 100f).toInt()
+                                        if (pct != lastReportedPct) {
+                                            lastReportedPct = pct
+                                            onProgress(frac)
+                                        }
                                     }
                                 }
+                                output.flush()
                             }
-                            output.flush()
+                        }
+
+                        if (totalRead < MIN_VALID_MODEL_BYTES) {
+                            throw IllegalStateException("Downloaded AI model too small ($totalRead bytes)")
+                        }
+                        if (!hasValidOnnxHeader(tmpFile)) {
+                            throw IllegalStateException("Downloaded file is not a valid ONNX binary model")
+                        }
+                        val shaHex = digest.digest().joinToString("") { "%02x".format(it) }
+                        if (shaHex.length != 64) {
+                            throw IllegalStateException("Invalid SHA-256 checksum computation")
                         }
                     }
 
-                    if (totalRead < MIN_VALID_MODEL_BYTES) {
-                        throw IllegalStateException("Downloaded AI model too small ($totalRead bytes)")
+                    if (dest.exists()) {
+                        dest.delete()
                     }
-                    if (!hasValidOnnxHeader(tmpFile)) {
-                        throw IllegalStateException("Downloaded file is not a valid ONNX binary model")
+                    if (!tmpFile.renameTo(dest)) {
+                        tmpFile.copyTo(dest, overwrite = true)
+                        tmpFile.delete()
                     }
-                    val shaHex = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (shaHex.length != 64) {
-                        throw IllegalStateException("Invalid SHA-256 checksum computation")
+                    // Verify downloaded ONNX tensor shape compatibility before accepting MDX tier
+                    if (dest.name == MDX_MODEL_FILE_NAME) {
+                        val compatible = runCatching {
+                            ensureSessionLocked(dest)
+                            true
+                        }.getOrElse {
+                            closeOrtObjectsLocked()
+                            runCatching { dest.delete() }
+                            false
+                        }
+                        if (!compatible) {
+                            lastError = IllegalStateException("MDX ONNX tensor geometry unsupported — falling back")
+                            continue
+                        }
                     }
+                    onProgress(1f)
+                    return@withContext Result.success(dest)
+                } catch (ce: CancellationException) {
+                    runCatching { tmpFile.delete() }
+                    throw ce
+                } catch (t: Throwable) {
+                    runCatching { tmpFile.delete() }
+                    lastError = t
                 }
-
-                if (dest.exists()) {
-                    dest.delete()
-                }
-                if (!tmpFile.renameTo(dest)) {
-                    tmpFile.copyTo(dest, overwrite = true)
-                    tmpFile.delete()
-                }
-                onProgress(1f)
-                return@withContext Result.success(dest)
-            } catch (ce: CancellationException) {
-                runCatching { tmpFile.delete() }
-                throw ce
-            } catch (t: Throwable) {
-                runCatching { tmpFile.delete() }
-                lastError = t
             }
         }
         Result.failure(lastError ?: IllegalStateException("Failed to download AI stem model"))
@@ -465,7 +547,7 @@ class NeuralStemSeparator(private val context: Context) {
         if (!sourcePcmFile.exists() || !sourcePcmFile.isFile || totalFrames <= 0) {
             return@withContext Result.failure(IllegalArgumentException("Source deck PCM file is missing or empty"))
         }
-        val modelFile = getModelFile()
+        val modelFile = getActiveModelFile()
         if (!testSkipModelValidation && (!modelFile.exists() || modelFile.length() < MIN_VALID_MODEL_BYTES)) {
             return@withContext Result.failure(IllegalStateException("Neural AI model not downloaded"))
         }
@@ -1106,17 +1188,30 @@ class NeuralStemSeparator(private val context: Context) {
                                         val rawRRe = 0.5f * (zik + zic)
                                         val rawRIm = 0.5f * (zrc - zrk)
 
-                                        var mL = temporalRefineVocalMask(prevL[k], curL[k], nextL[k])
-                                        var mR = temporalRefineVocalMask(prevR[k], curR[k], nextR[k])
+                                        val kPrev = (k - 1).coerceAtLeast(1)
+                                        val kNext = (k + 1).coerceAtMost(dimF - 1)
+                                        var mL = computeTemporalFrequencyWienerResidualMask(
+                                            prevM = prevL[k],
+                                            curM = curL[k],
+                                            nextM = nextL[k],
+                                            leftBinM = curL[kPrev],
+                                            rightBinM = curL[kNext]
+                                        )
+                                        var mR = computeTemporalFrequencyWienerResidualMask(
+                                            prevM = prevR[k],
+                                            curM = curR[k],
+                                            nextM = nextR[k],
+                                            leftBinM = curR[kPrev],
+                                            rightBinM = curR[kNext]
+                                        )
 
                                         if (k < VOCAL_LOW_CUT_BINS) {
                                             val lowTaper = vocalLowCutTaper[k]
                                             mL *= lowTaper
                                             mR *= lowTaper
-                                        } else if (mL < 0.58f || mR < 0.58f) {
-                                            // Complex Mid-Side stereo coherence gate: attenuates wide-panned
-                                            // stereo synths/guitars/reverb on uncertain vocal bins while
-                                            // preserving confident center & stereo vocal doubles untouched.
+                                        } else if (mL < 0.52f || mR < 0.52f) {
+                                            // Gentle Mid-Side stereo coherence gate: keeps wide vocal reverb &
+                                            // double-tracks natural (floor 0.42) while curbing wide synth bleed.
                                             val midRe = rawLRe + rawRRe
                                             val midIm = rawLIm + rawRIm
                                             val sideRe = rawLRe - rawRRe
@@ -1125,17 +1220,15 @@ class NeuralStemSeparator(private val context: Context) {
                                             val totalE = midE + sideRe * sideRe + sideIm * sideIm
                                             if (totalE > 1e-12f) {
                                                 val centerRatio = midE / totalE
-                                                if (centerRatio < 0.30f) {
-                                                    val gate = 0.22f + 0.78f * (centerRatio * (1.0f / 0.30f))
-                                                    if (mL < 0.58f) mL *= gate
-                                                    if (mR < 0.58f) mR *= gate
+                                                if (centerRatio < 0.24f) {
+                                                    val gate = 0.42f + 0.58f * (centerRatio * (1.0f / 0.24f))
+                                                    if (mL < 0.52f) mL *= gate
+                                                    if (mR < 0.52f) mR *= gate
                                                 }
                                             }
                                         }
 
-                                        // Gentle vocal-band (250 Hz - 4.5 kHz) Wiener soft-mask refinement:
-                                        // suppresses residual lead vocal bleed out of `inst = mix - voc`
-                                        // when vocals dominate the bin, while keeping full natural bandwidth.
+                                        // Smooth vocal-band (250 Hz - 4.5 kHz) Wiener soft-mask refinement
                                         if (k in VOCAL_WIENER_MIN_BIN..VOCAL_WIENER_MAX_BIN) {
                                             mL = refineVocalBandWienerMask(mL)
                                             mR = refineVocalBandWienerMask(mR)
@@ -1157,16 +1250,14 @@ class NeuralStemSeparator(private val context: Context) {
                                         k++
                                     }
 
-                                    // Center-gated raised-cosine vocal air extension (12 kHz -> 16 kHz):
-                                    // preserves vocal sibilance & breath while keeping stereo hi-hats/cymbals
-                                    // strictly in DRM/HRM.
+                                    // Center-gated raised-cosine vocal air extension (up to ~16.9 kHz)
                                     val anchorInv = 1.0f / (dimF - anchorStart).coerceAtLeast(1).toFloat()
                                     anchorL *= anchorInv
                                     anchorR *= anchorInv
                                     val hfEnd = min(nFft / 2, dimF + SPLEETER_HF_TAPER_BINS)
-                                    if (anchorL > 0.20f || anchorR > 0.20f) {
-                                        val effAnchorL = if (anchorL > 0.20f) anchorL else 0f
-                                        val effAnchorR = if (anchorR > 0.20f) anchorR else 0f
+                                    if (anchorL > 0.10f || anchorR > 0.10f) {
+                                        val effAnchorL = if (anchorL > 0.10f) anchorL else 0f
+                                        val effAnchorR = if (anchorR > 0.10f) anchorR else 0f
                                         k = dimF
                                         while (k < hfEnd) {
                                             val taper = hfAirTaper[k - dimF]
@@ -1186,7 +1277,7 @@ class NeuralStemSeparator(private val context: Context) {
                                             val midE = midRe * midRe + midIm * midIm
                                             val totalE = midE + sideRe * sideRe + sideIm * sideIm
                                             val centerGate = if (totalE > 1e-12f) {
-                                                0.25f + 0.75f * (midE / totalE)
+                                                0.40f + 0.60f * (midE / totalE)
                                             } else {
                                                 1.0f
                                             }
@@ -1380,13 +1471,27 @@ class NeuralStemSeparator(private val context: Context) {
                                         val rawRRe = 0.5f * (zik + zic)
                                         val rawRIm = 0.5f * (zrc - zrk)
 
-                                        var mL = temporalRefineVocalMask(prevL[k], curL[k], nextL[k])
-                                        var mR = temporalRefineVocalMask(prevR[k], curR[k], nextR[k])
+                                        val kPrev = (k - 1).coerceAtLeast(1)
+                                        val kNext = (k + 1).coerceAtMost(dimF - 1)
+                                        var mL = computeTemporalFrequencyWienerResidualMask(
+                                            prevM = prevL[k],
+                                            curM = curL[k],
+                                            nextM = nextL[k],
+                                            leftBinM = curL[kPrev],
+                                            rightBinM = curL[kNext]
+                                        )
+                                        var mR = computeTemporalFrequencyWienerResidualMask(
+                                            prevM = prevR[k],
+                                            curM = curR[k],
+                                            nextM = nextR[k],
+                                            leftBinM = curR[kPrev],
+                                            rightBinM = curR[kNext]
+                                        )
                                         if (k < VOCAL_LOW_CUT_BINS) {
                                             val lowTaper = vocalLowCutTaper[k]
                                             mL *= lowTaper
                                             mR *= lowTaper
-                                        } else if (mL < 0.58f || mR < 0.58f) {
+                                        } else if (mL < 0.52f || mR < 0.52f) {
                                             val midRe = rawLRe + rawRRe
                                             val midIm = rawLIm + rawRIm
                                             val sideRe = rawLRe - rawRRe
@@ -1395,10 +1500,10 @@ class NeuralStemSeparator(private val context: Context) {
                                             val totalE = midE + sideRe * sideRe + sideIm * sideIm
                                             if (totalE > 1e-12f) {
                                                 val centerRatio = midE / totalE
-                                                if (centerRatio < 0.30f) {
-                                                    val gate = 0.22f + 0.78f * (centerRatio * (1.0f / 0.30f))
-                                                    if (mL < 0.58f) mL *= gate
-                                                    if (mR < 0.58f) mR *= gate
+                                                if (centerRatio < 0.24f) {
+                                                    val gate = 0.42f + 0.58f * (centerRatio * (1.0f / 0.24f))
+                                                    if (mL < 0.52f) mL *= gate
+                                                    if (mR < 0.52f) mR *= gate
                                                 }
                                             }
                                         }
@@ -1436,9 +1541,23 @@ class NeuralStemSeparator(private val context: Context) {
                                             var mL = 0f
                                             var mR = 0f
                                             if (k < dimF) {
-                                                mL = temporalRefineVocalMask(prevL[k], curL[k], nextL[k])
-                                                mR = temporalRefineVocalMask(prevR[k], curR[k], nextR[k])
-                                                if (mL < 0.58f || mR < 0.58f) {
+                                                val hkPrev = (k - 1).coerceAtLeast(1)
+                                                val hkNext = (k + 1).coerceAtMost(dimF - 1)
+                                                mL = computeTemporalFrequencyWienerResidualMask(
+                                                    prevM = prevL[k],
+                                                    curM = curL[k],
+                                                    nextM = nextL[k],
+                                                    leftBinM = curL[hkPrev],
+                                                    rightBinM = curL[hkNext]
+                                                )
+                                                mR = computeTemporalFrequencyWienerResidualMask(
+                                                    prevM = prevR[k],
+                                                    curM = curR[k],
+                                                    nextM = nextR[k],
+                                                    leftBinM = curR[hkPrev],
+                                                    rightBinM = curR[hkNext]
+                                                )
+                                                if (mL < 0.52f || mR < 0.52f) {
                                                     val midRe = rawLRe + rawRRe
                                                     val midIm = rawLIm + rawRIm
                                                     val sideRe = rawLRe - rawRRe
@@ -1447,10 +1566,10 @@ class NeuralStemSeparator(private val context: Context) {
                                                     val totalE = midE + sideRe * sideRe + sideIm * sideIm
                                                     if (totalE > 1e-12f) {
                                                         val centerRatio = midE / totalE
-                                                        if (centerRatio < 0.30f) {
-                                                            val gate = 0.22f + 0.78f * (centerRatio * (1.0f / 0.30f))
-                                                            if (mL < 0.58f) mL *= gate
-                                                            if (mR < 0.58f) mR *= gate
+                                                        if (centerRatio < 0.24f) {
+                                                            val gate = 0.42f + 0.58f * (centerRatio * (1.0f / 0.24f))
+                                                            if (mL < 0.52f) mL *= gate
+                                                            if (mR < 0.52f) mR *= gate
                                                         }
                                                     }
                                                 }
@@ -1461,7 +1580,7 @@ class NeuralStemSeparator(private val context: Context) {
                                             } else if (k < hfEnd) {
                                                 val effAnchorL = anchorL * anchorInv
                                                 val effAnchorR = anchorR * anchorInv
-                                                if (effAnchorL > 0.20f || effAnchorR > 0.20f) {
+                                                if (effAnchorL > 0.10f || effAnchorR > 0.10f) {
                                                     val taper = hfAirTaper[k - dimF]
                                                     val midRe = rawLRe + rawRRe
                                                     val midIm = rawLIm + rawRIm
@@ -1470,12 +1589,12 @@ class NeuralStemSeparator(private val context: Context) {
                                                     val midE = midRe * midRe + midIm * midIm
                                                     val totalE = midE + sideRe * sideRe + sideIm * sideIm
                                                     val centerGate = if (totalE > 1e-12f) {
-                                                        0.25f + 0.75f * (midE / totalE)
+                                                        0.40f + 0.60f * (midE / totalE)
                                                     } else {
                                                         1.0f
                                                     }
-                                                    mL = (if (effAnchorL > 0.20f) effAnchorL else 0f) * taper * centerGate
-                                                    mR = (if (effAnchorR > 0.20f) effAnchorR else 0f) * taper * centerGate
+                                                    mL = (if (effAnchorL > 0.10f) effAnchorL else 0f) * taper * centerGate
+                                                    mR = (if (effAnchorR > 0.10f) effAnchorR else 0f) * taper * centerGate
                                                 }
                                             }
                                             val iLRe = rawLRe * (1.0f - mL)
@@ -1569,15 +1688,14 @@ class NeuralStemSeparator(private val context: Context) {
                                             }
                                         }
                                         val pEff = pVal * pBias
-                                        val p3 = pEff * pEff * pEff
-                                        val h3 = hMed * hMed * hMed
-                                        val denom = p3 + h3
-                                        var dm = if (denom > 1e-18f) (p3 / denom).coerceIn(0f, 1f) else 0f
-                                        if (dm < 0.04f) {
-                                            dm = dm * (dm * 25.0f)
-                                        } else if (dm > 0.96f) {
-                                            val rem = 1.0f - dm
-                                            dm = 1.0f - rem * (rem * 25.0f)
+                                        val p2 = pEff * pEff
+                                        val h2 = hMed * hMed
+                                        val denom = p2 + h2 + 1e-12f
+                                        val rawDm = (p2 / denom).coerceIn(0f, 1f)
+                                        val dm = if (pEff <= 1e-7f && hMed <= 1e-7f) {
+                                            0f
+                                        } else {
+                                            rawDm.coerceIn(MIN_SOFT_MASK_FLOOR, 1.0f)
                                         }
                                         hpssMask[b] = dm
                                         b++
@@ -1618,13 +1736,27 @@ class NeuralStemSeparator(private val context: Context) {
                                         val rawRRe = 0.5f * (zik + zic)
                                         val rawRIm = 0.5f * (zrc - zrk)
 
-                                        var mVocL = temporalRefineVocalMask(prevL[k], curL[k], nextL[k])
-                                        var mVocR = temporalRefineVocalMask(prevR[k], curR[k], nextR[k])
+                                        val kPrev = (k - 1).coerceAtLeast(1)
+                                        val kNext = (k + 1).coerceAtMost(dimF - 1)
+                                        var mVocL = computeTemporalFrequencyWienerResidualMask(
+                                            prevM = prevL[k],
+                                            curM = curL[k],
+                                            nextM = nextL[k],
+                                            leftBinM = curL[kPrev],
+                                            rightBinM = curL[kNext]
+                                        )
+                                        var mVocR = computeTemporalFrequencyWienerResidualMask(
+                                            prevM = prevR[k],
+                                            curM = curR[k],
+                                            nextM = nextR[k],
+                                            leftBinM = curR[kPrev],
+                                            rightBinM = curR[kNext]
+                                        )
                                         if (k < VOCAL_LOW_CUT_BINS) {
                                             val lowTaper = vocalLowCutTaper[k]
                                             mVocL *= lowTaper
                                             mVocR *= lowTaper
-                                        } else if (mVocL < 0.58f || mVocR < 0.58f) {
+                                        } else if (mVocL < 0.52f || mVocR < 0.52f) {
                                             val midRe = rawLRe + rawRRe
                                             val midIm = rawLIm + rawRIm
                                             val sideRe = rawLRe - rawRRe
@@ -1633,10 +1765,10 @@ class NeuralStemSeparator(private val context: Context) {
                                             val totalE = midE + sideRe * sideRe + sideIm * sideIm
                                             if (totalE > 1e-12f) {
                                                 val centerRatio = midE / totalE
-                                                if (centerRatio < 0.30f) {
-                                                    val gate = 0.22f + 0.78f * (centerRatio * (1.0f / 0.30f))
-                                                    if (mVocL < 0.58f) mVocL *= gate
-                                                    if (mVocR < 0.58f) mVocR *= gate
+                                                if (centerRatio < 0.24f) {
+                                                    val gate = 0.42f + 0.58f * (centerRatio * (1.0f / 0.24f))
+                                                    if (mVocL < 0.52f) mVocL *= gate
+                                                    if (mVocR < 0.52f) mVocR *= gate
                                                 }
                                             }
                                         }
@@ -1670,8 +1802,8 @@ class NeuralStemSeparator(private val context: Context) {
                                     // High-frequency bins dimF..nFft/2 (12 kHz -> 24 kHz): stereo hi-hat/cymbal sheen
                                     anchorL *= anchorInv
                                     anchorR *= anchorInv
-                                    val effAnchorL = if (anchorL > 0.20f) anchorL else 0f
-                                    val effAnchorR = if (anchorR > 0.20f) anchorR else 0f
+                                    val effAnchorL = if (anchorL > 0.10f) anchorL else 0f
+                                    val effAnchorR = if (anchorR > 0.10f) anchorR else 0f
                                     k = dimF
                                     while (k < nFft / 2) {
                                         val kc = nFft - k
@@ -1694,7 +1826,7 @@ class NeuralStemSeparator(private val context: Context) {
                                             val midE = midRe * midRe + midIm * midIm
                                             val totalE = midE + sideRe * sideRe + sideIm * sideIm
                                             val centerGate = if (totalE > 1e-12f) {
-                                                0.25f + 0.75f * (midE / totalE)
+                                                0.40f + 0.60f * (midE / totalE)
                                             } else {
                                                 1.0f
                                             }
@@ -1903,16 +2035,17 @@ class NeuralStemSeparator(private val context: Context) {
         }
     }
 
-    internal class StftWorkerScratch {
+    internal class StftWorkerScratch(dimF: Int = SPLEETER_DIM_F) {
+        private val safeDimF = dimF.coerceIn(SPLEETER_DIM_F, SPLEETER_HALF_BINS)
         val fft = Radix2Fft4096()
         val fftRe = FloatArray(SPLEETER_N_FFT)
         val fftIm = FloatArray(SPLEETER_N_FFT)
-        val prevRowL = FloatArray(SPLEETER_DIM_F)
-        val prevRowR = FloatArray(SPLEETER_DIM_F)
-        val rowL = FloatArray(SPLEETER_DIM_F)
-        val rowR = FloatArray(SPLEETER_DIM_F)
-        val nextRowL = FloatArray(SPLEETER_DIM_F)
-        val nextRowR = FloatArray(SPLEETER_DIM_F)
+        val prevRowL = FloatArray(safeDimF)
+        val prevRowR = FloatArray(safeDimF)
+        val rowL = FloatArray(safeDimF)
+        val rowR = FloatArray(safeDimF)
+        val nextRowL = FloatArray(safeDimF)
+        val nextRowR = FloatArray(safeDimF)
         // Compact 9-frame x 896-band HPSS ring buffer (31.5 KB/worker) + mask (3.5 KB/worker)
         val hpssRing = Array(HPSS_H_WINDOW) { FloatArray(HPSS_BAND_COUNT) }
         val hpssMask = FloatArray(HPSS_BAND_COUNT)
@@ -1942,7 +2075,7 @@ class NeuralStemSeparator(private val context: Context) {
         val marginSamples = SPLEETER_MARGIN_SAMPLES // 4,096 samples (~85 ms) exact 4x Hann COLA margin
         val stepSamples = (chunkSamples - 2 * marginSamples).coerceAtLeast(hop * 16) // 516,096 (~10.75s)
 
-        val stftWorkers = Array(workerCount.coerceIn(1, 4)) { StftWorkerScratch() }
+        val stftWorkers = Array(workerCount.coerceIn(1, 4)) { StftWorkerScratch(dimF) }
         val hannWindow = FloatArray(nFft).also { win ->
             val twoPiOverN = (2.0 * PI) / nFft.toDouble()
             for (n in 0 until nFft) {
@@ -1978,9 +2111,9 @@ class NeuralStemSeparator(private val context: Context) {
         val outHrmBytes = ByteArray(ioBufSize)
 
         /**
-         * Reads ONNX predicted vocal magnitudes from [src] in 16 KB blocks, computes a leak-proof
-         * Power-3 Studio Wiener Soft Mask `v^3 / (v^3 + max(0, x - v)^3)` with soft floor/ceiling
-         * bleed crushing (-43 dB instrumental bleed in VOC & -43 dB vocal ghosting in DRM/HRM),
+         * Reads ONNX predicted vocal magnitudes from [src] in 16 KB blocks, computes a smooth
+         * Power-2.0 Soft Wiener Mask `v^2 / (v^2 + max(0, x - v)^2 + eps)` with gentle floor
+         * (`0.015f`) so vocals & instruments preserve natural warmth without walkie-talkie pinching,
          * and overwrites [inputDirectBuffer] in-place with zero extra MB-scale allocations.
          */
         fun buildMaskInPlaceFrom(src: FloatBuffer) {
@@ -1995,20 +2128,7 @@ class NeuralStemSeparator(private val context: Context) {
                 outView.get(maskTmpOut, 0, batch)
                 var j = 0
                 while (j < batch) {
-                    val vMag = sanitizeFinite(maskTmpOut[j]).coerceAtLeast(0f)
-                    val xMag = maskTmpIn[j].coerceAtLeast(0f)
-                    val aMag = (xMag - vMag).coerceAtLeast(0f)
-                    val v3 = vMag * vMag * vMag
-                    val a3 = aMag * aMag * aMag
-                    val denom = v3 + a3
-                    var m = if (denom > 1e-18f) (v3 / denom).coerceIn(0f, 1f) else 0f
-                    if (m < 0.035f) {
-                        m = m * (m * (1.0f / 0.035f))
-                    } else if (m > 0.965f) {
-                        val rem = 1.0f - m
-                        m = 1.0f - rem * (rem * (1.0f / 0.035f))
-                    }
-                    maskTmpOut[j] = m
+                    maskTmpOut[j] = computeSoftWienerMask(maskTmpOut[j], maskTmpIn[j])
                     j++
                 }
                 inWriteView.put(maskTmpOut, 0, batch)
@@ -2894,10 +3014,30 @@ class NeuralStemSeparator(private val context: Context) {
         }
     }
 
+    enum class StemModelTier(
+        val id: String,
+        val fileName: String,
+        val label: String,
+        val minAvailRamBytes: Long
+    ) {
+        MDX_NET_HQ("mdx_net_hq", "mdx_vocal_hq.onnx", "MDX-Net HQ", 600L * 1024L * 1024L),
+        SPLEETER_LITE("spleeter_lite", "spleeter_vocals.onnx", "Spleeter Lite", 450L * 1024L * 1024L)
+    }
+
     companion object {
         const val MODEL_DIR_NAME = "ai_models"
         const val MODEL_FILE_NAME = "spleeter_vocals.onnx"
-        val LEGACY_MODEL_FILE_NAMES = listOf("kim_vocal_2.onnx", "spleeter_vocals_int8.onnx")
+        const val MDX_MODEL_FILE_NAME = "mdx_vocal_hq.onnx"
+        const val MDX_LEGACY_KIM_FILE_NAME = "kim_vocal_2.onnx"
+        const val MDX_HQ_MIN_RAM_BYTES = 600L * 1024L * 1024L
+        const val MIN_SOFT_MASK_FLOOR = 0.015f
+        val LEGACY_MODEL_FILE_NAMES = listOf("spleeter_vocals_int8.onnx")
+
+        const val MDX_PRIMARY_MODEL_URL =
+            "https://huggingface.co/csukuangfj/sherpa-onnx-uvr-mdx-net-vocals/resolve/main/mdx_vocal_hq.onnx"
+        const val MDX_MIRROR_MODEL_URL =
+            "https://huggingface.co/csukuangfj/sherpa-onnx-mdx-kim-vocal-2/resolve/main/kim_vocal_2.onnx"
+
         const val PRIMARY_MODEL_URL =
             "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems/resolve/main/vocals.onnx"
         const val MIRROR_MODEL_URL =
@@ -2911,20 +3051,20 @@ class NeuralStemSeparator(private val context: Context) {
         const val MIN_REQUIRED_AVAIL_RAM_BYTES = 450L * 1024L * 1024L // 450 MB free RAM guard
         private const val MODEL_DOWNLOAD_USER_AGENT = "StudioEQ-Android/1.0"
 
-        // Spleeter 2-stems fast mobile neural separation geometry (17 chunks per 3-minute song)
+        // Spleeter 2-stems / full-band MDX spectrogram geometry
         const val SPLEETER_N_FFT = 4096
         const val SPLEETER_HOP_SIZE = 1024
         const val SPLEETER_HALF_BINS = SPLEETER_N_FFT / 2 + 1 // 2049
         const val SPLEETER_DIM_F = 1024
         const val SPLEETER_DIM_T = 512
-        const val SPLEETER_HF_TAPER_BINS = 342 // Smooth 12 kHz -> 16 kHz raised-cosine vocal air rolloff
+        const val SPLEETER_HF_TAPER_BINS = 420 // Smooth 12 kHz -> ~16.9 kHz raised-cosine vocal air preservation
         const val SPLEETER_MARGIN_SAMPLES = 4 * SPLEETER_HOP_SIZE // 4,096 samples (~85 ms)
         const val SPLEETER_CHUNK_SAMPLES = SPLEETER_DIM_T * SPLEETER_HOP_SIZE // 524,288
         const val SPLEETER_STEP_SAMPLES = SPLEETER_CHUNK_SAMPLES - 2 * SPLEETER_MARGIN_SAMPLES // 516,096 (~10.75s)
 
-        // Leak-proof vocal sub-bass cut (0..105 Hz), vocal-band Wiener bleed suppressor (250 Hz..4.5 kHz)
+        // Warm vocal sub-bass cut (0..70 Hz, preserving 80..150 Hz chest warmth), vocal-band Wiener bleed suppressor
         // & 2D STFT HPSS geometry
-        private const val VOCAL_LOW_CUT_BINS = 10 // 0..105 Hz at 11.72 Hz/bin
+        internal const val VOCAL_LOW_CUT_BINS = 7 // 0..70.3 Hz at 11.72 Hz/bin
         internal const val VOCAL_WIENER_MIN_BIN = 21  // ~246 Hz at 48 kHz / 4096 FFT
         internal const val VOCAL_WIENER_MAX_BIN = 384 // ~4.50 kHz at 48 kHz / 4096 FFT
         private const val HPSS_H_RADIUS = 4
@@ -2932,16 +3072,14 @@ class NeuralStemSeparator(private val context: Context) {
         private const val HPSS_FULL_RES_BINS = 512              // 0..6 kHz at 1:1 (11.72 Hz/bin)
         private const val HPSS_BAND_COUNT = 896                 // 512 + 384 (6..24 kHz 4-bin grouped)
 
-        private val vocalLowCutTaper = FloatArray(VOCAL_LOW_CUT_BINS).also { arr ->
-            // Bins 0..4 (0..47 Hz) = 0.0 (100% kick/sub kept out of VOC);
-            // Bins 5..9 (59..105 Hz) = smooth raised-cosine 0.0 -> 1.0 preserving baritone warmth.
+        internal val vocalLowCutTaper = FloatArray(VOCAL_LOW_CUT_BINS).also { arr ->
+            // Bins 0..4 (0..46.9 Hz) = 0.0 (keeps 42 Hz sub-bass/kick strictly out of VOC);
+            // Bins 5..6 (58.6..70.3 Hz) = smooth rolloff preserving 80-150 Hz baritone chest warmth.
             for (k in 0 until VOCAL_LOW_CUT_BINS) {
                 arr[k] = when {
                     k <= 4 -> 0f
-                    else -> {
-                        val frac = (k - 4).toDouble() / (VOCAL_LOW_CUT_BINS - 4).toDouble()
-                        (0.5 * (1.0 - cos(PI * frac))).toFloat()
-                    }
+                    k == 5 -> 0.35f
+                    else -> 0.85f
                 }
             }
         }
@@ -2963,6 +3101,53 @@ class NeuralStemSeparator(private val context: Context) {
 
         private fun sanitizeFinite(v: Float): Float = if (v.isFinite()) v else 0f
 
+        fun selectRecommendedModelTier(availMemBytes: Long, isLowMem: Boolean): StemModelTier {
+            return if (!isLowMem && availMemBytes >= MDX_HQ_MIN_RAM_BYTES) {
+                StemModelTier.MDX_NET_HQ
+            } else {
+                StemModelTier.SPLEETER_LITE
+            }
+        }
+
+        /**
+         * Smooth Power-2.0 Soft Wiener Mask `v^2 / (v^2 + max(0, x - v)^2 + eps)` with a gentle
+         * minimum mask floor (`0.015f`) when signal is active so stems stay leak-proof without
+         * walkie-talkie / metallic Power-3 pinching.
+         */
+        internal fun computeSoftWienerMask(rawVocMag: Float, rawMixMag: Float): Float {
+            val vMag = sanitizeFinite(rawVocMag).coerceAtLeast(0f)
+            val xMag = sanitizeFinite(rawMixMag).coerceAtLeast(0f)
+            if (xMag <= 1e-7f && vMag <= 1e-7f) return 0f
+            val aMag = (xMag - vMag).coerceAtLeast(0f)
+            val v2 = vMag * vMag
+            val a2 = aMag * aMag
+            val denom = v2 + a2 + 1e-12f
+            val wiener = (v2 / denom).coerceIn(0f, 1f)
+            return wiener.coerceIn(MIN_SOFT_MASK_FLOOR, 1.0f)
+        }
+
+        /**
+         * Multi-frame temporal-frequency Wiener residual mask refinement:
+         * suppresses isolated transient spikes in time while factoring adjacent frequency bin energy
+         * (`leftBinM`, `rightBinM`) so formants stay smooth and vocal bleed into `HRM`/`DRM` drops cleanly.
+         */
+        internal fun computeTemporalFrequencyWienerResidualMask(
+            prevM: Float,
+            curM: Float,
+            nextM: Float,
+            leftBinM: Float,
+            rightBinM: Float
+        ): Float {
+            val temporal = temporalRefineVocalMask(prevM, curM, nextM)
+            val neighborAvg = 0.5f * (sanitizeFinite(leftBinM).coerceIn(0f, 1f) +
+                sanitizeFinite(rightBinM).coerceIn(0f, 1f))
+            val combined = (0.76f * temporal + 0.24f * neighborAvg).coerceIn(0f, 1f)
+            val v2 = combined * combined
+            val i2 = (1.0f - combined) * (1.0f - combined)
+            val wienerResidual = v2 / (v2 + i2 + 1e-12f)
+            return (0.68f * combined + 0.32f * wienerResidual).coerceIn(0f, 1f)
+        }
+
         /**
          * Gentle vocal-band (`250 Hz – 4.5 kHz`) Wiener soft-mask bleed suppressor:
          * computes `w = |voc|^2 / (|voc|^2 + |inst|^2 + eps)` and smoothly blends vocal-dominant bins
@@ -2975,7 +3160,7 @@ class NeuralStemSeparator(private val context: Context) {
             val v2 = m * m
             val i2 = (1.0f - m) * (1.0f - m)
             val wiener = v2 / (v2 + i2 + 1e-12f)
-            return (m + (wiener - m) * 0.55f).coerceIn(0f, 1f)
+            return (m + (wiener - m) * 0.62f).coerceIn(0f, 1f)
         }
 
         /**

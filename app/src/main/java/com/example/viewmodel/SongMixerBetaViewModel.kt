@@ -16,6 +16,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.audio.StudioAudioRuntime
 import com.example.audio.StudioAudioService
 import com.example.audio.StudioEqPipeline
+import com.example.data.StudioStorageRepository
 import com.example.data.YouTubeAudioSearchClient
 import com.example.data.YouTubeAudioTrack
 import com.example.dsp.NeuralStemSeparator
@@ -39,8 +40,14 @@ import com.example.model.RemixQuickAction
 import com.example.model.RemixSuggestionPlan
 import com.example.model.SongMixerBetaState
 import com.example.model.YouTubeSearchTab
+import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
@@ -109,6 +116,25 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     @Volatile private var isExitingAndWiping: Boolean = false
 
     @Volatile private var remixCopilotManifold: RemixCopilotManifold100T? = null
+    private val storageRepo: StudioStorageRepository by lazy {
+        StudioStorageRepository(File(application.filesDir, "studio_eq_data"))
+    }
+    @Volatile private var byokCloudAiConfig: StudioStorageRepository.ByokCloudAiConfig =
+        StudioStorageRepository.ByokCloudAiConfig()
+    @Volatile internal var testCloudAiClientOverride: OkHttpClient? = null
+    @Volatile internal var testCloudAiBypassNetworkCheck: Boolean = false
+    private val cloudAiHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10L, TimeUnit.SECONDS)
+            .readTimeout(18L, TimeUnit.SECONDS)
+            .writeTimeout(10L, TimeUnit.SECONDS)
+            .callTimeout(22L, TimeUnit.SECONDS)
+            .dns(YouTubeAudioSearchClient.safePublicDns)
+            .addNetworkInterceptor(YouTubeAudioSearchClient.safeRedirectNetworkInterceptor)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
     @Volatile private var aiCopilotState: MixerAiCopilotState = MixerAiCopilotState()
     private var aiChatMsgCounter: Int = 0
     @Volatile private var aiDjTickCounter: Int = 0
@@ -151,6 +177,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     private var prewarmJob: Job? = null
     private var copilotInitJob: Job? = null
     private var aiDjLoopJob: Job? = null
+    private var cloudAiChatJob: Job? = null
 
     private val audioManager: AudioManager? by lazy {
         application.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -305,6 +332,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 }
             }
         }
+        refreshByokConfigInternal()
         registerRuntimeCallbacks()
         syncSnapshot()
         updateTickerState()
@@ -1827,7 +1855,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     private fun nextLeadGrooveDurationMs(): Long {
-        val options = longArrayOf(16_000L, 18_000L, 20_000L, 22_000L, 24_000L)
+        val options = longArrayOf(30_000L, 35_000L, 40_000L, 45_000L)
         return options[aiDjPhaseCycleCount % options.size]
     }
 
@@ -2012,11 +2040,11 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     // Ongoing creative mashup evolution + clash protection
                     if (aiDjStyle == AiDjStyle.TENSION_BUILD_DROP) {
                         when {
-                            elapsedMs >= 4_000L && aiDjTensionSubStage < 2 -> {
-                                // Release loop immediately, reset HPF to 0.0f, slam into C4 drop!
+                            elapsedMs >= RemixCopilotManifold100T.MAX_RISER_DURATION_MS && aiDjTensionSubStage < 2 -> {
+                                // Release loop immediately, reset HPF to 0.0f, slam into C4 drop (< 4s buildup)!
                                 releaseAiLoopWithCooldown(activeEngine, leadDeck, nowMs)
                                 activeEngine.forceDisableAutoLoop(incomingDeck)
-                                activeEngine.applyDeckEqAndFilter(leadDeck, 0.72f, 0.96f, 1.00f, 0.0f)
+                                activeEngine.applyDeckEqAndFilter(leadDeck, 0.74f, 0.96f, 1.00f, 0.0f)
                                 activeEngine.applyDeckEqAndFilter(incomingDeck, 1.08f, 1.02f, 1.04f, 0.0f)
                                 activeEngine.jumpToHotCueIfSet(incomingDeck, 3)
                                 aiDjTensionSubStage = 2
@@ -2024,11 +2052,12 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                                 thinkingLine = "DROP • Loop OFF + HPF 0% → Slammed D${incomingDeck.shortLabel} C4 Drop!"
                             }
 
-                            elapsedMs >= 2_000L && aiDjTensionSubStage == 0 -> {
-                                // Short 2B buildup roll (max 3s) + rising HPF
-                                val sweepHpf = (0.30f * manifold.critic.hpfDepthWeight).coerceIn(0.22f, 0.38f)
+                            elapsedMs >= 1_800L && aiDjTensionSubStage == 0 -> {
+                                // Short 2B buildup roll (max 3s) + rising HPF (capped <= +34%)
+                                val sweepHpf = (0.28f * manifold.critic.hpfDepthWeight)
+                                    .coerceIn(0.20f, RemixCopilotManifold100T.MAX_RISER_AI_HPF)
                                 engageTimedAiLoop(leadDeck, 2, nowMs, allowTightenExisting = true)
-                                activeEngine.applyDeckEqAndFilter(leadDeck, 0.62f, 1.02f, 1.08f, sweepHpf)
+                                activeEngine.applyDeckEqAndFilter(leadDeck, 0.72f, 1.02f, 1.08f, sweepHpf)
                                 aiDjTensionSubStage = 1
                                 didMutateMix = true
                                 thinkingLine = "BUILDUP • D${leadDeck.shortLabel} 2B roll + HPF +${(sweepHpf * 100f).toInt()}% → Drop next"
@@ -2043,11 +2072,13 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                             }
                         }
                     } else {
-                        // Real-time Audio Ears clash protection during non-buildup creative moves
+                        // Real-time Audio Ears clash protection during non-buildup creative moves (no walkie-talkie thinness)
                         when {
                             ears.bassClashScore >= 0.45f && bothLoaded -> {
-                                val targetLow = (0.56f * manifold.critic.bassCarveWeight).coerceIn(0.38f, 0.68f)
-                                val targetHpf = (0.18f * manifold.critic.hpfDepthWeight).coerceIn(0.12f, 0.28f)
+                                val targetLow = (0.72f * manifold.critic.bassCarveWeight)
+                                    .coerceIn(RemixCopilotManifold100T.MIN_ROUTINE_AI_LOW, 0.84f)
+                                val targetHpf = (0.12f * manifold.critic.hpfDepthWeight)
+                                    .coerceIn(0.08f, RemixCopilotManifold100T.MAX_ROUTINE_AI_HPF)
                                 activeEngine.applyDeckEqAndFilter(
                                     deck = incomingDeck,
                                     eqLowGain = targetLow,
@@ -2056,23 +2087,26 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                                     filterPosition = targetHpf
                                 )
                                 didMutateMix = true
-                                thinkingLine = "MASHUP • ${aiDjStyle.label} • Ears carved D${incomingDeck.shortLabel} bass clash"
+                                thinkingLine = "MASHUP • ${aiDjStyle.label} • Ears trimmed D${incomingDeck.shortLabel} sub clash"
                             }
 
                             ears.vocalClashScore >= 0.45f && bothLoaded -> {
                                 val incomingTarget = if (incomingDeck == MixerDeckId.DECK_A) plan.deckATarget else plan.deckBTarget
+                                val leadVocActive = !leadState.vocalsMuted && leadState.vocalsGain >= 0.35f
                                 activeEngine.applyDeckRemixSettings(
                                     deck = incomingDeck,
                                     settings = incomingTarget.copy(
-                                        vocalsGain = (0.15f * manifold.critic.vocalDuckWeight).coerceIn(0.0f, 0.28f),
-                                        eqMidGain = (0.74f * manifold.critic.midPocketWeight).coerceIn(0.55f, 0.84f),
+                                        vocalsGain = if (leadVocActive) 0.0f else (0.15f * manifold.critic.vocalDuckWeight).coerceIn(0.0f, 0.25f),
+                                        vocalsMuted = leadVocActive,
+                                        eqLowGain = incomingTarget.eqLowGain.coerceAtLeast(RemixCopilotManifold100T.MIN_ROUTINE_AI_LOW),
+                                        eqMidGain = (0.76f * manifold.critic.midPocketWeight).coerceIn(0.62f, 0.86f),
                                         filterPosition = 0.0f
                                     ),
                                     applyStems = true,
                                     applyEqAndFilter = true
                                 )
                                 didMutateMix = true
-                                thinkingLine = "MASHUP • ${aiDjStyle.label} • Ears ducked D${incomingDeck.shortLabel} vocal clash"
+                                thinkingLine = "MASHUP • ${aiDjStyle.label} • 1-Vocal Rule muted D${incomingDeck.shortLabel} VOC"
                             }
 
                             ears.clipRiskScore >= 0.55f && bothLoaded -> {
@@ -2127,7 +2161,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
             AiDjPhase.HANDOFF_TRANSITION -> {
                 // Phase 3 (8-12s): Glide crossfader all the way to incoming deck (+/-0.90f),
-                // fade/duck outgoing VOC/DRM, clear all filters & loops on new lead deck.
+                // fade/duck outgoing VOC/DRM smoothly (never thin walkie-talkie HPF, obey 1-Vocal Rule).
                 val progress = (elapsedMs.toFloat() / aiDjPhaseDurationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
                 if (incomingState.activeLoopBeats != null) {
                     releaseAiLoopWithCooldown(activeEngine, incomingDeck, nowMs)
@@ -2143,18 +2177,24 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     applyStems = true,
                     applyEqAndFilter = true
                 )
-                // Outgoing deck progressively ducks VOC/DRM & carves sub-lows smoothly
+                // Outgoing deck progressively fades smoothly without walkie-talkie HPF spikes;
+                // enforce 1-Vocal Rule so incoming vocals enter cleanly without dual-vocal clash.
                 val outDuck = (1.0f - progress * 0.85f).coerceIn(0.15f, 1.0f)
-                val outLow = (0.85f - progress * 0.45f).coerceIn(0.40f, 0.85f)
-                val outHpf = (progress * 0.22f).coerceIn(0.0f, 0.24f)
+                val outLow = (0.86f - progress * 0.16f).coerceIn(RemixCopilotManifold100T.MIN_ROUTINE_AI_LOW, 0.88f)
+                val outHpf = (progress * RemixCopilotManifold100T.MAX_ROUTINE_AI_HPF)
+                    .coerceIn(0.0f, RemixCopilotManifold100T.MAX_ROUTINE_AI_HPF)
+                val incomingHasVocals = !incomingState.vocalsMuted && incomingState.vocalsGain >= 0.35f
+                val outVocGain = if (incomingHasVocals && progress >= 0.10f) 0.0f else outDuck * 0.85f
+                val outVocMuted = incomingHasVocals && progress >= 0.10f
                 activeEngine.applyDeckRemixSettings(
                     deck = leadDeck,
                     settings = RemixDeckSettings(
-                        vocalsGain = outDuck * 0.85f,
-                        drumsGain = outDuck * 0.70f,
-                        harmonicsGain = (1.0f - progress * 0.45f).coerceIn(0.55f, 1.0f),
+                        vocalsGain = outVocGain,
+                        drumsGain = outDuck * 0.72f,
+                        harmonicsGain = (1.0f - progress * 0.40f).coerceIn(0.60f, 1.0f),
+                        vocalsMuted = outVocMuted,
                         eqLowGain = outLow,
-                        eqMidGain = (0.94f - progress * 0.20f).coerceIn(0.74f, 0.94f),
+                        eqMidGain = (0.94f - progress * 0.16f).coerceIn(0.78f, 0.94f),
                         eqHighGain = 0.96f,
                         filterPosition = outHpf
                     ),
@@ -2353,27 +2393,147 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         syncSnapshot()
     }
 
-    fun sendCopilotChatMessage(rawPrompt: String) {
-        val clean = rawPrompt.trim()
-        if (clean.isEmpty() || isExitingAndWiping) return
+    fun calibrateCopilotWeights() {
         val activeEngine = engine ?: return
         val manifold = remixCopilotManifold ?: return
-
-        val userMsg = MixerAiChatMessage(
-            id = "u_${++aiChatMsgCounter}",
-            isFromUser = true,
-            text = clean
-        )
+        if (isExitingAndWiping) return
+        val ears = activeEngine.snapshotAudioEarsTelemetry()
+        val score = manifold.critic.calibrateWeightsFromEars(ears)
+        viewModelScope.launch(Dispatchers.IO) {
+            manifold.critic.saveToDisk()
+        }
         val snap = activeEngine.snapshotState()
-        val nowMs = System.currentTimeMillis()
-        val resolution = manifold.parseRemixChatPrompt(
-            rawPrompt = clean,
-            deckA = snap.deckA,
-            deckB = snap.deckB,
-            crossfader = snap.crossfader,
-            currentStyle = aiDjStyle,
-            leadDeck = aiDjLeadDeck
+        val refreshed = manifold.solveRemixPlan(snap.deckA, snap.deckB, snap.crossfader, ears = ears)
+        aiCopilotState = aiCopilotState.copy(
+            earsTelemetry = ears,
+            trainingEpisodes = manifold.critic.trainingEpisodes,
+            lastMixQualityScore = score,
+            aiThinkingLine = "Calibrated AI weights • Q ${(score * 100f).toInt()}%",
+            activeSuggestion = refreshed
         )
+        activeEngine.setStatusMessage("Calibrated AI DJ weights (Ep ${manifold.critic.trainingEpisodes})")
+        syncSnapshot()
+    }
+
+    fun resetCopilotWeights() {
+        val manifold = remixCopilotManifold ?: return
+        if (isExitingAndWiping) return
+        viewModelScope.launch(Dispatchers.IO) {
+            manifold.critic.resetWeightsAndSave()
+        }
+        manifold.critic.resetRamState()
+        val activeEngine = engine
+        val refreshed = if (activeEngine != null) {
+            val snap = activeEngine.snapshotState()
+            manifold.solveRemixPlan(snap.deckA, snap.deckB, snap.crossfader)
+        } else {
+            aiCopilotState.activeSuggestion
+        }
+        aiCopilotState = aiCopilotState.copy(
+            trainingEpisodes = 0,
+            lastMixQualityScore = 0.0f,
+            aiThinkingLine = "Reset AI weights to 1.00 studio baseline",
+            activeSuggestion = refreshed
+        )
+        activeEngine?.setStatusMessage("Reset AI DJ mixing weights to 1.00 baseline")
+        syncSnapshot()
+    }
+
+    fun refreshByokConfig() {
+        if (isExitingAndWiping) return
+        refreshByokConfigInternal()
+        syncSnapshot()
+    }
+
+    private fun refreshByokConfigInternal() {
+        val cfg = storageRepo.loadByokCloudAiConfig()
+        byokCloudAiConfig = cfg
+        aiCopilotState = aiCopilotState.copy(
+            byokProviderId = cfg.provider.id,
+            byokProviderLabel = cfg.provider.label,
+            hasByokKey = cfg.hasApiKey,
+            byokMaskedKey = cfg.maskedKey,
+            byokModelName = cfg.effectiveModelName,
+            byokEndpointUrl = cfg.customEndpointUrl
+        )
+    }
+
+    fun saveByokCloudAiConfig(
+        providerId: String,
+        apiKey: String,
+        modelName: String,
+        endpointUrl: String = ""
+    ) {
+        if (isExitingAndWiping) return
+        val provider = StudioStorageRepository.ByokCloudAiProvider.fromId(providerId)
+        val trimmedEndpoint = endpointUrl.trim()
+        if (provider == StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE && trimmedEndpoint.isNotEmpty()) {
+            val validated = YouTubeAudioSearchClient.validateSafeHttpsUrl(trimmedEndpoint)
+            if (validated == null) {
+                aiCopilotState = aiCopilotState.copy(
+                    cloudReplyError = "Blocked invalid or private HTTPS endpoint URL."
+                )
+                syncSnapshot()
+                return
+            }
+        }
+        val cleanKey = apiKey.trim().ifBlank { byokCloudAiConfig.apiKey }
+        val saved = storageRepo.saveByokCloudAiConfig(
+            StudioStorageRepository.ByokCloudAiConfig(
+                provider = provider,
+                apiKey = cleanKey,
+                modelName = modelName.trim().ifBlank { provider.defaultModel },
+                customEndpointUrl = trimmedEndpoint
+            )
+        )
+        byokCloudAiConfig = saved
+        aiCopilotState = aiCopilotState.copy(
+            byokProviderId = saved.provider.id,
+            byokProviderLabel = saved.provider.label,
+            hasByokKey = saved.hasApiKey,
+            byokMaskedKey = saved.maskedKey,
+            byokModelName = saved.effectiveModelName,
+            byokEndpointUrl = saved.customEndpointUrl,
+            cloudReplyError = null
+        )
+        StudioEqViewModel.refreshByokFromExternal()
+        engine?.setStatusMessage(
+            if (saved.hasApiKey) {
+                "Cloud AI Brain ready (${saved.provider.label} • ${saved.maskedKey})"
+            } else {
+                "Saved AI Brain settings (using Local 100T engine)"
+            }
+        )
+        syncSnapshot()
+    }
+
+    fun clearByokCloudAiConfig() {
+        cloudAiChatJob?.cancel()
+        cloudAiChatJob = null
+        storageRepo.clearByokCloudAiConfig()
+        val emptyCfg = StudioStorageRepository.ByokCloudAiConfig()
+        byokCloudAiConfig = emptyCfg
+        aiCopilotState = aiCopilotState.copy(
+            byokProviderId = emptyCfg.provider.id,
+            byokProviderLabel = emptyCfg.provider.label,
+            hasByokKey = false,
+            byokMaskedKey = "",
+            byokModelName = emptyCfg.effectiveModelName,
+            byokEndpointUrl = "",
+            isCloudReplyLoading = false,
+            cloudReplyError = null
+        )
+        StudioEqViewModel.refreshByokFromExternal()
+        engine?.setStatusMessage("Cleared Cloud AI API key — using Local 100T engine")
+        syncSnapshot()
+    }
+
+    private fun applyChatResolutionInternal(
+        activeEngine: SongMixerBetaEngine,
+        snap: SongMixerBetaState,
+        resolution: RemixCopilotManifold100T.RemixChatResolution,
+        nowMs: Long
+    ): Boolean {
         val requestedStyle = resolution.requestedStyle
         if (requestedStyle != null) {
             aiDjStyle = requestedStyle
@@ -2406,30 +2566,264 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             }
             activeEngine.setStatusMessage("AI Copilot Auto-Applied: ${resolution.plan.archetypeLabel}")
         }
+        return autoApply
+    }
 
-        val aiMsg = MixerAiChatMessage(
-            id = "a_${++aiChatMsgCounter}",
-            isFromUser = false,
-            text = resolution.replyText,
-            plan = resolution.plan,
-            autoApplied = autoApply
+    fun sendCopilotChatMessage(rawPrompt: String) {
+        val clean = rawPrompt.trim()
+        if (clean.isEmpty() || isExitingAndWiping) return
+        val activeEngine = engine ?: return
+        val manifold = remixCopilotManifold ?: return
+
+        val userMsg = MixerAiChatMessage(
+            id = "u_${++aiChatMsgCounter}",
+            isFromUser = true,
+            text = clean
         )
-        val updatedHistory = (aiCopilotState.chatHistory + userMsg + aiMsg)
-            .takeLast(MAX_AI_CHAT_MESSAGES)
+        val snap = activeEngine.snapshotState()
+        val nowMs = System.currentTimeMillis()
+        val localResolution = manifold.parseRemixChatPrompt(
+            rawPrompt = clean,
+            deckA = snap.deckA,
+            deckB = snap.deckB,
+            crossfader = snap.crossfader,
+            currentStyle = aiDjStyle,
+            leadDeck = aiDjLeadDeck
+        )
+
+        val cfg = byokCloudAiConfig
+        val canTryCloud = cfg.hasApiKey &&
+            (testCloudAiClientOverride != null ||
+                testCloudAiBypassNetworkCheck ||
+                YouTubeAudioSearchClient.isNetworkAvailable(getApplication()))
+
+        if (!canTryCloud) {
+            // Instant deterministic Local 100T execution (zero coroutine lag & offline-first)
+            val autoApply = applyChatResolutionInternal(activeEngine, snap, localResolution, nowMs)
+            val aiMsg = MixerAiChatMessage(
+                id = "a_${++aiChatMsgCounter}",
+                isFromUser = false,
+                text = localResolution.replyText,
+                plan = localResolution.plan,
+                autoApplied = autoApply
+            )
+            val updatedHistory = (aiCopilotState.chatHistory + userMsg + aiMsg)
+                .takeLast(MAX_AI_CHAT_MESSAGES)
+            val requestedStyle = localResolution.requestedStyle
+            aiCopilotState = aiCopilotState.copy(
+                aiDjStyle = aiDjStyle,
+                aiThinkingLine = if (requestedStyle != null && aiCopilotState.aiDjAutonomousEnabled) {
+                    "VIBE • Switched to ${requestedStyle.label} (loops cleared)"
+                } else {
+                    aiCopilotState.aiThinkingLine
+                },
+                isFloatingBoxExpanded = true,
+                isChatOpen = true,
+                isCloudReplyLoading = false,
+                cloudReplyError = if (cfg.hasApiKey) "Offline — used Local 100T engine" else null,
+                activeSuggestion = localResolution.plan,
+                lastAppliedSummary = if (autoApply) "Auto-Applied: ${localResolution.plan.archetypeLabel}" else aiCopilotState.lastAppliedSummary,
+                chatHistory = updatedHistory
+            )
+            syncSnapshot()
+            return
+        }
+
+        // Optional BYOK Cloud AI Path: show user message + loading indicator, then apply clamped JSON or fallback locally
+        val historyWithUser = (aiCopilotState.chatHistory + userMsg).takeLast(MAX_AI_CHAT_MESSAGES)
         aiCopilotState = aiCopilotState.copy(
-            aiDjStyle = aiDjStyle,
-            aiThinkingLine = if (requestedStyle != null && aiCopilotState.aiDjAutonomousEnabled) {
-                "VIBE • Switched to ${requestedStyle.label} (loops cleared)"
-            } else {
-                aiCopilotState.aiThinkingLine
-            },
             isFloatingBoxExpanded = true,
             isChatOpen = true,
-            activeSuggestion = resolution.plan,
-            lastAppliedSummary = if (autoApply) "Auto-Applied: ${resolution.plan.archetypeLabel}" else aiCopilotState.lastAppliedSummary,
-            chatHistory = updatedHistory
+            isCloudReplyLoading = true,
+            cloudReplyError = null,
+            chatHistory = historyWithUser
         )
         syncSnapshot()
+
+        val earsSnapshot = activeEngine.snapshotAudioEarsTelemetry()
+        val leadSnapshot = aiDjLeadDeck
+        val styleSnapshot = aiDjStyle
+        val client = testCloudAiClientOverride ?: cloudAiHttpClient
+        val allowRiser = clean.lowercase(Locale.US).contains("build")
+
+        cloudAiChatJob?.cancel()
+        cloudAiChatJob = viewModelScope.launch {
+            val cloudResult = withContext(Dispatchers.IO) {
+                requestCloudAiRemixReply(
+                    client = client,
+                    manifold = manifold,
+                    cfg = cfg,
+                    prompt = clean,
+                    snap = snap,
+                    ears = earsSnapshot,
+                    leadDeck = leadSnapshot,
+                    currentStyle = styleSnapshot,
+                    allowRiserHpf = allowRiser
+                )
+            }
+            if (isExitingAndWiping || engine !== activeEngine) return@launch
+            val chosen = cloudResult.getOrNull() ?: localResolution
+            val currentSnap = activeEngine.snapshotState()
+            val autoApply = applyChatResolutionInternal(activeEngine, currentSnap, chosen, System.currentTimeMillis())
+            val prefix = if (cloudResult.isSuccess) "Cloud (${cfg.provider.label}): " else ""
+            val aiMsg = MixerAiChatMessage(
+                id = "a_${++aiChatMsgCounter}",
+                isFromUser = false,
+                text = "$prefix${chosen.replyText}",
+                plan = chosen.plan,
+                autoApplied = autoApply
+            )
+            val errNote = cloudResult.exceptionOrNull()?.let { "Cloud fallback → Local 100T" }
+            aiCopilotState = aiCopilotState.copy(
+                aiDjStyle = aiDjStyle,
+                isFloatingBoxExpanded = true,
+                isChatOpen = true,
+                isCloudReplyLoading = false,
+                cloudReplyError = errNote,
+                activeSuggestion = chosen.plan,
+                lastAppliedSummary = if (autoApply) "Auto-Applied: ${chosen.plan.archetypeLabel}" else aiCopilotState.lastAppliedSummary,
+                chatHistory = (aiCopilotState.chatHistory + aiMsg).takeLast(MAX_AI_CHAT_MESSAGES)
+            )
+            syncSnapshot()
+        }
+    }
+
+    private fun requestCloudAiRemixReply(
+        client: OkHttpClient,
+        manifold: RemixCopilotManifold100T,
+        cfg: StudioStorageRepository.ByokCloudAiConfig,
+        prompt: String,
+        snap: SongMixerBetaState,
+        ears: MixerAudioEarsTelemetry,
+        leadDeck: MixerDeckId,
+        currentStyle: AiDjStyle,
+        allowRiserHpf: Boolean
+    ): Result<RemixCopilotManifold100T.RemixChatResolution> = runCatching {
+        val systemPrompt = "You are a pro Studio AI DJ assistant. Respond ONLY with a compact JSON object " +
+            "matching {\"replyText\":string,\"archetypeLabel\":string,\"crossfaderTarget\":float(-1..1)|null," +
+            "\"releaseLoops\":bool,\"deckATarget\":{\"vocalsGain\":float,\"drumsGain\":float,\"harmonicsGain\":float," +
+            "\"vocalsMuted\":bool,\"drumsMuted\":bool,\"harmonicsMuted\":bool,\"eqLowGain\":float,\"eqMidGain\":float," +
+            "\"eqHighGain\":float,\"filterPosition\":float},\"deckBTarget\":{...}}. " +
+            "Never create walkie-talkie sound: keep eqLowGain>=0.70 and filterPosition<=0.14 unless explicit buildup, " +
+            "and enforce the 1-Vocal Rule (never play vocals on both decks simultaneously)."
+
+        val userStateContext = JSONObject().apply {
+            put("prompt", prompt.take(360))
+            put("leadDeck", leadDeck.name)
+            put("style", currentStyle.label)
+            put("crossfader", snap.crossfader.toDouble())
+            put("deckATitle", snap.deckA.trackTitle.take(60))
+            put("deckBTitle", snap.deckB.trackTitle.take(60))
+            put("deckABpm", snap.deckA.effectiveBpm.toDouble())
+            put("deckBBpm", snap.deckB.effectiveBpm.toDouble())
+            put("bassClash", ears.bassClashScore.toDouble())
+            put("vocalClash", ears.vocalClashScore.toDouble())
+            put("mudScore", ears.mudScore.toDouble())
+        }.toString()
+
+        val request: Request = when (cfg.provider) {
+            StudioStorageRepository.ByokCloudAiProvider.GEMINI -> {
+                val safeModel = URLEncoder.encode(cfg.effectiveModelName, "UTF-8")
+                val targetUrl = YouTubeAudioSearchClient.validateSafeHttpsUrl(
+                    "https://generativelanguage.googleapis.com/v1beta/models/$safeModel:generateContent"
+                ) ?: throw IllegalArgumentException("Invalid Gemini endpoint")
+                val bodyJson = JSONObject().apply {
+                    put("contents", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("parts", JSONArray().apply {
+                                put(JSONObject().put("text", "$systemPrompt\n\nMix state: $userStateContext"))
+                            })
+                        })
+                    })
+                    put("generationConfig", JSONObject().apply {
+                        put("responseMimeType", "application/json")
+                        put("temperature", 0.4)
+                        put("maxOutputTokens", 512)
+                    })
+                }.toString()
+                Request.Builder()
+                    .url(targetUrl)
+                    .header("x-goog-api-key", cfg.apiKey)
+                    .header("Content-Type", "application/json")
+                    .post(bodyJson.toRequestBody(BYOK_JSON_MEDIA_TYPE))
+                    .build()
+            }
+
+            StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE -> {
+                val rawUrl = cfg.customEndpointUrl.trim()
+                    .ifBlank { "https://api.openai.com/v1/chat/completions" }
+                val targetUrl = YouTubeAudioSearchClient.validateSafeHttpsUrl(rawUrl)
+                    ?: throw IllegalArgumentException("Blocked invalid/private HTTPS endpoint")
+                val bodyJson = JSONObject().apply {
+                    put("model", cfg.effectiveModelName)
+                    put("temperature", 0.4)
+                    put("max_tokens", 512)
+                    put("response_format", JSONObject().put("type", "json_object"))
+                    put("messages", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("role", "system")
+                            put("content", systemPrompt)
+                        })
+                        put(JSONObject().apply {
+                            put("role", "user")
+                            put("content", userStateContext)
+                        })
+                    })
+                }.toString()
+                Request.Builder()
+                    .url(targetUrl)
+                    .header("Authorization", "Bearer ${cfg.apiKey}")
+                    .header("Content-Type", "application/json")
+                    .post(bodyJson.toRequestBody(BYOK_JSON_MEDIA_TYPE))
+                    .build()
+            }
+        }
+
+        client.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("HTTP ${resp.code}")
+            }
+            val respBody = resp.body ?: throw IllegalStateException("Empty response body")
+            val rawBytes = respBody.byteStream().use { input ->
+                val buffer = ByteArray(4096)
+                val out = java.io.ByteArrayOutputStream()
+                var total = 0
+                while (total < MAX_CLOUD_RESPONSE_BYTES) {
+                    val read = input.read(buffer, 0, minOf(buffer.size, MAX_CLOUD_RESPONSE_BYTES - total))
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                    total += read
+                }
+                out.toByteArray()
+            }
+            val payload = JSONObject(String(rawBytes, Charsets.UTF_8))
+            val modelText = when (cfg.provider) {
+                StudioStorageRepository.ByokCloudAiProvider.GEMINI -> {
+                    payload.optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.optJSONObject(0)
+                        ?.optString("text", "")
+                        .orEmpty()
+                }
+                StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE -> {
+                    payload.optJSONArray("choices")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("message")
+                        ?.optString("content", "")
+                        .orEmpty()
+                }
+            }
+            manifold.parseAndClampCloudAiRemixJson(
+                rawJson = modelText,
+                deckA = snap.deckA,
+                deckB = snap.deckB,
+                crossfader = snap.crossfader,
+                leadDeck = leadDeck,
+                allowRiserHpf = allowRiserHpf
+            ) ?: throw IllegalStateException("Malformed Cloud AI JSON")
+        }
     }
 
     private fun onStemAdjustedForCopilot(
@@ -2607,6 +3001,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             prewarmJob = null
             copilotInitJob?.cancel()
             copilotInitJob = null
+            cloudAiChatJob?.cancel()
+            cloudAiChatJob = null
             stopAutonomousAiDjLoopInternal()
             cancelAllSeparationJobs()
             uiTickerJob?.cancel()
@@ -2634,6 +3030,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             deckBSepState = DeckSeparationProgress()
             resetAiDjStateMachineInternal(0L)
             aiDjLeadDeck = MixerDeckId.DECK_A
+            byokCloudAiConfig = StudioStorageRepository.ByokCloudAiConfig()
             aiCopilotState = MixerAiCopilotState()
             resumeDeckAOnFocusGain = false
             resumeDeckBOnFocusGain = false
@@ -3054,11 +3451,13 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         internal const val AI_DJ_MAX_PHRASE_LOOP_MS = 8_000L // 4B/8B loop max 6-10s
         internal const val AI_DJ_MAX_ROLL_LOOP_MS = 3_000L // 2B/1B buildup roll max 2-4s
         internal const val AI_DJ_LOOP_COOLDOWN_MS = 12_000L // 12s per-deck cooldown after loop release
-        internal const val AI_DJ_LEAD_GROOVE_DEFAULT_MS = 18_000L // 16-24s Lead Groove phase
+        internal const val AI_DJ_LEAD_GROOVE_DEFAULT_MS = 32_000L // 30-45s Lead Groove phase
         private const val AI_DJ_STYLE_HISTORY_LIMIT = 3
         private const val SAVED_TRACKS_FILE_NAME = "youtube_saved_tracks.json"
         private const val RECENT_TRACKS_FILE_NAME = "youtube_recent_tracks.json"
         private const val MAX_TRACKS_JSON_BYTES = 256 * 1024L
+        private const val MAX_CLOUD_RESPONSE_BYTES = 256 * 1024
+        private val BYOK_JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         @Volatile
         internal var activeInstance: SongMixerBetaViewModel? = null
