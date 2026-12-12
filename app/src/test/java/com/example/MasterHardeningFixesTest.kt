@@ -1,5 +1,9 @@
 package com.example
 
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.media.audiofx.AudioEffect
 import com.example.audio.AudioTelemetryMonitor
 import com.example.audio.StudioAudioRuntime
 import com.example.audio.StudioAudioService
@@ -20,8 +24,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.IOException
@@ -437,6 +443,134 @@ class MasterHardeningFixesTest {
             assertFalse(StudioEqPipeline.snapshot.value.manualOverridePausedForSong)
         } finally {
             StudioEqPipeline.resetAutoPresetSwitchStateForTest()
+        }
+    }
+
+    @Test
+    fun audioEffectSessionReceiver_blocksSpoofedCloseAndHijackFromOtherPackages() {
+        // 1. Direct policy unit checks
+        assertFalse(
+            "Spoofed close from different package must be rejected",
+            StudioAudioService.shouldAcceptAudioEffectSessionClose(
+                sourcePackage = "com.evil.spoof",
+                sessionId = 702,
+                activeSessionId = 702,
+                boundSessionOwnerPackage = "com.spotify.music"
+            )
+        )
+        assertTrue(
+            "Legitimate close from bound owner must be accepted",
+            StudioAudioService.shouldAcceptAudioEffectSessionClose(
+                sourcePackage = "com.spotify.music",
+                sessionId = 702,
+                activeSessionId = 702,
+                boundSessionOwnerPackage = "com.spotify.music"
+            )
+        )
+        assertFalse(
+            "Different package must not hijack an active non-zero session when currentTrackPackage is empty",
+            StudioAudioService.shouldAcceptAudioEffectSessionOpen(
+                sourcePackage = "com.evil.spoof",
+                currentTrackPackage = "",
+                currentTrackPlaying = false,
+                hasActiveMediaPlayback = true,
+                activeSessionId = 702,
+                boundSessionOwnerPackage = "com.spotify.music"
+            )
+        )
+
+        // 2. End-to-end StudioAudioService receiver verification under Robolectric
+        val app = RuntimeEnvironment.getApplication()
+        val shadowPm = shadowOf(app.packageManager)
+        fun installFakeApp(pkg: String) {
+            val info = PackageInfo().apply {
+                packageName = pkg
+                applicationInfo = ApplicationInfo().apply { packageName = pkg }
+            }
+            shadowPm.installPackage(info)
+        }
+        installFakeApp("com.spotify.music")
+        installFakeApp("com.evil.spoof")
+
+        val controller = Robolectric.buildService(StudioAudioService::class.java).create()
+        val service = controller.get()
+        val receiver = service.getAudioEffectSessionReceiverForTest()
+
+        try {
+            StudioAudioRuntime.updateDetectedOutput(AudioTarget.PHONE_SPEAKER, "Phone Speaker")
+            StudioAudioRuntime.bindAudioSession(0)
+            StudioAudioRuntime.updateTrack(
+                MediaTrackInfo(
+                    title = "Midnight City",
+                    artist = "M83",
+                    packageName = "com.spotify.music",
+                    isPlaying = true
+                )
+            )
+
+            // Uninstalled package broadcast must be rejected
+            receiver.onReceive(
+                app,
+                Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION).apply {
+                    putExtra(AudioEffect.EXTRA_PACKAGE_NAME, "com.not.installed.fake")
+                    putExtra(AudioEffect.EXTRA_AUDIO_SESSION, 701)
+                }
+            )
+            assertEquals(0, StudioAudioRuntime.activeAudioSessionId.value)
+            assertNull(service.getBoundSessionOwnerPackageForTest())
+
+            // Legitimate installed media player binds session 702
+            receiver.onReceive(
+                app,
+                Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION).apply {
+                    putExtra(AudioEffect.EXTRA_PACKAGE_NAME, "com.spotify.music")
+                    putExtra(AudioEffect.EXTRA_AUDIO_SESSION, 702)
+                }
+            )
+            assertEquals(702, StudioAudioRuntime.activeAudioSessionId.value)
+            assertEquals("com.spotify.music", service.getBoundSessionOwnerPackageForTest())
+
+            // Spoofed CLOSE from unrelated installed app must NOT tear down Spotify's session 702
+            receiver.onReceive(
+                app,
+                Intent(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION).apply {
+                    putExtra(AudioEffect.EXTRA_PACKAGE_NAME, "com.evil.spoof")
+                    putExtra(AudioEffect.EXTRA_AUDIO_SESSION, 702)
+                }
+            )
+            assertEquals(
+                "Spoofed close from different package must leave active session intact",
+                702,
+                StudioAudioRuntime.activeAudioSessionId.value
+            )
+            assertEquals("com.spotify.music", service.getBoundSessionOwnerPackageForTest())
+
+            // Even after track metadata clears, unrelated app cannot hijack active session 702
+            StudioAudioRuntime.updateTrack(MediaTrackInfo())
+            receiver.onReceive(
+                app,
+                Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION).apply {
+                    putExtra(AudioEffect.EXTRA_PACKAGE_NAME, "com.evil.spoof")
+                    putExtra(AudioEffect.EXTRA_AUDIO_SESSION, 703)
+                }
+            )
+            assertEquals(702, StudioAudioRuntime.activeAudioSessionId.value)
+            assertEquals("com.spotify.music", service.getBoundSessionOwnerPackageForTest())
+
+            // Real owner closing session 702 cleanly restores global mix session 0 and clears owner
+            receiver.onReceive(
+                app,
+                Intent(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION).apply {
+                    putExtra(AudioEffect.EXTRA_PACKAGE_NAME, "com.spotify.music")
+                    putExtra(AudioEffect.EXTRA_AUDIO_SESSION, 702)
+                }
+            )
+            assertEquals(0, StudioAudioRuntime.activeAudioSessionId.value)
+            assertNull(service.getBoundSessionOwnerPackageForTest())
+        } finally {
+            StudioAudioRuntime.updateTrack(MediaTrackInfo())
+            StudioAudioRuntime.bindAudioSession(0)
+            controller.destroy()
         }
     }
 }

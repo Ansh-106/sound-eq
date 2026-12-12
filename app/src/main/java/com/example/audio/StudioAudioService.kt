@@ -67,6 +67,10 @@ class StudioAudioService : Service() {
     private var isScreenInteractive: Boolean = true
     private var isScreenReceiverRegistered: Boolean = false
     private var isSessionReceiverRegistered: Boolean = false
+    @Volatile
+    private var boundSessionOwnerPackage: String? = null
+    @Volatile
+    private var boundSessionId: Int = 0
     private var orbitPhaseRad: Float = 0f
     private var lastOrbitTickMs: Long = 0L
     private var isOrbitLoopRunning: Boolean = false
@@ -130,38 +134,78 @@ class StudioAudioService : Service() {
 
             when (action) {
                 AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
+                    if (!isInstalledPackage(sourcePackage)) {
+                        Log.w(TAG, "Rejected AudioEffect session open from non-installed package: $sourcePackage")
+                        return
+                    }
                     if (StudioAudioRuntime.isBluetoothOutputActive()) {
                         // Keep stable global mix session 0 on Bluetooth so Reel/video switches never tear down DSP/Visualizer
+                        boundSessionOwnerPackage = null
+                        boundSessionId = 0
                         StudioAudioRuntime.bindAudioSession(0)
                         telemetryMonitor?.rebindSessionIfNeeded(0)
                     } else {
                         val hasActiveMediaPlayback = hasConfirmedActiveMediaPlayback(audioManager)
+                        val currentActiveSession = StudioAudioRuntime.activeAudioSessionId.value.takeIf { it > 0 } ?: boundSessionId
                         val allowRebind = shouldAcceptAudioEffectSessionOpen(
                             sourcePackage = sourcePackage,
                             currentTrackPackage = StudioAudioRuntime.currentTrack.value.packageName,
                             currentTrackPlaying = StudioAudioRuntime.currentTrack.value.isPlaying,
-                            hasActiveMediaPlayback = hasActiveMediaPlayback
+                            hasActiveMediaPlayback = hasActiveMediaPlayback,
+                            activeSessionId = currentActiveSession,
+                            boundSessionOwnerPackage = boundSessionOwnerPackage
                         )
                         if (!allowRebind) {
                             Log.w(TAG, "Ignored unverified AudioEffect session open from $sourcePackage (session=$sessionId)")
                             return
                         }
+                        boundSessionOwnerPackage = sourcePackage
+                        boundSessionId = sessionId
                         StudioAudioRuntime.bindAudioSession(sessionId)
                         telemetryMonitor?.rebindSessionIfNeeded(sessionId)
                     }
                     updateNotification(isSleeping = !isScreenInteractive)
                 }
                 AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
-                    if (StudioAudioRuntime.activeAudioSessionId.value == sessionId) {
-                        // Fall back cleanly to global mix session 0
-                        StudioAudioRuntime.bindAudioSession(0)
-                        telemetryMonitor?.rebindSessionIfNeeded(0)
-                        updateNotification(isSleeping = !isScreenInteractive)
+                    val currentActiveSession = StudioAudioRuntime.activeAudioSessionId.value.takeIf { it > 0 } ?: boundSessionId
+                    val allowClose = shouldAcceptAudioEffectSessionClose(
+                        sourcePackage = sourcePackage,
+                        sessionId = sessionId,
+                        activeSessionId = currentActiveSession,
+                        boundSessionOwnerPackage = boundSessionOwnerPackage
+                    )
+                    if (!allowClose) {
+                        Log.w(
+                            TAG,
+                            "Rejected spoofed AudioEffect session close from $sourcePackage " +
+                                "(session=$sessionId, owner=$boundSessionOwnerPackage)"
+                        )
+                        return
                     }
+                    // Fall back cleanly to global mix session 0 and clear ownership
+                    boundSessionOwnerPackage = null
+                    boundSessionId = 0
+                    StudioAudioRuntime.bindAudioSession(0)
+                    telemetryMonitor?.rebindSessionIfNeeded(0)
+                    updateNotification(isSleeping = !isScreenInteractive)
                 }
             }
         }
     }
+
+    @Suppress("DEPRECATION")
+    private fun isInstalledPackage(packageName: String): Boolean {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return false
+        return runCatching {
+            packageManager.getApplicationInfo(pkg, 0)
+            true
+        }.getOrDefault(false)
+    }
+
+    internal fun getAudioEffectSessionReceiverForTest(): BroadcastReceiver = audioEffectSessionReceiver
+
+    internal fun getBoundSessionOwnerPackageForTest(): String? = boundSessionOwnerPackage
 
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
@@ -363,6 +407,8 @@ class StudioAudioService : Service() {
         StudioAudioRuntime.onServiceStopRequestedCallback?.invoke()
         telemetryMonitor?.stopAndRelease()
         telemetryMonitor = null
+        boundSessionOwnerPackage = null
+        boundSessionId = 0
         unregisterSystemCallbacks()
         synchronized(dolbyExecutorLock) {
             runCatching { dolbyRefreshExecutor?.shutdownNow() }
@@ -725,7 +771,9 @@ class StudioAudioService : Service() {
             sourcePackage: String,
             currentTrackPackage: String,
             currentTrackPlaying: Boolean,
-            hasActiveMediaPlayback: Boolean
+            hasActiveMediaPlayback: Boolean,
+            activeSessionId: Int = 0,
+            boundSessionOwnerPackage: String? = null
         ): Boolean {
             val src = sourcePackage.trim()
             if (src.isEmpty()) return false
@@ -734,7 +782,25 @@ class StudioAudioService : Service() {
                 if (src.equals(curPkg, ignoreCase = true)) return true
                 if (currentTrackPlaying) return false
             }
-            return hasActiveMediaPlayback
+            if (!hasActiveMediaPlayback) return false
+            val existingOwner = boundSessionOwnerPackage?.trim().orEmpty()
+            if (activeSessionId > 0 && existingOwner.isNotEmpty() && !src.equals(existingOwner, ignoreCase = true)) {
+                return false
+            }
+            return true
+        }
+
+        internal fun shouldAcceptAudioEffectSessionClose(
+            sourcePackage: String,
+            sessionId: Int,
+            activeSessionId: Int,
+            boundSessionOwnerPackage: String?
+        ): Boolean {
+            val src = sourcePackage.trim()
+            if (src.isEmpty() || sessionId <= 0 || activeSessionId != sessionId) return false
+            val owner = boundSessionOwnerPackage?.trim()
+            if (owner.isNullOrEmpty()) return true
+            return src.equals(owner, ignoreCase = true)
         }
     }
 

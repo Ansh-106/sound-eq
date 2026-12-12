@@ -50,6 +50,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * Lightweight process-wide audio runtime coordinator shared across [StudioAudioService],
@@ -592,7 +594,11 @@ object StudioAudioRuntime {
         )
         _isHardwareDspAttached.value = hardwareDsp.isAttached
         _dspEngineModeLabel.value = hardwareDsp.engineModeLabel
-        _activeAudioSessionId.value = hardwareDsp.attachedSessionId
+        _activeAudioSessionId.value = if (hardwareDsp.isAttached) {
+            hardwareDsp.attachedSessionId
+        } else {
+            audioSessionId.coerceAtLeast(0)
+        }
         _oemControlLost.value = hardwareDsp.oemControlLost
         _engineDiagnostics.value = hardwareDsp.buildDiagnosticSnapshot()
         StudioEqPipeline.refreshSnapshotFromRuntime(
@@ -602,26 +608,42 @@ object StudioAudioRuntime {
         )
     }
 
+    private val tilePersistenceExecutor: ExecutorService by lazy {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "StudioEqTilePersist").apply { isDaemon = true }
+        }
+    }
+
     /**
      * Toggles Studio EQ bypass immediately from the Android Quick Settings Tile (works even if UI isn't open),
-     * persists to [StudioStorageRepository], and notifies any live ViewModel collector.
+     * applies in-memory + hardware DSP bypass synchronously on the calling thread, dispatches
+     * [StudioStorageRepository] persistence onto a background thread (zero Main-thread disk I/O),
+     * and notifies any live ViewModel collector.
      */
     fun toggleBypassFromTile(context: Context): Boolean {
         val nextBypass = !activeBypass
         activeBypass = nextBypass
-        val storage = com.example.data.StudioStorageRepository(File(context.applicationContext.filesDir, "studio_eq_data"))
-        val persisted = storage.loadSettings()
-        storage.saveSettings(persisted.copy(bypass = nextBypass))
         applyHardwareProfile(
             profile = activeProfileSnapshot,
             effectiveTarget = activeEffectiveTarget,
             bypass = nextBypass,
             clippingGuard = activeClippingGuard,
-            loudnessMatchedBypass = persisted.loudnessMatchedBypass,
+            loudnessMatchedBypass = activeLoudnessMatchedBypass,
             audioSessionId = _activeAudioSessionId.value
         )
         _tileBypassEvent.tryEmit(nextBypass)
         if (nextBypass) clearLiveMeters()
+
+        val dataDir = File(context.applicationContext.filesDir, "studio_eq_data")
+        runCatching {
+            tilePersistenceExecutor.execute {
+                runCatching {
+                    val storage = com.example.data.StudioStorageRepository(dataDir)
+                    val persisted = storage.loadSettings()
+                    storage.saveSettings(persisted.copy(bypass = nextBypass))
+                }
+            }
+        }
         return nextBypass
     }
 

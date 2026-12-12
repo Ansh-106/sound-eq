@@ -505,6 +505,18 @@ fun StudioEqAppShell(
                     onLoadYouTubeTrack = activeMixerViewModel::loadYouTubeTrack,
                     onSetNeuralStemsEnabled = activeMixerViewModel::setNeuralStemsEnabled,
                     onClearNeuralAiModel = activeMixerViewModel::clearDownloadedAiModel,
+                    onYouTubeSearchOpened = activeMixerViewModel::onYouTubeSearchOpened,
+                    onYouTubeSearchClosed = activeMixerViewModel::onYouTubeSearchClosed,
+                    onSelectYouTubeTab = activeMixerViewModel::selectYouTubeTab,
+                    onToggleSaveYouTubeTrack = activeMixerViewModel::toggleSaveYouTubeTrack,
+                    onTogglePreviewYouTubeTrack = activeMixerViewModel::togglePreviewYouTubeTrack,
+                    onToggleYouTubePreviewPlayPause = activeMixerViewModel::toggleYouTubePreviewPlayPause,
+                    onToggleAiFullAccess = activeMixerViewModel::setAiFullAccessEnabled,
+                    onSetCopilotExpanded = activeMixerViewModel::setCopilotFloatingBoxExpanded,
+                    onToggleCopilotChat = activeMixerViewModel::toggleCopilotChatOpen,
+                    onApplyCopilotQuickAction = activeMixerViewModel::applyCopilotQuickAction,
+                    onApplyCopilotPlan = { plan -> activeMixerViewModel.applyCopilotPlan(plan) },
+                    onSendCopilotChatMessage = activeMixerViewModel::sendCopilotChatMessage,
                     modifier = Modifier.fillMaxSize()
                 )
             }
