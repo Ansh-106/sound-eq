@@ -58,6 +58,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 
 /**
  * ViewModel for the Hybrid "Song Mixer (Beta)" console:
@@ -1005,6 +1006,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             return
         }
         if (youtubePreviewTrack?.id == track.id && !isYouTubePreviewLoading) {
+            if (!isYouTubePreviewPlaying && engine?.hasAnyDeckPlaying() == true) {
+                pauseDualDeckPlaybackCleanly()
+            }
             toggleYouTubePreviewPlayPause()
             return
         }
@@ -1012,6 +1016,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         if (youtubePreviewTrack?.videoUrl == track.videoUrl && !isYouTubePreviewLoading) {
             val activePlayer = synchronized(previewPlayerLock) { previewMediaPlayer }
             if (activePlayer != null) {
+                if (engine?.hasAnyDeckPlaying() == true) {
+                    pauseDualDeckPlaybackCleanly()
+                }
                 val seekMs = (track.startTimeSec.toLong() * 1000L)
                     .coerceIn(0L, Int.MAX_VALUE.toLong())
                     .toInt()
@@ -1042,6 +1049,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             return
         }
 
+        if (engine?.hasAnyDeckPlaying() == true) {
+            pauseDualDeckPlaybackCleanly()
+        }
         recordRecentYouTubeTrack(track)
         youtubePreviewTrack = track
         isYouTubePreviewLoading = true
@@ -2908,7 +2918,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         File(getApplication<Application>().filesDir, RECENT_TRACKS_FILE_NAME)
 
     private fun readTracksJsonFile(file: File): List<YouTubeAudioTrack> {
-        if (!file.exists() || !file.isFile) return emptyList()
+        if (!file.exists() || !file.isFile || file.length() > MAX_TRACKS_JSON_BYTES) return emptyList()
         return runCatching {
             val raw = file.readText(Charsets.UTF_8)
             val arr = JSONArray(raw)
@@ -2971,7 +2981,18 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     }
                 )
             }
-            file.writeText(arr.toString(), Charsets.UTF_8)
+            file.parentFile?.mkdirs()
+            val bytes = arr.toString().toByteArray(Charsets.UTF_8)
+            val tmpFile = File(file.parentFile, "${file.name}.tmp")
+            FileOutputStream(tmpFile).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmpFile.renameTo(file)) {
+                tmpFile.copyTo(file, overwrite = true)
+                tmpFile.delete()
+            }
         }
     }
 
@@ -3037,6 +3058,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         private const val AI_DJ_STYLE_HISTORY_LIMIT = 3
         private const val SAVED_TRACKS_FILE_NAME = "youtube_saved_tracks.json"
         private const val RECENT_TRACKS_FILE_NAME = "youtube_recent_tracks.json"
+        private const val MAX_TRACKS_JSON_BYTES = 256 * 1024L
 
         @Volatile
         internal var activeInstance: SongMixerBetaViewModel? = null
