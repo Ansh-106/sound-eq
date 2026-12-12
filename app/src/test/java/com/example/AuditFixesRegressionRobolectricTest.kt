@@ -770,5 +770,53 @@ class AuditFixesRegressionRobolectricTest {
             0.01f
         )
     }
+
+    @Test
+    fun canonicalPreferredProfileKeyLookup_andLegacyFallback_onColdStartHydration() {
+        val dataDir = java.io.File(app.filesDir, "studio_eq_data")
+        val storage = com.example.data.StudioStorageRepository(dataDir)
+        storage.saveSettings(storage.loadSettings().copy(activeTarget = AudioTarget.AUTO, bypass = false))
+
+        val btDevice = com.example.model.DetectedOutputDevice(
+            target = AudioTarget.BLUETOOTH,
+            deviceName = "  Sony   WH-1000XM5  ",
+            kind = com.example.model.ConnectedOutputKind.BLUETOOTH_HEADPHONES,
+            rawType = android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        )
+        val canonicalKey = "${btDevice.kind.id}::${com.example.dsp.DeviceMediaAgent.normalizeDeviceKey(btDevice.deviceName).take(48)}"
+        val canonicalProfile = DeviceProfile.defaultFor(AudioTarget.BLUETOOTH).copy(
+            profileName = "Canonical XM5 Custom"
+        )
+        val legacyProfile = DeviceProfile.defaultFor(AudioTarget.BLUETOOTH).copy(
+            profileName = "Legacy XM5 Custom"
+        )
+
+        // 1. Canonical key must win over legacy deviceName key when both exist
+        storage.savePreferredDeviceProfiles(
+            mapOf(
+                canonicalKey to canonicalProfile,
+                btDevice.deviceName to legacyProfile
+            )
+        )
+        StudioAudioRuntime.resetHydrationStateForTest()
+        StudioAudioRuntime.hydrateFromStorageIfNeeded(app, btDevice)
+        assertEquals(AudioTarget.BLUETOOTH, StudioAudioRuntime.activeEffectiveTarget)
+        assertEquals(
+            "Canonical kind::normalizedName preferred profile must take precedence on cold start",
+            "Canonical XM5 Custom",
+            StudioAudioRuntime.activeProfileSnapshot.profileName
+        )
+
+        // 2. Legacy deviceName key must still work when no canonical key is present
+        val legacyDevice = btDevice.copy(deviceName = "Legacy BT Cans")
+        storage.savePreferredDeviceProfiles(mapOf(legacyDevice.deviceName to legacyProfile))
+        StudioAudioRuntime.resetHydrationStateForTest()
+        StudioAudioRuntime.hydrateFromStorageIfNeeded(app, legacyDevice)
+        assertEquals(
+            "Legacy deviceName preferred profile fallback must still resolve on cold start",
+            "Legacy XM5 Custom",
+            StudioAudioRuntime.activeProfileSnapshot.profileName
+        )
+    }
 }
 

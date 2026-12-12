@@ -4204,6 +4204,31 @@ class SongMixerBetaViewModelLifecycleTest {
         assertEquals("sk-test-secret-1234", reloaded.apiKey)
         assertEquals("", reloaded.customEndpointUrl)
 
+        // 1b. Single-source invariant: app_settings.json must NOT duplicate customAiApiKey; saveSettings() never resurrects cleared keys
+        val settingsFile = File(dataDir, "app_settings.json")
+        repo.saveSettings(com.example.data.StudioStorageRepository.PersistedSettings(bypass = false))
+        assertTrue(settingsFile.exists())
+        val settingsJsonAfterSave = settingsFile.readText()
+        assertFalse(
+            "app_settings.json must NOT duplicate customAiApiKey from byok_cloud_ai.json",
+            settingsJsonAfterSave.contains("sk-test-secret-1234") || settingsJsonAfterSave.contains("customAiApiKey")
+        )
+        assertEquals("sk-test-secret-1234", repo.loadByokCloudAiConfig().apiKey)
+
+        // Even if legacy app_settings.json had customAiApiKey, clearByokCloudAiConfig() wipes both and saveSettings() never resurrects it
+        val legacyObj = org.json.JSONObject(settingsJsonAfterSave).apply {
+            put("customAiApiKey", "legacy-stale-key-999")
+            put("customAiModel", "gemini-2.5-flash")
+        }
+        settingsFile.writeText(legacyObj.toString())
+        assertTrue(repo.clearByokCloudAiConfig())
+        assertFalse("clearByokCloudAiConfig() must strip legacy customAiApiKey from app_settings.json", settingsFile.readText().contains("legacy-stale-key-999"))
+        assertFalse("clearByokCloudAiConfig() must remove customAiApiKey field", settingsFile.readText().contains("customAiApiKey"))
+        repo.saveSettings(com.example.data.StudioStorageRepository.PersistedSettings(bypass = true))
+        val afterClearAndSave = repo.loadByokCloudAiConfig()
+        assertFalse("saveSettings() after clear must never resurrect a cleared BYOK key", afterClearAndSave.hasApiKey)
+        assertEquals("", afterClearAndSave.apiKey)
+
         // 2. Adversarial LLM JSON output must be safety-clamped & obey 1-Vocal Rule
         val tempManifoldDir = java.nio.file.Files.createTempDirectory("cloud_clamp_test").toFile()
         val manifold = com.example.dsp.RemixCopilotManifold100T(tempManifoldDir)

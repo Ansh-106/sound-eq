@@ -408,16 +408,7 @@ class StudioStorageRepository(private val rootDir: File) {
                             }
                         }
                     }
-                } ?: emptyMap(),
-                customAiApiKey = o.optString("customAiApiKey", "")
-                    .trim()
-                    .filter { !it.isISOControl() }
-                    .take(MAX_BYOK_KEY_CHARS),
-                customAiModel = o.optString("customAiModel", ByokCloudAiProvider.GEMINI.defaultModel)
-                    .trim()
-                    .filter { !it.isISOControl() }
-                    .take(80)
-                    .ifBlank { ByokCloudAiProvider.GEMINI.defaultModel }
+                } ?: emptyMap()
             )
         }.getOrDefault(PersistedSettings())
     }
@@ -505,23 +496,6 @@ class StudioStorageRepository(private val rootDir: File) {
                     }
                 }
             })
-            val explicitKey = settings.customAiApiKey
-                .trim()
-                .filter { !it.isISOControl() }
-                .take(MAX_BYOK_KEY_CHARS)
-            val explicitModel = settings.customAiModel
-                .trim()
-                .filter { !it.isISOControl() }
-                .take(80)
-                .ifBlank { ByokCloudAiProvider.GEMINI.defaultModel }
-            // Preserve active BYOK key from byok_cloud_ai.json when unrelated EQ settings screens save default PersistedSettings
-            val preservedByok = if (explicitKey.isBlank() && byokCloudAiFile.exists()) {
-                readByokFileOnlyOrNull()
-            } else {
-                null
-            }
-            put("customAiApiKey", preservedByok?.apiKey ?: explicitKey)
-            put("customAiModel", preservedByok?.effectiveModelName ?: explicitModel)
         }
         writeAtomically(settingsFile, o.toString())
     }
@@ -1153,27 +1127,56 @@ class StudioStorageRepository(private val rootDir: File) {
         }.getOrNull()
     }
 
+    private fun readLegacyByokFromSettingsFileOrNull(): ByokCloudAiConfig? {
+        val raw = readTextSafely(settingsFile) ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            val legacyKey = o.optString("customAiApiKey", "")
+                .trim()
+                .filter { !it.isISOControl() }
+                .take(MAX_BYOK_KEY_CHARS)
+            if (legacyKey.isBlank()) return@runCatching null
+            val legacyModel = o.optString("customAiModel", ByokCloudAiProvider.GEMINI.defaultModel)
+                .trim()
+                .filter { !it.isISOControl() }
+                .take(80)
+                .ifBlank { ByokCloudAiProvider.GEMINI.defaultModel }
+            ByokCloudAiConfig(
+                provider = ByokCloudAiProvider.GEMINI,
+                apiKey = legacyKey,
+                modelName = legacyModel
+            )
+        }.getOrNull()
+    }
+
+    private fun stripLegacyByokFieldsFromSettingsFileIfPresent() {
+        val raw = readTextSafely(settingsFile) ?: return
+        val hasLegacy = runCatching {
+            val o = JSONObject(raw)
+            o.has("customAiApiKey") || o.has("customAiModel")
+        }.getOrDefault(false)
+        if (hasLegacy) {
+            runCatching { saveSettings(loadSettings()) }
+        }
+    }
+
     @Synchronized
     fun loadByokCloudAiConfig(): ByokCloudAiConfig {
-        val fromFile = readByokFileOnlyOrNull()
-        if (fromFile != null && fromFile.hasApiKey) {
-            return fromFile
+        if (byokCloudAiFile.exists()) {
+            return readByokFileOnlyOrNull() ?: ByokCloudAiConfig()
         }
-        val fromSettings = if (settingsFile.exists()) loadSettings() else null
-        if (fromSettings != null && fromSettings.customAiApiKey.isNotBlank()) {
-            return ByokCloudAiConfig(
-                provider = fromFile?.provider ?: ByokCloudAiProvider.GEMINI,
-                apiKey = fromSettings.customAiApiKey,
-                modelName = fromSettings.customAiModel.ifBlank { ByokCloudAiProvider.GEMINI.defaultModel },
-                customEndpointUrl = fromFile?.customEndpointUrl.orEmpty()
-            )
+        val migratedLegacy = readLegacyByokFromSettingsFileOrNull()
+        if (migratedLegacy != null) {
+            val saved = saveByokCloudAiConfig(migratedLegacy)
+            stripLegacyByokFieldsFromSettingsFileIfPresent()
+            return saved
         }
-        return fromFile ?: ByokCloudAiConfig()
+        return ByokCloudAiConfig()
     }
 
     /**
-     * Persists optional BYOK Cloud AI configuration atomically to [byokCloudAiFile] and [settingsFile].
-     * Never logs the API key and rejects any non-HTTPS or private/SSRF custom endpoint URLs.
+     * Persists optional BYOK Cloud AI configuration atomically to [byokCloudAiFile] ONLY (single source of truth).
+     * Never duplicates the API key into [settingsFile], never logs the key, and rejects non-HTTPS/private/SSRF URLs.
      */
     @Synchronized
     fun saveByokCloudAiConfig(config: ByokCloudAiConfig): ByokCloudAiConfig {
@@ -1207,17 +1210,7 @@ class StudioStorageRepository(private val rootDir: File) {
         if (json.toByteArray(Charsets.UTF_8).size <= MAX_BYOK_JSON_BYTES) {
             writeAtomically(byokCloudAiFile, json)
         }
-        if (settingsFile.exists() || cleanKey.isNotBlank()) {
-            runCatching {
-                val cur = loadSettings()
-                saveSettings(
-                    cur.copy(
-                        customAiApiKey = cleanKey,
-                        customAiModel = cleanModel
-                    )
-                )
-            }
-        }
+        stripLegacyByokFieldsFromSettingsFileIfPresent()
         return sanitized
     }
 
@@ -1231,19 +1224,7 @@ class StudioStorageRepository(private val rootDir: File) {
             val f = byokCloudAiFile
             !f.exists() || f.delete()
         }.getOrDefault(false)
-        if (settingsFile.exists()) {
-            runCatching {
-                val cur = loadSettings()
-                if (cur.customAiApiKey.isNotBlank() || cur.customAiModel != ByokCloudAiProvider.GEMINI.defaultModel) {
-                    saveSettings(
-                        cur.copy(
-                            customAiApiKey = "",
-                            customAiModel = ByokCloudAiProvider.GEMINI.defaultModel
-                        )
-                    )
-                }
-            }
-        }
+        stripLegacyByokFieldsFromSettingsFileIfPresent()
         return deleted
     }
 

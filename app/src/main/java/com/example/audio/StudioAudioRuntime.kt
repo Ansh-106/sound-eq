@@ -645,9 +645,20 @@ object StudioAudioRuntime {
             } else {
                 persisted.activeTarget
             }
+            val normalizedDeviceName = DeviceMediaAgent.normalizeDeviceKey(detected.deviceName).take(48)
+            val canonicalPreferredKey = "${detected.kind.id}::$normalizedDeviceName"
+            val classifiedPreferredKey = "${DeviceMediaAgent.classifyDevice(detected, persisted.manualDeviceTypeOverrides).outputKind.id}::$normalizedDeviceName"
+            val matchedPreferredProfile = if (persisted.activeTarget == AudioTarget.AUTO) {
+                preferred[canonicalPreferredKey]
+                    ?: preferred[classifiedPreferredKey]
+                    ?: preferred[detected.deviceName]
+                    ?: preferred[detected.deviceName.trim()]
+            } else {
+                null
+            }
             val resolvedProfile = when {
-                persisted.activeTarget == AudioTarget.AUTO && preferred.containsKey(detected.deviceName) ->
-                    preferred[detected.deviceName]!!
+                matchedPreferredProfile != null ->
+                    matchedPreferredProfile
                 memory.containsKey(resolvedTarget) ->
                     memory[resolvedTarget]!!
                 else ->
