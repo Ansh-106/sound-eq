@@ -71,6 +71,8 @@ class StudioAudioService : Service() {
     private var boundSessionOwnerPackage: String? = null
     @Volatile
     private var boundSessionId: Int = 0
+    @Volatile
+    private var boundSessionOpenedAtMs: Long = 0L
     private var orbitPhaseRad: Float = 0f
     private var lastOrbitTickMs: Long = 0L
     private var isOrbitLoopRunning: Boolean = false
@@ -142,18 +144,28 @@ class StudioAudioService : Service() {
                         // Keep stable global mix session 0 on Bluetooth so Reel/video switches never tear down DSP/Visualizer
                         boundSessionOwnerPackage = null
                         boundSessionId = 0
+                        boundSessionOpenedAtMs = 0L
                         StudioAudioRuntime.bindAudioSession(0)
                         telemetryMonitor?.rebindSessionIfNeeded(0)
                     } else {
                         val hasActiveMediaPlayback = hasConfirmedActiveMediaPlayback(audioManager)
+                        val currentTrack = StudioAudioRuntime.currentTrack.value
                         val currentActiveSession = StudioAudioRuntime.activeAudioSessionId.value.takeIf { it > 0 } ?: boundSessionId
+                        val nowMs = android.os.SystemClock.elapsedRealtime()
+                        val previousOwnerStillPlaying = currentTrack.isPlaying &&
+                            currentTrack.packageName.isNotBlank() &&
+                            currentTrack.packageName.equals(boundSessionOwnerPackage, ignoreCase = true)
                         val allowRebind = shouldAcceptAudioEffectSessionOpen(
                             sourcePackage = sourcePackage,
-                            currentTrackPackage = StudioAudioRuntime.currentTrack.value.packageName,
-                            currentTrackPlaying = StudioAudioRuntime.currentTrack.value.isPlaying,
+                            currentTrackPackage = currentTrack.packageName,
+                            currentTrackPlaying = currentTrack.isPlaying,
                             hasActiveMediaPlayback = hasActiveMediaPlayback,
                             activeSessionId = currentActiveSession,
-                            boundSessionOwnerPackage = boundSessionOwnerPackage
+                            boundSessionOwnerPackage = boundSessionOwnerPackage,
+                            sessionId = sessionId,
+                            boundSessionOpenedAtMs = boundSessionOpenedAtMs,
+                            nowMs = nowMs,
+                            previousOwnerStillPlaying = previousOwnerStillPlaying
                         )
                         if (!allowRebind) {
                             Log.w(TAG, "Ignored unverified AudioEffect session open from $sourcePackage (session=$sessionId)")
@@ -161,6 +173,7 @@ class StudioAudioService : Service() {
                         }
                         boundSessionOwnerPackage = sourcePackage
                         boundSessionId = sessionId
+                        boundSessionOpenedAtMs = nowMs
                         StudioAudioRuntime.bindAudioSession(sessionId)
                         telemetryMonitor?.rebindSessionIfNeeded(sessionId)
                     }
@@ -185,6 +198,7 @@ class StudioAudioService : Service() {
                     // Fall back cleanly to global mix session 0 and clear ownership
                     boundSessionOwnerPackage = null
                     boundSessionId = 0
+                    boundSessionOpenedAtMs = 0L
                     StudioAudioRuntime.bindAudioSession(0)
                     telemetryMonitor?.rebindSessionIfNeeded(0)
                     updateNotification(isSleeping = !isScreenInteractive)
@@ -206,6 +220,8 @@ class StudioAudioService : Service() {
     internal fun getAudioEffectSessionReceiverForTest(): BroadcastReceiver = audioEffectSessionReceiver
 
     internal fun getBoundSessionOwnerPackageForTest(): String? = boundSessionOwnerPackage
+
+    internal fun getBoundSessionOpenedAtMsForTest(): Long = boundSessionOpenedAtMs
 
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
@@ -409,6 +425,7 @@ class StudioAudioService : Service() {
         telemetryMonitor = null
         boundSessionOwnerPackage = null
         boundSessionId = 0
+        boundSessionOpenedAtMs = 0L
         unregisterSystemCallbacks()
         synchronized(dolbyExecutorLock) {
             runCatching { dolbyRefreshExecutor?.shutdownNow() }
@@ -773,7 +790,11 @@ class StudioAudioService : Service() {
             currentTrackPlaying: Boolean,
             hasActiveMediaPlayback: Boolean,
             activeSessionId: Int = 0,
-            boundSessionOwnerPackage: String? = null
+            boundSessionOwnerPackage: String? = null,
+            sessionId: Int = 0,
+            boundSessionOpenedAtMs: Long = 0L,
+            nowMs: Long = 0L,
+            previousOwnerStillPlaying: Boolean = false
         ): Boolean {
             val src = sourcePackage.trim()
             if (src.isEmpty()) return false
@@ -785,7 +806,11 @@ class StudioAudioService : Service() {
             if (!hasActiveMediaPlayback) return false
             val existingOwner = boundSessionOwnerPackage?.trim().orEmpty()
             if (activeSessionId > 0 && existingOwner.isNotEmpty() && !src.equals(existingOwner, ignoreCase = true)) {
-                return false
+                if (previousOwnerStillPlaying) return false
+                // Reject attempts to hijack the same active sessionId (or unset/invalid sessionId),
+                // while allowing legitimate player switching to a distinct new audio session during active playback.
+                if (sessionId <= 0 || sessionId == activeSessionId) return false
+                if (boundSessionOpenedAtMs > 0L && nowMs > 0L && nowMs < boundSessionOpenedAtMs) return false
             }
             return true
         }

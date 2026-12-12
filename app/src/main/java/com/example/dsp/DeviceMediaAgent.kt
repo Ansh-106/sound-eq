@@ -229,8 +229,12 @@ class DeviceMediaAgent(
                 val delta = learnedTasteResidual.bandDeltas.getOrElse(i) { 0f }.coerceIn(-maxD, maxD)
                 (((baseVal + delta * w).coerceIn(-cap, cap)) * 10f).toInt() / 10f
             }
-            val nextWidth = (enrichedBase.spatialWidth + learnedTasteResidual.spatialWidthDelta.coerceIn(-maxW, maxW) * w)
-                .coerceIn(0.5f, if (dolbySynergyActive) 1.08f else 2.0f)
+            val rawNextWidth = enrichedBase.spatialWidth + learnedTasteResidual.spatialWidthDelta.coerceIn(-maxW, maxW) * w
+            val nextWidth = if (dolbySynergyActive) {
+                HardwareDspController.remapDolbyWidth(rawNextWidth)
+            } else {
+                rawNextWidth.coerceIn(0.5f, 2.0f)
+            }
             enrichedBase.copy(
                 bands = nextBands,
                 bands15 = com.example.model.EqBandHelper.resample10To15(nextBands),

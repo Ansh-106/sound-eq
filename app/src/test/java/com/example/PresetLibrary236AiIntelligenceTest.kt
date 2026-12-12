@@ -642,7 +642,10 @@ class PresetLibrary236AiIntelligenceTest {
 
                 // Initiate 350 ms smooth gain ramp (16,800 frames @ 48 kHz)
                 dsp.transitionToProfile(targetProfile, rampMs = 350)
-                assertTrue("Engine must enter smooth ramp state", dsp.isGainRamping)
+                assertFalse(
+                    "UI thread transitionToProfile must not mutate isGainRamping before audio thread consumes staged snapshot",
+                    dsp.isGainRamping
+                )
 
                 val blockFrames = 480 // 10 ms per block
                 val pcm = FloatArray(blockFrames * 2)
@@ -661,6 +664,12 @@ class PresetLibrary236AiIntelligenceTest {
                         pcm[f * 2 + 1] = s
                     }
                     dsp.processStereoInterleaved(pcm, blockFrames)
+                    if (block == 0) {
+                        assertTrue(
+                            "Audio thread must enter smooth ramp state after consuming staged snapshot",
+                            dsp.isGainRamping
+                        )
+                    }
 
                     for (f in 0 until blockFrames) {
                         val curL = pcm[f * 2]

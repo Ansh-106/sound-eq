@@ -11,6 +11,7 @@ import com.example.model.MixerDeckId
 import com.example.model.RemixDeckSettings
 import com.example.model.RemixQuickAction
 import com.example.model.SongMixerBetaState
+import java.io.Closeable
 import java.io.File
 
 /**
@@ -69,10 +70,26 @@ interface MixerAiRemixRepository {
  * Eliminates duplicate remix heuristics while preserving compatibility with existing unit tests.
  */
 class PlaceholderMixerAiRemixRepository(
-    private val manifold: RemixCopilotManifold100T = RemixCopilotManifold100T(
-        File(System.getProperty("java.io.tmpdir") ?: ".", "studio_eq_remix_100t")
-    )
-) : MixerAiRemixRepository {
+    injectedManifold: RemixCopilotManifold100T? = null
+) : MixerAiRemixRepository, Closeable {
+
+    private val manifoldLock = Any()
+
+    @Volatile
+    private var manifold: RemixCopilotManifold100T? = injectedManifold
+
+    val isManifoldOpen: Boolean
+        get() = manifold != null
+
+    /**
+     * Explicitly opens (or returns the already-open) local 100T remix manifold.
+     * Avoids creating a `java.io.tmpdir` manifold eagerly during repository construction.
+     */
+    fun open(
+        bankDir: File = File(System.getProperty("java.io.tmpdir") ?: ".", "studio_eq_remix_100t")
+    ): RemixCopilotManifold100T = synchronized(manifoldLock) {
+        manifold ?: RemixCopilotManifold100T(bankDir).also { manifold = it }
+    }
 
     override val isCloudGeminiConnected: Boolean = false
 
@@ -82,7 +99,7 @@ class PlaceholderMixerAiRemixRepository(
         changedDeck: MixerDeckId,
         changedSlot: SongMixerBetaEngine.StemSlot
     ): LiveEqFilterSyncResult {
-        val plan = manifold.solveRemixPlan(
+        val plan = open().solveRemixPlan(
             deckA = deckA,
             deckB = deckB,
             crossfader = 0f,
@@ -107,7 +124,7 @@ class PlaceholderMixerAiRemixRepository(
         changedDeck: MixerDeckId?,
         changedSlot: SongMixerBetaEngine.StemSlot?
     ): AiRemixSuggestion {
-        val plan = manifold.solveRemixPlan(
+        val plan = open().solveRemixPlan(
             deckA = state.deckA,
             deckB = state.deckB,
             crossfader = state.crossfader,
@@ -133,7 +150,7 @@ class PlaceholderMixerAiRemixRepository(
         state: SongMixerBetaState,
         history: List<AiMixChatMessage>
     ): AiMixChatReply {
-        val resolution = manifold.parseRemixChatPrompt(
+        val resolution = open().parseRemixChatPrompt(
             rawPrompt = userMessage,
             deckA = state.deckA,
             deckB = state.deckB,
@@ -152,6 +169,13 @@ class PlaceholderMixerAiRemixRepository(
             suggestedAction = suggestedAction,
             isSamplePlaceholder = false
         )
+    }
+
+    override fun close() {
+        synchronized(manifoldLock) {
+            runCatching { manifold?.close() }
+            manifold = null
+        }
     }
 
     private fun RemixDeckSettings.toDeckMixTarget(): DeckMixTarget = DeckMixTarget(

@@ -297,10 +297,8 @@ class CoreTenBandDspEngine(
         masterOverrideRightGain = Float.NaN
         stageWriteVersion++
         slot.version = stageWriteVersion
-        if (slot.rampTotalFrames > 0) {
-            isGainRamping = true
-        }
-        // Atomic release-publish to the audio thread (0 bytes allocated)
+        // Atomic release-publish to the audio thread (0 bytes allocated);
+        // isGainRamping is mutated exclusively on the audio thread in consumeStagedParametersZeroAlloc()/processStereoInterleaved().
         activeStageRef.set(slot)
 
         lastLookupLatencyUs = (System.nanoTime() - t0) / 1000.0f

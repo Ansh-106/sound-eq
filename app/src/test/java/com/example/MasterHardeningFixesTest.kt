@@ -11,10 +11,19 @@ import com.example.audio.StudioEqPipeline
 import com.example.data.StudioStorageRepository
 import com.example.data.YouTubeAudioSearchClient
 import com.example.dsp.AllGenreMusicManifold100M
+import com.example.dsp.CentroidBankEngine
+import com.example.dsp.DeviceAcousticManifold100M
+import com.example.dsp.DeviceMediaAgent
+import com.example.dsp.HardwareDspController
+import com.example.dsp.PhoneSpeakerManifold5M
+import com.example.dsp.SongIqEngine
 import com.example.model.AudioTarget
 import com.example.model.BetaDspMode
+import com.example.model.ConnectedOutputKind
+import com.example.model.DetectedOutputDevice
 import com.example.model.MasterDspMode
 import com.example.model.MediaTrackInfo
+import com.example.model.MidShiftSensitivity
 import com.example.model.SoundSeparationMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -468,14 +477,64 @@ class MasterHardeningFixesTest {
             )
         )
         assertFalse(
-            "Different package must not hijack an active non-zero session when currentTrackPackage is empty",
+            "Different package must not hijack the SAME active sessionId when currentTrackPackage is empty",
             StudioAudioService.shouldAcceptAudioEffectSessionOpen(
                 sourcePackage = "com.evil.spoof",
                 currentTrackPackage = "",
                 currentTrackPlaying = false,
                 hasActiveMediaPlayback = true,
                 activeSessionId = 702,
-                boundSessionOwnerPackage = "com.spotify.music"
+                boundSessionOwnerPackage = "com.spotify.music",
+                sessionId = 702
+            )
+        )
+        assertFalse(
+            "Different package must not hijack when previous owner is still actively playing",
+            StudioAudioService.shouldAcceptAudioEffectSessionOpen(
+                sourcePackage = "com.evil.spoof",
+                currentTrackPackage = "",
+                currentTrackPlaying = false,
+                hasActiveMediaPlayback = true,
+                activeSessionId = 702,
+                boundSessionOwnerPackage = "com.spotify.music",
+                sessionId = 705,
+                previousOwnerStillPlaying = true
+            )
+        )
+        assertFalse(
+            "Different package must be rejected when no media playback is active",
+            StudioAudioService.shouldAcceptAudioEffectSessionOpen(
+                sourcePackage = "com.google.android.apps.youtube.music",
+                currentTrackPackage = "",
+                currentTrackPlaying = false,
+                hasActiveMediaPlayback = false,
+                activeSessionId = 702,
+                boundSessionOwnerPackage = "com.spotify.music",
+                sessionId = 705
+            )
+        )
+        assertTrue(
+            "Legitimate player switch to a distinct new sessionId must succeed during active media playback when previous owner is not playing",
+            StudioAudioService.shouldAcceptAudioEffectSessionOpen(
+                sourcePackage = "com.google.android.apps.youtube.music",
+                currentTrackPackage = "",
+                currentTrackPlaying = false,
+                hasActiveMediaPlayback = true,
+                activeSessionId = 702,
+                boundSessionOwnerPackage = "com.spotify.music",
+                sessionId = 705,
+                boundSessionOpenedAtMs = 1_000L,
+                nowMs = 2_500L,
+                previousOwnerStillPlaying = false
+            )
+        )
+        assertFalse(
+            "Previous owner must not be able to spoof-close the newly switched player's session",
+            StudioAudioService.shouldAcceptAudioEffectSessionClose(
+                sourcePackage = "com.spotify.music",
+                sessionId = 705,
+                activeSessionId = 705,
+                boundSessionOwnerPackage = "com.google.android.apps.youtube.music"
             )
         )
 
@@ -557,7 +616,7 @@ class MasterHardeningFixesTest {
             assertEquals(702, StudioAudioRuntime.activeAudioSessionId.value)
             assertEquals("com.spotify.music", service.getBoundSessionOwnerPackageForTest())
 
-            // Real owner closing session 702 cleanly restores global mix session 0 and clears owner
+            // Real owner closing session 702 cleanly restores global mix session 0 and clears owner & timestamp
             receiver.onReceive(
                 app,
                 Intent(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION).apply {
@@ -567,10 +626,107 @@ class MasterHardeningFixesTest {
             )
             assertEquals(0, StudioAudioRuntime.activeAudioSessionId.value)
             assertNull(service.getBoundSessionOwnerPackageForTest())
+            assertEquals(0L, service.getBoundSessionOpenedAtMsForTest())
         } finally {
             StudioAudioRuntime.updateTrack(MediaTrackInfo())
             StudioAudioRuntime.bindAudioSession(0)
             controller.destroy()
+        }
+    }
+
+    @Test
+    fun deviceMediaAgent_tasteBlendedWidth_usesRemapDolbyWidthUnderDolbySynergy() {
+        val tempDir: File = Files.createTempDirectory("device_agent_dolby_width").toFile()
+        val bankEngine = CentroidBankEngine(File(tempDir, "centroids"))
+        val deviceManifold = DeviceAcousticManifold100M(File(tempDir, "device100m"))
+        val phoneManifold = PhoneSpeakerManifold5M(File(tempDir, "phone5m"))
+        val songIq = SongIqEngine(bankEngine, phoneManifold)
+        val agent = DeviceMediaAgent(deviceManifold, phoneManifold, songIq)
+        try {
+            val detected = DetectedOutputDevice(
+                target = AudioTarget.BLUETOOTH,
+                kind = ConnectedOutputKind.BLUETOOTH_HEADPHONES,
+                deviceName = "Sony WH-1000XM5",
+                rawType = 8
+            )
+            val fft = floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f)
+            fun resolveWithTaste(widthDelta: Float, dolbyActive: Boolean): Float {
+                val residual = StudioStorageRepository.DeviceTasteResidual(
+                    bandDeltas = List(10) { 0f },
+                    spatialWidthDelta = widthDelta,
+                    sampleCount = 6
+                )
+                return agent.resolveForDeviceAndContent(
+                    detected = detected,
+                    manualOverrides = emptyMap(),
+                    savedPreferredProfile = null,
+                    seedMemoryProfile = null,
+                    track = MediaTrackInfo(),
+                    fft7 = fft,
+                    sensitivity = MidShiftSensitivity.NORMAL,
+                    aiAccessEnabled = true,
+                    aiAutoEqEnabled = false,
+                    smartAutoActive = false,
+                    aiPresetsEnabled = false,
+                    aiMasterDspEnabled = false,
+                    aiIndustryRackEnabled = false,
+                    aiMsImagerEnabled = false,
+                    aiSubExciterEnabled = false,
+                    aiMultibandGlueEnabled = false,
+                    aiTruePeakLimiterEnabled = false,
+                    aiLrBalanceEnabled = false,
+                    aiBetaDspEnabled = false,
+                    aiSpatial3dEnabled = true,
+                    allowFlowAi = false,
+                    userOverrodeMaster = false,
+                    userOverrodeBeta = false,
+                    userOverrodeSpatial = false,
+                    userOverrodeStereo = false,
+                    userOverrodePresets = false,
+                    userOverrodeIndustryRack = false,
+                    userOverrodeMsImager = false,
+                    userOverrodeSubExciter = false,
+                    userOverrodeMultibandGlue = false,
+                    userOverrodeTruePeakLimiter = false,
+                    userOverrodeLrBalance = false,
+                    userOverrodeFlowMap = false,
+                    lockedFlowNodes = emptySet(),
+                    userPresets = emptyList(),
+                    hiddenBuiltInPresetIds = emptySet(),
+                    userPinnedBassBoost = false,
+                    userPinnedVocalClarity = false,
+                    userPinnedTrebleAir = false,
+                    userPinnedSpeakerProtection = false,
+                    dolbySynergyActive = dolbyActive,
+                    learnedTasteResidual = residual
+                ).baseProfile.spatialWidth
+            }
+
+            // Compute baseline raw width (without taste delta, dolby off) to verify exact remap formula
+            val neutralNonDolby = resolveWithTaste(widthDelta = 0f, dolbyActive = false)
+            val narrowDolby = resolveWithTaste(widthDelta = -0.35f, dolbyActive = true)
+            val wideDolby = resolveWithTaste(widthDelta = +0.35f, dolbyActive = true)
+
+            val w = StudioStorageRepository.TASTE_BLEND_WEIGHT
+            val maxW = StudioStorageRepository.TASTE_WIDTH_DELTA_MAX
+            val expectedNarrow = HardwareDspController.remapDolbyWidth(neutralNonDolby + (-0.35f).coerceIn(-maxW, maxW) * w)
+            val expectedWide = HardwareDspController.remapDolbyWidth(neutralNonDolby + 0.35f.coerceIn(-maxW, maxW) * w)
+
+            assertEquals(expectedNarrow, narrowDolby, 0.001f)
+            assertEquals(expectedWide, wideDolby, 0.001f)
+            assertTrue(
+                "Dolby Synergy taste width must stay inside cooperative 0.88..1.08 range (narrow=$narrowDolby, wide=$wideDolby)",
+                narrowDolby in 0.88f..1.08f && wideDolby in 0.88f..1.08f
+            )
+            assertTrue(
+                "Dolby Synergy learned taste must preserve dynamic width movement instead of flatlining at 1.08f (narrow=$narrowDolby, wide=$wideDolby)",
+                wideDolby > narrowDolby
+            )
+        } finally {
+            bankEngine.close()
+            deviceManifold.close()
+            phoneManifold.close()
+            tempDir.deleteRecursively()
         }
     }
 }
