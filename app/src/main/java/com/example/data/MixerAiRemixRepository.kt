@@ -35,11 +35,10 @@ data class AiMixChatReply(
 )
 
 /**
- * Single repository boundary for all Song Mixer (Beta) AI Remix Coaching & Chat calls.
+ * Repository boundary for Song Mixer (Beta) AI Remix Coaching & Chat calls.
  *
- * When Firebase AI Logic is enabled, a Gemini-backed implementation can plug into this interface
- * with zero UI or ViewModel refactoring. When Firebase is not enabled, [PlaceholderMixerAiRemixRepository]
- * provides live on-device complementary EQ/LPF/HPF sync and clearly labeled sample AI responses.
+ * Provides deterministic on-device complementary EQ/LPF/HPF sync and local 100T Remix Copilot
+ * guidance and chat responses with zero cloud dependencies.
  */
 interface MixerAiRemixRepository {
     val isCloudGeminiConnected: Boolean
@@ -65,9 +64,9 @@ interface MixerAiRemixRepository {
 }
 
 /**
- * Local/placeholder implementation used when Firebase AI Logic is not enabled.
+ * Local offline 100T Remix Copilot repository implementation.
  * Performs deterministic DSP EQ & LPF/HPF complementary matching on-device and returns
- * clearly labeled sample AI remix guidance and chat responses.
+ * clean local remix guidance and chat responses.
  */
 class PlaceholderMixerAiRemixRepository : MixerAiRemixRepository {
 
@@ -298,7 +297,7 @@ class PlaceholderMixerAiRemixRepository : MixerAiRemixRepository {
             deckATarget = targetA,
             deckBTarget = targetB,
             quickActions = quickActions,
-            isSamplePlaceholder = true
+            isSamplePlaceholder = false
         )
     }
 
@@ -355,9 +354,9 @@ class PlaceholderMixerAiRemixRepository : MixerAiRemixRepository {
         }
 
         return AiMixChatReply(
-            text = "[Sample AI • Enable Firebase for live Gemini]\n$body",
+            text = body,
             suggestedAction = action,
-            isSamplePlaceholder = true
+            isSamplePlaceholder = false
         )
     }
 

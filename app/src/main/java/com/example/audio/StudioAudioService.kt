@@ -283,7 +283,7 @@ class StudioAudioService : Service() {
         registerSystemCallbacks()
         refreshDetectedAudioOutput()
         StudioAudioRuntime.refreshMusicVolumeRatio(applicationContext)
-        StudioAudioRuntime.refreshDolbyAtmosState(applicationContext)
+        dispatchDolbyAtmosRefreshAsync()
 
         StudioEqPipeline.setAiAccessEnabled(StudioAudioRuntime.aiAccessEnabled)
         StudioAudioRuntime.applyHardwareProfile(

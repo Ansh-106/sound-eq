@@ -2260,6 +2260,57 @@ class DspEngineUnitTest {
     }
 
     @Test
+    fun coreTenBandDspEngine_eightSlotStagingRing_skipsActiveReadingAndLastConsumedSlotsDuringRapidBursts() {
+        val tempDir = java.nio.file.Files.createTempDirectory("studio_eq_stage_ring_8_test").toFile()
+        val engine = CoreTenBandDspEngine(bankDir = tempDir, sampleRateHz = 48_000)
+        try {
+            assertEquals("Staging ring must be expanded to 8 slots", 8, engine.stageRingSizeForTest())
+            val baseProfile = DeviceProfile.defaultFor(AudioTarget.WIRED_USB).copy(
+                profileName = "Ring Base",
+                bands = listOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
+            )
+            val pcm = FloatArray(128 * 2)
+
+            // Publish and consume an initial snapshot so lastConsumedSlot is populated
+            engine.configureFromProfile(baseProfile, bypass = false)
+            engine.processStereoInterleaved(pcm, 128)
+            val consumedIdx = engine.lastConsumedSlotIndexForTest()
+            assertTrue("Audio thread must record lastConsumedSlot (got $consumedIdx)", consumedIdx in 0..7)
+
+            // Pin an additional distinct slot as an in-flight audio-thread read
+            val pinnedReadingIdx = (consumedIdx + 3) and 7
+            engine.pinReadingSlotForTest(pinnedReadingIdx)
+
+            // Rapidly burst 64 slider updates without audio-thread consumption
+            for (step in 0 until 64) {
+                val prevActiveIdx = engine.activeStageSlotIndexForTest()
+                val gain = ((step % 25) - 12) * 0.5f
+                val burstProfile = baseProfile.copy(
+                    bands = listOf(gain, 0f, -gain * 0.5f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
+                )
+                engine.configureFromProfile(burstProfile, bypass = false)
+                val writtenIdx = engine.stageWriteSlotIndexForTest()
+                assertTrue("Written slot ($writtenIdx) must never overwrite prev active slot ($prevActiveIdx)", writtenIdx != prevActiveIdx)
+                assertTrue("Written slot ($writtenIdx) must never overwrite lastConsumedSlot ($consumedIdx)", writtenIdx != consumedIdx)
+                assertTrue("Written slot ($writtenIdx) must never overwrite in-flight reading slot ($pinnedReadingIdx)", writtenIdx != pinnedReadingIdx)
+            }
+
+            // Release pinned slot and consume latest burst snapshot cleanly
+            engine.pinReadingSlotForTest(null)
+            engine.processStereoInterleaved(pcm, 128)
+            assertEquals(
+                "After consuming burst, lastConsumedSlot must match latest published active slot",
+                engine.activeStageSlotIndexForTest(),
+                engine.lastConsumedSlotIndexForTest()
+            )
+        } finally {
+            engine.pinReadingSlotForTest(null)
+            engine.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun studioEqPipeline_coalescesContinuousSliderDrags_flushesFinalValue_andDispatchesBypassImmediately() {
         val pipeline = com.example.audio.StudioEqPipeline
         val base = DeviceProfile.defaultFor(AudioTarget.WIRED_USB).copy(

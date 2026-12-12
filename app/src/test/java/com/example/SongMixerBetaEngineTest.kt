@@ -3040,6 +3040,36 @@ class SongMixerBetaViewModelLifecycleTest {
         }
     }
 
+    @Test
+    fun mixerAiRemixRepository_returnsCleanLocal100tRepliesWithNoFirebasePlaceholderText() = kotlinx.coroutines.runBlocking {
+        val repo = com.example.data.PlaceholderMixerAiRemixRepository()
+        val state = com.example.model.SongMixerBetaState(
+            deckA = com.example.model.DeckUiState(
+                deckId = MixerDeckId.DECK_A,
+                trackTitle = "Track One",
+                isLoaded = true,
+                detectedBpm = 124f
+            ),
+            deckB = com.example.model.DeckUiState(
+                deckId = MixerDeckId.DECK_B,
+                trackTitle = "Track Two",
+                isLoaded = true,
+                detectedBpm = 124f
+            )
+        )
+        val suggestion = repo.suggestRemixAdjustments(state, MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS)
+        assertFalse("Suggestion must not be flagged as sample placeholder", suggestion.isSamplePlaceholder)
+        assertFalse("Suggestion headline must not reference Firebase", suggestion.headline.contains("Firebase", ignoreCase = true))
+        assertFalse("Suggestion reason must not reference Firebase", suggestion.reason.contains("Firebase", ignoreCase = true))
+
+        val reply = repo.sendChatMessage("Deck 1 vocals with Deck 2 beat", state, emptyList())
+        assertFalse("Chat reply must not be flagged as sample placeholder", reply.isSamplePlaceholder)
+        assertFalse("Chat reply must not contain '[Sample AI'", reply.text.contains("Sample AI", ignoreCase = true))
+        assertFalse("Chat reply must not mention Firebase", reply.text.contains("Firebase", ignoreCase = true))
+        assertTrue("Chat reply must contain actionable local remix guidance", reply.text.isNotBlank())
+        assertNotNull("Chat reply must attach a concrete quick action", reply.suggestedAction)
+    }
+
     private fun waitUntil(timeoutMs: Long, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {

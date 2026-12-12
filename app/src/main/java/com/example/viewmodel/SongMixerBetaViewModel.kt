@@ -16,19 +16,13 @@ import androidx.lifecycle.viewModelScope
 import com.example.audio.StudioAudioRuntime
 import com.example.audio.StudioAudioService
 import com.example.audio.StudioEqPipeline
-import com.example.data.MixerAiRemixRepository
-import com.example.data.PlaceholderMixerAiRemixRepository
 import com.example.data.YouTubeAudioSearchClient
 import com.example.data.YouTubeAudioTrack
 import com.example.dsp.NeuralStemSeparator
 import com.example.dsp.RemixCopilotManifold100T
 import com.example.dsp.SongMixerBetaEngine
-import com.example.model.AiMixChatMessage
-import com.example.model.AiRemixCoachState
-import com.example.model.AiRemixQuickAction
 import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
-import com.example.model.DeckMixTarget
 import com.example.model.DeckUiState
 import com.example.model.HybridMixerMode
 import com.example.model.LiveDjFxState
@@ -104,8 +98,6 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     @Volatile private var deckBSepState: DeckSeparationProgress = DeckSeparationProgress()
     @Volatile private var isExitingAndWiping: Boolean = false
 
-    @Volatile internal var aiRemixRepository: MixerAiRemixRepository = PlaceholderMixerAiRemixRepository()
-    @Volatile private var aiCoachState: AiRemixCoachState = AiRemixCoachState()
     @Volatile private var remixCopilotManifold: RemixCopilotManifold100T? = null
     @Volatile private var aiCopilotState: MixerAiCopilotState = MixerAiCopilotState()
     private var aiChatMsgCounter: Int = 0
@@ -128,8 +120,6 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     private var modelDownloadJob: Job? = null
     private var prewarmJob: Job? = null
     private var copilotInitJob: Job? = null
-    private var aiSuggestionJob: Job? = null
-    private var aiChatJob: Job? = null
 
     private val audioManager: AudioManager? by lazy {
         application.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -1699,71 +1689,6 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    // Legacy compatibility delegates
-    fun toggleAiRemixCoachVisible() {
-        toggleCopilotFloatingBoxExpanded()
-    }
-
-    fun setAiRemixCoachExpanded(expanded: Boolean) {
-        setCopilotFloatingBoxExpanded(expanded)
-    }
-
-    fun setAiRemixCoachTab(tab: Int) {
-        setCopilotChatOpen(tab == 1)
-    }
-
-    fun setAiEqFilterAutoSyncEnabled(enabled: Boolean) {
-        setAiFullAccessEnabled(enabled)
-    }
-
-    fun refreshAiRemixSuggestion(
-        changedDeck: MixerDeckId? = null,
-        changedSlot: SongMixerBetaEngine.StemSlot? = null
-    ) {
-        refreshCopilotSuggestion(changedDeck, changedSlot)
-    }
-
-    fun applyAiRemixQuickAction(action: AiRemixQuickAction) {
-        val activeEngine = engine ?: return
-        if (isExitingAndWiping) return
-        val snap = activeEngine.snapshotState()
-        applyDeckMixTarget(activeEngine, MixerDeckId.DECK_A, snap.deckA, action.deckATarget)
-        applyDeckMixTarget(activeEngine, MixerDeckId.DECK_B, snap.deckB, action.deckBTarget)
-        activeEngine.setStatusMessage("AI Applied: ${action.label}")
-        syncSnapshot()
-    }
-
-    fun sendAiRemixChatMessage(rawMessage: String) {
-        sendCopilotChatMessage(rawMessage)
-    }
-
-    private fun applyDeckMixTarget(
-        activeEngine: SongMixerBetaEngine,
-        deck: MixerDeckId,
-        current: DeckUiState,
-        target: DeckMixTarget
-    ) {
-        if (current.vocalsSolo) activeEngine.toggleStemSolo(deck, SongMixerBetaEngine.StemSlot.VOCALS)
-        if (current.drumsSolo) activeEngine.toggleStemSolo(deck, SongMixerBetaEngine.StemSlot.DRUMS)
-        if (current.harmonicsSolo) activeEngine.toggleStemSolo(deck, SongMixerBetaEngine.StemSlot.HARMONICS)
-        if (current.vocalsMuted != target.vocalsMuted) {
-            activeEngine.toggleStemMute(deck, SongMixerBetaEngine.StemSlot.VOCALS)
-        }
-        if (current.drumsMuted != target.drumsMuted) {
-            activeEngine.toggleStemMute(deck, SongMixerBetaEngine.StemSlot.DRUMS)
-        }
-        if (current.harmonicsMuted != target.harmonicsMuted) {
-            activeEngine.toggleStemMute(deck, SongMixerBetaEngine.StemSlot.HARMONICS)
-        }
-        activeEngine.setStemGain(deck, SongMixerBetaEngine.StemSlot.VOCALS, target.vocalsGain)
-        activeEngine.setStemGain(deck, SongMixerBetaEngine.StemSlot.DRUMS, target.drumsGain)
-        activeEngine.setStemGain(deck, SongMixerBetaEngine.StemSlot.HARMONICS, target.harmonicsGain)
-        activeEngine.setClassicEqGain(deck, SongMixerBetaEngine.EqSlot.LOW, target.eqLowGain)
-        activeEngine.setClassicEqGain(deck, SongMixerBetaEngine.EqSlot.MID, target.eqMidGain)
-        activeEngine.setClassicEqGain(deck, SongMixerBetaEngine.EqSlot.HIGH, target.eqHighGain)
-        activeEngine.setFilterPosition(deck, target.filterPosition)
-    }
-
     fun setMuteFxEchoEnabled(deck: MixerDeckId, enabled: Boolean) {
         engine?.setMuteFxEchoEnabled(deck, enabled)
         syncSnapshot()
@@ -1891,10 +1816,6 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             prewarmJob = null
             copilotInitJob?.cancel()
             copilotInitJob = null
-            aiSuggestionJob?.cancel()
-            aiSuggestionJob = null
-            aiChatJob?.cancel()
-            aiChatJob = null
             cancelAllSeparationJobs()
             uiTickerJob?.cancel()
             uiTickerJob = null
@@ -1916,7 +1837,6 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             neuralModelDownloadProgress = 0f
             deckASepState = DeckSeparationProgress()
             deckBSepState = DeckSeparationProgress()
-            aiCoachState = AiRemixCoachState()
             aiCopilotState = MixerAiCopilotState()
             resumeDeckAOnFocusGain = false
             resumeDeckBOnFocusGain = false
@@ -2064,7 +1984,6 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 isNeuralModelDownloaded = isNeuralModelDownloaded,
                 isDownloadingNeuralModel = isDownloadingNeuralModel,
                 neuralModelDownloadProgress = neuralModelDownloadProgress,
-                aiRemixCoach = aiCoachState,
                 aiCopilot = aiCopilotState
             )
         }
@@ -2100,7 +2019,6 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             isNeuralModelDownloaded = isNeuralModelDownloaded,
             isDownloadingNeuralModel = isDownloadingNeuralModel,
             neuralModelDownloadProgress = neuralModelDownloadProgress,
-            aiRemixCoach = aiCoachState,
             aiCopilot = aiCopilotState
         )
     }

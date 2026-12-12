@@ -76,9 +76,11 @@ class CoreTenBandDspEngine(
 
     private var coeffReader: MappedLutBankReader? = null
 
-    // Lock-free 4-slot pre-allocated staging ring (0 bytes allocated on configure or process)
-    private val stageSlots = Array(4) { StageSnapshot() }
+    // Lock-free 8-slot pre-allocated staging ring (0 bytes allocated on configure or process)
+    private val stageSlots = Array(STAGE_RING_SIZE) { StageSnapshot() }
     private val activeStageRef = AtomicReference(stageSlots[0])
+    @Volatile private var readingStageSlot: StageSnapshot? = null
+    @Volatile private var lastConsumedSlot: StageSnapshot? = null
     private var stageWriteSlotIndex: Int = 0
     private var stageWriteVersion: Long = 0L
     private var appliedStageVersion: Long = 0L
@@ -210,7 +212,20 @@ class CoreTenBandDspEngine(
         val reader = coeffReader ?: return
         val t0 = System.nanoTime()
 
-        stageWriteSlotIndex = (stageWriteSlotIndex + 1) and 3
+        val activeSlot = activeStageRef.get()
+        val inFlightSlot = readingStageSlot
+        val consumedSlot = lastConsumedSlot
+        var candidateIndex = (stageWriteSlotIndex + 1) and STAGE_RING_MASK
+        var attempts = 0
+        while (attempts < STAGE_RING_SIZE) {
+            val candidate = stageSlots[candidateIndex]
+            if (candidate !== activeSlot && candidate !== inFlightSlot && candidate !== consumedSlot) {
+                break
+            }
+            candidateIndex = (candidateIndex + 1) and STAGE_RING_MASK
+            attempts++
+        }
+        stageWriteSlotIndex = candidateIndex
         val slot = stageSlots[stageWriteSlotIndex]
 
         slot.bypassEnabled = bypass
@@ -344,6 +359,7 @@ class CoreTenBandDspEngine(
         val staged = activeStageRef.get()
         val version = staged.version
         if (version == appliedStageVersion) return
+        readingStageSlot = staged
 
         audioTargetPreamp = sanitize(staged.preampLinear, 1.0f).coerceIn(0.1f, 2.0f)
         audioTargetLeftGain = sanitize(staged.leftGain, 1.0f).coerceIn(0.0f, 2.0f)
@@ -446,6 +462,8 @@ class CoreTenBandDspEngine(
         }
 
         appliedStageVersion = version
+        lastConsumedSlot = staged
+        readingStageSlot = null
     }
 
     /**
@@ -635,6 +653,30 @@ class CoreTenBandDspEngine(
         return floatArrayOf(b0[b], b1[b], b2[b], a1[b], a2[b])
     }
 
+    internal fun stageRingSizeForTest(): Int = stageSlots.size
+
+    internal fun stageWriteSlotIndexForTest(): Int = stageWriteSlotIndex
+
+    internal fun activeStageSlotIndexForTest(): Int {
+        val current = activeStageRef.get()
+        for (i in 0 until stageSlots.size) {
+            if (stageSlots[i] === current) return i
+        }
+        return -1
+    }
+
+    internal fun lastConsumedSlotIndexForTest(): Int {
+        val consumed = lastConsumedSlot ?: return -1
+        for (i in 0 until stageSlots.size) {
+            if (stageSlots[i] === consumed) return i
+        }
+        return -1
+    }
+
+    internal fun pinReadingSlotForTest(slotIndex: Int?) {
+        readingStageSlot = if (slotIndex == null) null else stageSlots[slotIndex and STAGE_RING_MASK]
+    }
+
     @Synchronized
     override fun close() {
         runCatching { coeffReader?.close() }
@@ -670,6 +712,8 @@ class CoreTenBandDspEngine(
         private const val PEAKING_Q = 1.4142135f
         private const val PARAM_SMOOTH_TIME_SEC = 0.010
         private const val MICRO_RAMP_MS = 10L
+        private const val STAGE_RING_SIZE = 8
+        private const val STAGE_RING_MASK = STAGE_RING_SIZE - 1
 
         /**
          * Computes live 360° acoustic geometry (stage balance, angular spread, mean distance)

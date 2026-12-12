@@ -76,7 +76,6 @@ import com.example.model.DeckControlMode
 import com.example.model.DeckUiState
 import com.example.model.HybridMixerMode
 import com.example.model.LiveStemFocus
-import com.example.model.AiRemixQuickAction
 import com.example.model.MixerDeckId
 import com.example.model.RemixQuickAction
 import com.example.model.RemixSuggestionPlan
@@ -154,13 +153,6 @@ fun SongMixerBetaScreen(
     onToggleSaveYouTubeTrack: ((YouTubeAudioTrack) -> Unit)? = null,
     onTogglePreviewYouTubeTrack: ((YouTubeAudioTrack) -> Unit)? = null,
     onToggleYouTubePreviewPlayPause: (() -> Unit)? = null,
-    onToggleAiRemixCoach: (() -> Unit)? = null,
-    onSetAiRemixCoachExpanded: ((Boolean) -> Unit)? = null,
-    onSetAiRemixCoachTab: ((Int) -> Unit)? = null,
-    onSetAiEqFilterAutoSync: ((Boolean) -> Unit)? = null,
-    onRefreshAiRemixSuggestion: (() -> Unit)? = null,
-    onApplyAiRemixQuickAction: ((AiRemixQuickAction) -> Unit)? = null,
-    onSendAiRemixChatMessage: ((String) -> Unit)? = null,
     onToggleAiFullAccess: ((Boolean) -> Unit)? = null,
     onSetCopilotExpanded: ((Boolean) -> Unit)? = null,
     onToggleCopilotChat: (() -> Unit)? = null,
@@ -342,9 +334,14 @@ fun SongMixerBetaScreen(
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // 1. Slim Fullscreen Top Strip (Exit | LIVE FX / DUAL DECK | AI & AI MIX | YouTube Audio Search)
-            val handleToggleAiCoach: () -> Unit = onToggleAiRemixCoach ?: {
-                SongMixerBetaViewModel.activeInstance?.toggleAiRemixCoachVisible()
+            // 1. Slim Fullscreen Top Strip (Exit | LIVE FX / DUAL DECK | AI & 100T AI | YouTube Audio Search)
+            val handleToggleCopilot: () -> Unit = {
+                val expandCb = onSetCopilotExpanded
+                if (expandCb != null) {
+                    expandCb(!latestState.aiCopilot.isFloatingBoxExpanded)
+                } else {
+                    SongMixerBetaViewModel.activeInstance?.toggleCopilotFloatingBoxExpanded()
+                }
             }
             SlimConsoleTopStrip(
                 state = staticState,
@@ -353,7 +350,7 @@ fun SongMixerBetaScreen(
                 onSelectMode = handleModeChange,
                 onToggleNeuralStems = handleToggleNeuralStems,
                 onClearNeuralAiModel = onClearNeuralAiModel,
-                onToggleAiRemixCoach = handleToggleAiCoach,
+                onToggleCopilot = handleToggleCopilot,
                 onOpenYouTubeSearch = handleOpenYouTubeOverlay,
                 onBackToStudio = onBackToStudio
             )
@@ -580,7 +577,7 @@ private fun SlimConsoleTopStrip(
     onSelectMode: (HybridMixerMode) -> Unit,
     onToggleNeuralStems: () -> Unit,
     onClearNeuralAiModel: () -> Unit,
-    onToggleAiRemixCoach: () -> Unit,
+    onToggleCopilot: () -> Unit,
     onOpenYouTubeSearch: () -> Unit,
     onBackToStudio: () -> Unit
 ) {
@@ -702,7 +699,7 @@ private fun SlimConsoleTopStrip(
                 modifier = Modifier
                     .height(32.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = onToggleAiRemixCoach)
+                    .clickable(onClick = onToggleCopilot)
                     .testTag("open_ai_remix_coach_button")
             ) {
                 Row(
