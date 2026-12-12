@@ -98,6 +98,12 @@ class NeuralStemSeparator(private val context: Context) {
     private var cachedInputName: String = "x"
 
     @Volatile
+    private var cachedModelPath: String? = null
+
+    @Volatile
+    private var cachedModelGeometry: DetectedModelGeometry = defaultSpleeterGeometry()
+
+    @Volatile
     private var cachedDimF: Int = SPLEETER_DIM_F
 
     @Volatile
@@ -132,6 +138,9 @@ class NeuralStemSeparator(private val context: Context) {
 
     @Volatile
     internal var testSkipModelValidation: Boolean = false
+
+    @Volatile
+    internal var testModelGeometry: DetectedModelGeometry? = null
 
     private fun getOrCreateModelHttpClient(): OkHttpClient =
         createdHttpClient ?: synchronized(sessionLock) {
@@ -340,6 +349,10 @@ class NeuralStemSeparator(private val context: Context) {
             ortSession = null
             runCatching { ortEnv?.close() }
             ortEnv = null
+            cachedModelPath = null
+            cachedModelGeometry = defaultSpleeterGeometry()
+            cachedDimF = SPLEETER_DIM_F
+            cachedDimT = SPLEETER_DIM_T
             clientToClose = createdHttpClient
             createdHttpClient = null
         }
@@ -728,14 +741,22 @@ class NeuralStemSeparator(private val context: Context) {
                         ensureSessionLocked(task.modelFile)
                     }
 
-                    val dimF = cachedDimF.coerceIn(SPLEETER_DIM_F, SPLEETER_HALF_BINS)
-                    val dimT = cachedDimT.coerceIn(64, SPLEETER_DIM_T)
-                    val activeScratch = scratch?.takeIf { it.dimF == dimF && it.dimT == dimT }
-                        ?: ChunkScratchBuffers(
-                            dimF = dimF,
-                            dimT = dimT,
-                            workerCount = 4
-                        ).also { scratch = it }
+                    val geom = if (customRunner != null) {
+                        testModelGeometry ?: defaultSpleeterGeometry()
+                    } else {
+                        cachedModelGeometry
+                    }
+                    val isMdxComplex = geom.mode == ModelMode.MDX_COMPLEX_STFT
+                    val dimF = geom.dimF
+                    val dimT = geom.dimT
+                    val activeScratch = scratch?.takeIf {
+                        it.dimF == dimF && it.dimT == dimT && it.isMdxComplex == isMdxComplex
+                    } ?: ChunkScratchBuffers(
+                        dimF = dimF,
+                        dimT = dimT,
+                        workerCount = 4,
+                        isMdxComplex = isMdxComplex
+                    ).also { scratch = it }
 
                     if (!task.filesInitialized) {
                         task.openFilesAndPreallocate()
@@ -881,7 +902,7 @@ class NeuralStemSeparator(private val context: Context) {
 
         if (task.cancelled.get()) return false
 
-        // 2. Run ONNX Spleeter INT8 inference + build Ideal Ratio Mask in-place inside inputDirectBuffer
+        // 2. Run ONNX inference (MDX-Net complex vocal spectrum or Spleeter magnitude -> Wiener mask)
         scratch.inputDirectBuffer.rewind()
         if (customRunner != null) {
             customRunner.inferChunk(
@@ -891,7 +912,11 @@ class NeuralStemSeparator(private val context: Context) {
                 dimF = dimF,
                 dimT = dimT
             ) { outFb ->
-                scratch.buildMaskInPlaceFrom(outFb)
+                if (scratch.isMdxComplex) {
+                    scratch.copyOutputDirectInPlaceFrom(outFb)
+                } else {
+                    scratch.buildMaskInPlaceFrom(outFb)
+                }
             }
         } else {
             inferenceLock.lock()
@@ -907,9 +932,13 @@ class NeuralStemSeparator(private val context: Context) {
                     res.use { result ->
                         val outTensor = result[0] as? OnnxTensor
                             ?: throw IllegalStateException("Unexpected ONNX output tensor type")
-                        // Compute float32 Ideal Ratio Mask in-place into inputDirectBuffer in 16 KB blocks
-                        // so native ORT result closes immediately with 0 MB extra heap allocation.
-                        scratch.buildMaskInPlaceFrom(outTensor.floatBuffer)
+                        if (scratch.isMdxComplex) {
+                            scratch.copyOutputDirectInPlaceFrom(outTensor.floatBuffer)
+                        } else {
+                            // Compute float32 Soft Wiener Mask in-place into inputDirectBuffer in 16 KB blocks
+                            // so native ORT result closes immediately with 0 MB extra heap allocation.
+                            scratch.buildMaskInPlaceFrom(outTensor.floatBuffer)
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
@@ -1007,6 +1036,7 @@ class NeuralStemSeparator(private val context: Context) {
         val dimF = scratch.dimF
         val hop = scratch.hop
         val nFft = scratch.nFft
+        val isMdxComplex = scratch.isMdxComplex
         val channelStride = dimT * dimF
         val workerCount = scratch.stftWorkers.size
         val hannWindow = scratch.hannWindow
@@ -1025,46 +1055,90 @@ class NeuralStemSeparator(private val context: Context) {
                             val worker = scratch.stftWorkers[w]
                             val re = worker.fftRe
                             val im = worker.fftIm
-                            val fft = worker.fft
-                            val rowL = worker.rowL
-                            val rowR = worker.rowR
-                            val viewL = directBuf.duplicate()
-                            val viewR = directBuf.duplicate()
-                            viewL.position(tStart * dimF)
-                            viewR.position(channelStride + tStart * dimF)
+                            if (isMdxComplex) {
+                                val fft7680 = worker.fft7680
+                                    ?: throw IllegalStateException("MixedRadix7680Fft unavailable")
+                                val view = directBuf.duplicate()
+                                val ch0Base = 0
+                                val ch1Base = channelStride
+                                val ch2Base = channelStride * 2
+                                val ch3Base = channelStride * 3
+                                var t = tStart
+                                while (t < tEnd) {
+                                    val sOff = t * hop
+                                    var n = 0
+                                    while (n < nFft) {
+                                        val wv = hannWindow[n] * INV_SHORT_MAX
+                                        re[n] = mixPcmL[sOff + n] * wv
+                                        im[n] = mixPcmR[sOff + n] * wv
+                                        n++
+                                    }
+                                    fft7680.forwardInPlace(re, im)
 
-                            var t = tStart
-                            while (t < tEnd) {
-                                val sOff = t * hop
-                                var n = 0
-                                while (n < nFft) {
-                                    val wv = hannWindow[n] * INV_SHORT_MAX
-                                    re[n] = mixPcmL[sOff + n] * wv
-                                    im[n] = mixPcmR[sOff + n] * wv
-                                    n++
-                                }
-                                fft.forwardInPlace(re, im)
+                                    // DC bin (k = 0): purely real L and R packed in [re[0], im[0]]
+                                    view.put(ch0Base + t, re[0])
+                                    view.put(ch1Base + t, 0f)
+                                    view.put(ch2Base + t, im[0])
+                                    view.put(ch3Base + t, 0f)
 
-                                rowL[0] = abs(re[0])
-                                rowR[0] = abs(im[0])
-                                var k = 1
-                                while (k < dimF) {
-                                    val kc = nFft - k
-                                    val zrk = re[k]
-                                    val zik = im[k]
-                                    val zrc = re[kc]
-                                    val zic = im[kc]
-                                    val lRe = 0.5f * (zrk + zrc)
-                                    val lIm = 0.5f * (zik - zic)
-                                    val rRe = 0.5f * (zik + zic)
-                                    val rIm = 0.5f * (zrc - zrk)
-                                    rowL[k] = sqrt(lRe * lRe + lIm * lIm)
-                                    rowR[k] = sqrt(rRe * rRe + rIm * rIm)
-                                    k++
+                                    var k = 1
+                                    while (k < dimF) {
+                                        val kc = nFft - k
+                                        val zrk = re[k]
+                                        val zik = im[k]
+                                        val zrc = re[kc]
+                                        val zic = im[kc]
+                                        val ftIdx = k * dimT + t
+                                        view.put(ch0Base + ftIdx, 0.5f * (zrk + zrc))
+                                        view.put(ch1Base + ftIdx, 0.5f * (zik - zic))
+                                        view.put(ch2Base + ftIdx, 0.5f * (zik + zic))
+                                        view.put(ch3Base + ftIdx, 0.5f * (zrc - zrk))
+                                        k++
+                                    }
+                                    t++
                                 }
-                                viewL.put(rowL, 0, dimF)
-                                viewR.put(rowR, 0, dimF)
-                                t++
+                            } else {
+                                val fft4096 = worker.fft
+                                val rowL = worker.rowL
+                                val rowR = worker.rowR
+                                val viewL = directBuf.duplicate()
+                                val viewR = directBuf.duplicate()
+                                viewL.position(tStart * dimF)
+                                viewR.position(channelStride + tStart * dimF)
+
+                                var t = tStart
+                                while (t < tEnd) {
+                                    val sOff = t * hop
+                                    var n = 0
+                                    while (n < nFft) {
+                                        val wv = hannWindow[n] * INV_SHORT_MAX
+                                        re[n] = mixPcmL[sOff + n] * wv
+                                        im[n] = mixPcmR[sOff + n] * wv
+                                        n++
+                                    }
+                                    fft4096.forwardInPlace(re, im)
+
+                                    rowL[0] = abs(re[0])
+                                    rowR[0] = abs(im[0])
+                                    var k = 1
+                                    while (k < dimF) {
+                                        val kc = nFft - k
+                                        val zrk = re[k]
+                                        val zik = im[k]
+                                        val zrc = re[kc]
+                                        val zic = im[kc]
+                                        val lRe = 0.5f * (zrk + zrc)
+                                        val lIm = 0.5f * (zik - zic)
+                                        val rRe = 0.5f * (zik + zic)
+                                        val rIm = 0.5f * (zrc - zrk)
+                                        rowL[k] = sqrt(lRe * lRe + lIm * lIm)
+                                        rowR[k] = sqrt(rRe * rRe + rIm * rIm)
+                                        k++
+                                    }
+                                    viewL.put(rowL, 0, dimF)
+                                    viewR.put(rowR, 0, dimF)
+                                    t++
+                                }
                             }
                         }
                     )
@@ -1086,15 +1160,16 @@ class NeuralStemSeparator(private val context: Context) {
         validStart: Int,
         validEnd: Int
     ) {
+        val isMdxComplex = scratch.isMdxComplex
         val dimT = scratch.dimT
         val dimF = scratch.dimF
         val hop = scratch.hop
         val nFft = scratch.nFft
-        val seamLen = nFft - hop // 3,072 samples overlap between adjacent workers
+        val seamLen = nFft - hop
         val channelStride = dimT * dimF
         val workerCount = scratch.stftWorkers.size
         val hannWindow = scratch.hannWindow
-        val synthWindow = scratch.synthWindow
+        val synthWindow = if (isMdxComplex) hannWindow else scratch.synthWindow
         val mixPcmL = scratch.mixPcmL
         val mixPcmR = scratch.mixPcmR
         val directMaskBuf = scratch.inputDirectBuffer
@@ -1132,135 +1207,117 @@ class NeuralStemSeparator(private val context: Context) {
                                 worker.clearSeams()
                                 val re = worker.fftRe
                                 val im = worker.fftIm
-                                val fft = worker.fft
-                                var prevL = worker.prevRowL
-                                var prevR = worker.prevRowR
-                                var curL = worker.rowL
-                                var curR = worker.rowR
-                                var nextL = worker.nextRowL
-                                var nextR = worker.nextRowR
                                 val leftL = worker.leftSeamL
                                 val leftR = worker.leftSeamR
                                 val rightL = worker.rightSeamL
                                 val rightR = worker.rightSeamR
-                                val maskViewL = directMaskBuf.duplicate()
-                                val maskViewR = directMaskBuf.duplicate()
 
-                                // Pre-load 3-frame temporal mask window (tStart-1, tStart, tStart+1)
-                                // so isolated 1-frame snare/hi-hat transients are crushed cleanly.
-                                readMaskRowClamped(maskViewL, 0, tStart - 1, dimT, dimF, prevL)
-                                readMaskRowClamped(maskViewR, channelStride, tStart - 1, dimT, dimF, prevR)
-                                readMaskRowClamped(maskViewL, 0, tStart, dimT, dimF, curL)
-                                readMaskRowClamped(maskViewR, channelStride, tStart, dimT, dimF, curR)
+                                if (isMdxComplex) {
+                                    val fft7680 = worker.fft7680
+                                        ?: throw IllegalStateException("MixedRadix7680Fft unavailable")
+                                    val specView = directMaskBuf.duplicate()
+                                    val ch0Base = 0
+                                    val ch1Base = channelStride
+                                    val ch2Base = channelStride * 2
+                                    val ch3Base = channelStride * 3
 
-                                var t = tStart
-                                while (t < tEnd) {
-                                    readMaskRowClamped(maskViewL, 0, t + 1, dimT, dimF, nextL)
-                                    readMaskRowClamped(maskViewR, channelStride, t + 1, dimT, dimF, nextR)
+                                    var t = tStart
+                                    while (t < tEnd) {
+                                        // DC bin zeroed from VOC to block subsonic DC offset
+                                        re[0] = 0f
+                                        im[0] = 0f
+                                        var k = 1
+                                        while (k < dimF) {
+                                            val ftIdx = k * dimT + t
+                                            val lRe = sanitizeFinite(specView.get(ch0Base + ftIdx))
+                                            val lIm = sanitizeFinite(specView.get(ch1Base + ftIdx))
+                                            val rRe = sanitizeFinite(specView.get(ch2Base + ftIdx))
+                                            val rIm = sanitizeFinite(specView.get(ch3Base + ftIdx))
+                                            val kc = nFft - k
+                                            re[k] = lRe - rIm
+                                            im[k] = lIm + rRe
+                                            re[kc] = lRe + rIm
+                                            im[kc] = -lIm + rRe
+                                            k++
+                                        }
+                                        Arrays.fill(re, dimF, nFft - dimF + 1, 0f)
+                                        Arrays.fill(im, dimF, nFft - dimF + 1, 0f)
 
-                                    val sOff = t * hop
-                                    var n = 0
-                                    while (n < nFft) {
-                                        val wv = hannWindow[n] * INV_SHORT_MAX
-                                        re[n] = mixPcmL[sOff + n] * wv
-                                        im[n] = mixPcmR[sOff + n] * wv
-                                        n++
-                                    }
-                                    fft.forwardInPlace(re, im)
+                                        fft7680.inverseInPlace(re, im)
 
-                                    // DC bin (0 Hz): zeroed from VOC to prevent sub/DC thump leakage
-                                    re[0] = 0f
-                                    im[0] = 0f
-
-                                    var anchorL = 0f
-                                    var anchorR = 0f
-                                    val anchorStart = (dimF - 16).coerceAtLeast(1)
-
-                                    var k = 1
-                                    while (k < dimF) {
-                                        val kc = nFft - k
-                                        val zrk = re[k]
-                                        val zik = im[k]
-                                        val zrc = re[kc]
-                                        val zic = im[kc]
-                                        val rawLRe = 0.5f * (zrk + zrc)
-                                        val rawLIm = 0.5f * (zik - zic)
-                                        val rawRRe = 0.5f * (zik + zic)
-                                        val rawRIm = 0.5f * (zrc - zrk)
-
-                                        val kPrev = (k - 1).coerceAtLeast(1)
-                                        val kNext = (k + 1).coerceAtMost(dimF - 1)
-                                        var mL = computeTemporalFrequencyWienerResidualMask(
-                                            prevM = prevL[k],
-                                            curM = curL[k],
-                                            nextM = nextL[k],
-                                            leftBinM = curL[kPrev],
-                                            rightBinM = curL[kNext]
-                                        )
-                                        var mR = computeTemporalFrequencyWienerResidualMask(
-                                            prevM = prevR[k],
-                                            curM = curR[k],
-                                            nextM = nextR[k],
-                                            leftBinM = curR[kPrev],
-                                            rightBinM = curR[kNext]
-                                        )
-
-                                        if (k < VOCAL_LOW_CUT_BINS) {
-                                            val lowTaper = vocalLowCutTaper[k]
-                                            mL *= lowTaper
-                                            mR *= lowTaper
-                                        } else if (mL < 0.52f || mR < 0.52f) {
-                                            // Gentle Mid-Side stereo coherence gate: keeps wide vocal reverb &
-                                            // double-tracks natural (floor 0.42) while curbing wide synth bleed.
-                                            val midRe = rawLRe + rawRRe
-                                            val midIm = rawLIm + rawRIm
-                                            val sideRe = rawLRe - rawRRe
-                                            val sideIm = rawLIm - rawRIm
-                                            val midE = midRe * midRe + midIm * midIm
-                                            val totalE = midE + sideRe * sideRe + sideIm * sideIm
-                                            if (totalE > 1e-12f) {
-                                                val centerRatio = midE / totalE
-                                                if (centerRatio < 0.24f) {
-                                                    val gate = 0.42f + 0.58f * (centerRatio * (1.0f / 0.24f))
-                                                    if (mL < 0.52f) mL *= gate
-                                                    if (mR < 0.52f) mR *= gate
+                                        val sOff = t * hop
+                                        var n = 0
+                                        while (n < nFft) {
+                                            val g = sOff + n
+                                            if (g >= validStart && g < validEnd) {
+                                                val wv = synthWindow[n]
+                                                val vL = re[n] * wv
+                                                val vR = im[n] * wv
+                                                when {
+                                                    g < lSeamEnd -> {
+                                                        val idx = g - sStart
+                                                        leftL[idx] += vL
+                                                        leftR[idx] += vR
+                                                    }
+                                                    g >= rSeamStart -> {
+                                                        val idx = g - rSeamStart
+                                                        rightL[idx] += vL
+                                                        rightR[idx] += vR
+                                                    }
+                                                    else -> {
+                                                        val dst = g - validStart
+                                                        vocL[dst] += vL
+                                                        vocR[dst] += vR
+                                                    }
                                                 }
                                             }
+                                            n++
                                         }
-
-                                        // Smooth vocal-band (250 Hz - 4.5 kHz) Wiener soft-mask refinement
-                                        if (k in VOCAL_WIENER_MIN_BIN..VOCAL_WIENER_MAX_BIN) {
-                                            mL = refineVocalBandWienerMask(mL)
-                                            mR = refineVocalBandWienerMask(mR)
-                                        }
-
-                                        if (k >= anchorStart) {
-                                            anchorL += mL
-                                            anchorR += mR
-                                        }
-
-                                        val lRe = rawLRe * mL
-                                        val lIm = rawLIm * mL
-                                        val rRe = rawRRe * mR
-                                        val rIm = rawRIm * mR
-                                        re[k] = lRe - rIm
-                                        im[k] = lIm + rRe
-                                        re[kc] = lRe + rIm
-                                        im[kc] = -lIm + rRe
-                                        k++
+                                        t++
                                     }
+                                } else {
+                                    val fft = worker.fft
+                                    var prevL = worker.prevRowL
+                                    var prevR = worker.prevRowR
+                                    var curL = worker.rowL
+                                    var curR = worker.rowR
+                                    var nextL = worker.nextRowL
+                                    var nextR = worker.nextRowR
+                                    val maskViewL = directMaskBuf.duplicate()
+                                    val maskViewR = directMaskBuf.duplicate()
 
-                                    // Center-gated raised-cosine vocal air extension (up to ~16.9 kHz)
-                                    val anchorInv = 1.0f / (dimF - anchorStart).coerceAtLeast(1).toFloat()
-                                    anchorL *= anchorInv
-                                    anchorR *= anchorInv
-                                    val hfEnd = min(nFft / 2, dimF + SPLEETER_HF_TAPER_BINS)
-                                    if (anchorL > 0.10f || anchorR > 0.10f) {
-                                        val effAnchorL = if (anchorL > 0.10f) anchorL else 0f
-                                        val effAnchorR = if (anchorR > 0.10f) anchorR else 0f
-                                        k = dimF
-                                        while (k < hfEnd) {
-                                            val taper = hfAirTaper[k - dimF]
+                                    // Pre-load 3-frame temporal mask window (tStart-1, tStart, tStart+1)
+                                    // so isolated 1-frame snare/hi-hat transients are crushed cleanly.
+                                    readMaskRowClamped(maskViewL, 0, tStart - 1, dimT, dimF, prevL)
+                                    readMaskRowClamped(maskViewR, channelStride, tStart - 1, dimT, dimF, prevR)
+                                    readMaskRowClamped(maskViewL, 0, tStart, dimT, dimF, curL)
+                                    readMaskRowClamped(maskViewR, channelStride, tStart, dimT, dimF, curR)
+
+                                    var t = tStart
+                                    while (t < tEnd) {
+                                        readMaskRowClamped(maskViewL, 0, t + 1, dimT, dimF, nextL)
+                                        readMaskRowClamped(maskViewR, channelStride, t + 1, dimT, dimF, nextR)
+
+                                        val sOff = t * hop
+                                        var n = 0
+                                        while (n < nFft) {
+                                            val wv = hannWindow[n] * INV_SHORT_MAX
+                                            re[n] = mixPcmL[sOff + n] * wv
+                                            im[n] = mixPcmR[sOff + n] * wv
+                                            n++
+                                        }
+                                        fft.forwardInPlace(re, im)
+
+                                        // DC bin (0 Hz): zeroed from VOC to prevent sub/DC thump leakage
+                                        re[0] = 0f
+                                        im[0] = 0f
+
+                                        var anchorL = 0f
+                                        var anchorR = 0f
+                                        val anchorStart = (dimF - 16).coerceAtLeast(1)
+
+                                        var k = 1
+                                        while (k < dimF) {
                                             val kc = nFft - k
                                             val zrk = re[k]
                                             val zik = im[k]
@@ -1270,19 +1327,58 @@ class NeuralStemSeparator(private val context: Context) {
                                             val rawLIm = 0.5f * (zik - zic)
                                             val rawRRe = 0.5f * (zik + zic)
                                             val rawRIm = 0.5f * (zrc - zrk)
-                                            val midRe = rawLRe + rawRRe
-                                            val midIm = rawLIm + rawRIm
-                                            val sideRe = rawLRe - rawRRe
-                                            val sideIm = rawLIm - rawRIm
-                                            val midE = midRe * midRe + midIm * midIm
-                                            val totalE = midE + sideRe * sideRe + sideIm * sideIm
-                                            val centerGate = if (totalE > 1e-12f) {
-                                                0.40f + 0.60f * (midE / totalE)
-                                            } else {
-                                                1.0f
+
+                                            val kPrev = (k - 1).coerceAtLeast(1)
+                                            val kNext = (k + 1).coerceAtMost(dimF - 1)
+                                            var mL = computeTemporalFrequencyWienerResidualMask(
+                                                prevM = prevL[k],
+                                                curM = curL[k],
+                                                nextM = nextL[k],
+                                                leftBinM = curL[kPrev],
+                                                rightBinM = curL[kNext]
+                                            )
+                                            var mR = computeTemporalFrequencyWienerResidualMask(
+                                                prevM = prevR[k],
+                                                curM = curR[k],
+                                                nextM = nextR[k],
+                                                leftBinM = curR[kPrev],
+                                                rightBinM = curR[kNext]
+                                            )
+
+                                            if (k < VOCAL_LOW_CUT_BINS) {
+                                                val lowTaper = vocalLowCutTaper[k]
+                                                mL *= lowTaper
+                                                mR *= lowTaper
+                                            } else if (mL < 0.52f || mR < 0.52f) {
+                                                // Gentle Mid-Side stereo coherence gate: keeps wide vocal reverb &
+                                                // double-tracks natural (floor 0.42) while curbing wide synth bleed.
+                                                val midRe = rawLRe + rawRRe
+                                                val midIm = rawLIm + rawRIm
+                                                val sideRe = rawLRe - rawRRe
+                                                val sideIm = rawLIm - rawRIm
+                                                val midE = midRe * midRe + midIm * midIm
+                                                val totalE = midE + sideRe * sideRe + sideIm * sideIm
+                                                if (totalE > 1e-12f) {
+                                                    val centerRatio = midE / totalE
+                                                    if (centerRatio < 0.24f) {
+                                                        val gate = 0.42f + 0.58f * (centerRatio * (1.0f / 0.24f))
+                                                        if (mL < 0.52f) mL *= gate
+                                                        if (mR < 0.52f) mR *= gate
+                                                    }
+                                                }
                                             }
-                                            val mL = effAnchorL * taper * centerGate
-                                            val mR = effAnchorR * taper * centerGate
+
+                                            // Smooth vocal-band (250 Hz - 4.5 kHz) Wiener soft-mask refinement
+                                            if (k in VOCAL_WIENER_MIN_BIN..VOCAL_WIENER_MAX_BIN) {
+                                                mL = refineVocalBandWienerMask(mL)
+                                                mR = refineVocalBandWienerMask(mR)
+                                            }
+
+                                            if (k >= anchorStart) {
+                                                anchorL += mL
+                                                anchorR += mR
+                                            }
+
                                             val lRe = rawLRe * mL
                                             val lIm = rawLIm * mL
                                             val rRe = rawRRe * mR
@@ -1293,53 +1389,98 @@ class NeuralStemSeparator(private val context: Context) {
                                             im[kc] = -lIm + rRe
                                             k++
                                         }
-                                        Arrays.fill(re, hfEnd, nFft - hfEnd + 1, 0f)
-                                        Arrays.fill(im, hfEnd, nFft - hfEnd + 1, 0f)
-                                    } else {
-                                        Arrays.fill(re, dimF, nFft - dimF + 1, 0f)
-                                        Arrays.fill(im, dimF, nFft - dimF + 1, 0f)
-                                    }
 
-                                    fft.inverseInPlace(re, im)
+                                        // Center-gated raised-cosine vocal air extension (up to ~16.9 kHz)
+                                        val anchorInv = 1.0f / (dimF - anchorStart).coerceAtLeast(1).toFloat()
+                                        anchorL *= anchorInv
+                                        anchorR *= anchorInv
+                                        val hfEnd = min(nFft / 2, dimF + SPLEETER_HF_TAPER_BINS)
+                                        if (anchorL > 0.10f || anchorR > 0.10f) {
+                                            val effAnchorL = if (anchorL > 0.10f) anchorL else 0f
+                                            val effAnchorR = if (anchorR > 0.10f) anchorR else 0f
+                                            k = dimF
+                                            while (k < hfEnd) {
+                                                val taper = hfAirTaper[k - dimF]
+                                                val kc = nFft - k
+                                                val zrk = re[k]
+                                                val zik = im[k]
+                                                val zrc = re[kc]
+                                                val zic = im[kc]
+                                                val rawLRe = 0.5f * (zrk + zrc)
+                                                val rawLIm = 0.5f * (zik - zic)
+                                                val rawRRe = 0.5f * (zik + zic)
+                                                val rawRIm = 0.5f * (zrc - zrk)
+                                                val midRe = rawLRe + rawRRe
+                                                val midIm = rawLIm + rawRIm
+                                                val sideRe = rawLRe - rawRRe
+                                                val sideIm = rawLIm - rawRIm
+                                                val midE = midRe * midRe + midIm * midIm
+                                                val totalE = midE + sideRe * sideRe + sideIm * sideIm
+                                                val centerGate = if (totalE > 1e-12f) {
+                                                    0.40f + 0.60f * (midE / totalE)
+                                                } else {
+                                                    1.0f
+                                                }
+                                                val mL = effAnchorL * taper * centerGate
+                                                val mR = effAnchorR * taper * centerGate
+                                                val lRe = rawLRe * mL
+                                                val lIm = rawLIm * mL
+                                                val rRe = rawRRe * mR
+                                                val rIm = rawRIm * mR
+                                                re[k] = lRe - rIm
+                                                im[k] = lIm + rRe
+                                                re[kc] = lRe + rIm
+                                                im[kc] = -lIm + rRe
+                                                k++
+                                            }
+                                            Arrays.fill(re, hfEnd, nFft - hfEnd + 1, 0f)
+                                            Arrays.fill(im, hfEnd, nFft - hfEnd + 1, 0f)
+                                        } else {
+                                            Arrays.fill(re, dimF, nFft - dimF + 1, 0f)
+                                            Arrays.fill(im, dimF, nFft - dimF + 1, 0f)
+                                        }
 
-                                    n = 0
-                                    while (n < nFft) {
-                                        val g = sOff + n
-                                        if (g >= validStart && g < validEnd) {
-                                            val wv = synthWindow[n]
-                                            val vL = re[n] * wv
-                                            val vR = im[n] * wv
-                                            when {
-                                                g < lSeamEnd -> {
-                                                    val idx = g - sStart
-                                                    leftL[idx] += vL
-                                                    leftR[idx] += vR
-                                                }
-                                                g >= rSeamStart -> {
-                                                    val idx = g - rSeamStart
-                                                    rightL[idx] += vL
-                                                    rightR[idx] += vR
-                                                }
-                                                else -> {
-                                                    val dst = g - validStart
-                                                    vocL[dst] += vL
-                                                    vocR[dst] += vR
+                                        fft.inverseInPlace(re, im)
+
+                                        n = 0
+                                        while (n < nFft) {
+                                            val g = sOff + n
+                                            if (g >= validStart && g < validEnd) {
+                                                val wv = synthWindow[n]
+                                                val vL = re[n] * wv
+                                                val vR = im[n] * wv
+                                                when {
+                                                    g < lSeamEnd -> {
+                                                        val idx = g - sStart
+                                                        leftL[idx] += vL
+                                                        leftR[idx] += vR
+                                                    }
+                                                    g >= rSeamStart -> {
+                                                        val idx = g - rSeamStart
+                                                        rightL[idx] += vL
+                                                        rightR[idx] += vR
+                                                    }
+                                                    else -> {
+                                                        val dst = g - validStart
+                                                        vocL[dst] += vL
+                                                        vocR[dst] += vR
+                                                    }
                                                 }
                                             }
+                                            n++
                                         }
-                                        n++
-                                    }
 
-                                    // Rotate 3-frame mask ring buffers with zero copying
-                                    val tmpL = prevL
-                                    prevL = curL
-                                    curL = nextL
-                                    nextL = tmpL
-                                    val tmpR = prevR
-                                    prevR = curR
-                                    curR = nextR
-                                    nextR = tmpR
-                                    t++
+                                        // Rotate 3-frame mask ring buffers with zero copying
+                                        val tmpL = prevL
+                                        prevL = curL
+                                        curL = nextL
+                                        nextL = tmpL
+                                        val tmpR = prevR
+                                        prevR = curR
+                                        curR = nextR
+                                        nextR = tmpR
+                                        t++
+                                    }
                                 }
                             }
                         )
@@ -1349,8 +1490,17 @@ class NeuralStemSeparator(private val context: Context) {
             jobs.awaitAll()
         }
 
-        // Race-free merge of ONLY the 3 tiny 3,072-sample inter-worker seams (~0.02 ms total)
+        // Race-free merge of ONLY the inter-worker seams (~0.02 ms total)
         mergeWorkerSeams(scratch, sliceStarts, sliceEnds, leftSeamEnds, rightSeamStarts, validStart, validEnd, vocL, vocR)
+        if (isMdxComplex) {
+            var dst = 0
+            while (dst < validCount) {
+                val invGain = scratch.getOlaInvGain(validStart + dst)
+                vocL[dst] *= invGain
+                vocR[dst] *= invGain
+                dst++
+            }
+        }
     }
 
     /**
@@ -1369,16 +1519,17 @@ class NeuralStemSeparator(private val context: Context) {
         validStart: Int,
         validEnd: Int
     ) {
+        val isMdxComplex = scratch.isMdxComplex
         val dimT = scratch.dimT
         val dimF = scratch.dimF
         val hop = scratch.hop
         val nFft = scratch.nFft
-        val halfBins = nFft / 2 + 1 // 2049
+        val halfBins = nFft / 2 + 1
         val seamLen = nFft - hop
         val channelStride = dimT * dimF
         val workerCount = scratch.stftWorkers.size
         val hannWindow = scratch.hannWindow
-        val synthWindow = scratch.synthWindow
+        val synthWindow = if (isMdxComplex) hannWindow else scratch.synthWindow
         val mixPcmL = scratch.mixPcmL
         val mixPcmR = scratch.mixPcmR
         val directMaskBuf = scratch.inputDirectBuffer
@@ -1416,466 +1567,712 @@ class NeuralStemSeparator(private val context: Context) {
                                 worker.clearSeams()
                                 val re = worker.fftRe
                                 val im = worker.fftIm
-                                val fft = worker.fft
-                                val prevL = worker.prevRowL
-                                val prevR = worker.prevRowR
-                                val curL = worker.rowL
-                                val curR = worker.rowR
-                                val nextL = worker.nextRowL
-                                val nextR = worker.nextRowR
                                 val ring = worker.hpssRing // 9 rows x HPSS_BAND_COUNT
                                 val hpssMask = worker.hpssMask
                                 val leftL = worker.leftSeamL
                                 val leftR = worker.leftSeamR
                                 val rightL = worker.rightSeamL
                                 val rightR = worker.rightSeamR
-                                val maskViewL = directMaskBuf.duplicate()
-                                val maskViewR = directMaskBuf.duplicate()
-                                val hfEnd = min(nFft / 2, dimF + SPLEETER_HF_TAPER_BINS)
-                                val anchorStart = (dimF - 16).coerceAtLeast(1)
-                                val anchorInv = 1.0f / (dimF - anchorStart).coerceAtLeast(1).toFloat()
 
-                                fun computeInstMagnitudeRow(frameIdx: Int, dstBandRow: FloatArray) {
-                                    val clampedT = frameIdx.coerceIn(0, dimT - 1)
-                                    val sOff = clampedT * hop
-                                    var n = 0
-                                    while (n < nFft) {
-                                        val wv = hannWindow[n] * INV_SHORT_MAX
-                                        re[n] = mixPcmL[sOff + n] * wv
-                                        im[n] = mixPcmR[sOff + n] * wv
-                                        n++
+                                if (isMdxComplex) {
+                                    val fft7680 = worker.fft7680
+                                        ?: throw IllegalStateException("MixedRadix7680Fft unavailable")
+                                    val specView = directMaskBuf.duplicate()
+                                    val ch0Base = 0
+                                    val ch1Base = channelStride
+                                    val ch2Base = channelStride * 2
+                                    val ch3Base = channelStride * 3
+                                    val mdxBandCount = 864 // 512 (0..6.4 kHz @ 12.5 Hz) + 352 (6.4..24 kHz @ 50 Hz)
+
+                                    fun computeMdxInstMagnitudeRow(frameIdx: Int, dstBandRow: FloatArray) {
+                                        val clampedT = frameIdx.coerceIn(0, dimT - 1)
+                                        val sOff = clampedT * hop
+                                        var n = 0
+                                        while (n < nFft) {
+                                            val wv = hannWindow[n] * INV_SHORT_MAX
+                                            re[n] = mixPcmL[sOff + n] * wv
+                                            im[n] = mixPcmR[sOff + n] * wv
+                                            n++
+                                        }
+                                        fft7680.forwardInPlace(re, im)
+
+                                        dstBandRow[0] = 0f
+                                        var b = 1
+                                        while (b < 512) {
+                                            val k0 = b shl 1
+                                            var sumMag = 0f
+                                            var sub = 0
+                                            while (sub < 2) {
+                                                val k = k0 + sub
+                                                val kc = nFft - k
+                                                val zrk = re[k]
+                                                val zik = im[k]
+                                                val zrc = re[kc]
+                                                val zic = im[kc]
+                                                var iLRe = 0.5f * (zrk + zrc)
+                                                var iLIm = 0.5f * (zik - zic)
+                                                var iRRe = 0.5f * (zik + zic)
+                                                var iRIm = 0.5f * (zrc - zrk)
+                                                if (k < dimF) {
+                                                    val ftIdx = k * dimT + clampedT
+                                                    iLRe -= sanitizeFinite(specView.get(ch0Base + ftIdx))
+                                                    iLIm -= sanitizeFinite(specView.get(ch1Base + ftIdx))
+                                                    iRRe -= sanitizeFinite(specView.get(ch2Base + ftIdx))
+                                                    iRIm -= sanitizeFinite(specView.get(ch3Base + ftIdx))
+                                                }
+                                                sumMag += 0.5f * (
+                                                    sqrt(iLRe * iLRe + iLIm * iLIm) +
+                                                        sqrt(iRRe * iRRe + iRIm * iRIm)
+                                                    )
+                                                sub++
+                                            }
+                                            dstBandRow[b] = sumMag * 0.5f
+                                            b++
+                                        }
+                                        var k = 1024
+                                        while (b < mdxBandCount) {
+                                            var sumMag = 0f
+                                            var sub = 0
+                                            while (sub < 8 && k < nFft / 2) {
+                                                val kc = nFft - k
+                                                val zrk = re[k]
+                                                val zik = im[k]
+                                                val zrc = re[kc]
+                                                val zic = im[kc]
+                                                var iLRe = 0.5f * (zrk + zrc)
+                                                var iLIm = 0.5f * (zik - zic)
+                                                var iRRe = 0.5f * (zik + zic)
+                                                var iRIm = 0.5f * (zrc - zrk)
+                                                if (k < dimF) {
+                                                    val ftIdx = k * dimT + clampedT
+                                                    iLRe -= sanitizeFinite(specView.get(ch0Base + ftIdx))
+                                                    iLIm -= sanitizeFinite(specView.get(ch1Base + ftIdx))
+                                                    iRRe -= sanitizeFinite(specView.get(ch2Base + ftIdx))
+                                                    iRIm -= sanitizeFinite(specView.get(ch3Base + ftIdx))
+                                                }
+                                                sumMag += 0.5f * (
+                                                    sqrt(iLRe * iLRe + iLIm * iLIm) +
+                                                        sqrt(iRRe * iRRe + iRIm * iRIm)
+                                                    )
+                                                k++
+                                                sub++
+                                            }
+                                            dstBandRow[b] = sumMag * 0.125f
+                                            b++
+                                        }
                                     }
-                                    fft.forwardInPlace(re, im)
 
-                                    readMaskRowClamped(maskViewL, 0, clampedT - 1, dimT, dimF, prevL)
-                                    readMaskRowClamped(maskViewR, channelStride, clampedT - 1, dimT, dimF, prevR)
-                                    readMaskRowClamped(maskViewL, 0, clampedT, dimT, dimF, curL)
-                                    readMaskRowClamped(maskViewR, channelStride, clampedT, dimT, dimF, curR)
-                                    readMaskRowClamped(maskViewL, 0, clampedT + 1, dimT, dimF, nextL)
-                                    readMaskRowClamped(maskViewR, channelStride, clampedT + 1, dimT, dimF, nextR)
+                                    var pre = 0
+                                    while (pre < HPSS_H_WINDOW - 1) {
+                                        val frame = tStart - HPSS_H_RADIUS + pre
+                                        computeMdxInstMagnitudeRow(frame, ring[pre])
+                                        pre++
+                                    }
 
-                                    dstBandRow[0] = 0f
-                                    var anchorL = 0f
-                                    var anchorR = 0f
+                                    var writeSlot = HPSS_H_WINDOW - 1
+                                    var centerSlot = HPSS_H_RADIUS
+                                    var t = tStart
+                                    while (t < tEnd) {
+                                        computeMdxInstMagnitudeRow(t + HPSS_H_RADIUS, ring[writeSlot])
+                                        val r0 = ring[0]
+                                        val r1 = ring[1]
+                                        val r2 = ring[2]
+                                        val r3 = ring[3]
+                                        val r4 = ring[4]
+                                        val r5 = ring[5]
+                                        val r6 = ring[6]
+                                        val r7 = ring[7]
+                                        val r8 = ring[8]
+                                        val curRow = ring[centerSlot]
 
-                                    // Low/mid bands 1..511 (11.7 Hz -> 6 kHz): full 1:1 bin resolution
-                                    var k = 1
-                                    while (k < HPSS_FULL_RES_BINS) {
-                                        val kc = nFft - k
-                                        val zrk = re[k]
-                                        val zik = im[k]
-                                        val zrc = re[kc]
-                                        val zic = im[kc]
-                                        val rawLRe = 0.5f * (zrk + zrc)
-                                        val rawLIm = 0.5f * (zik - zic)
-                                        val rawRRe = 0.5f * (zik + zic)
-                                        val rawRIm = 0.5f * (zrc - zrk)
-
-                                        val kPrev = (k - 1).coerceAtLeast(1)
-                                        val kNext = (k + 1).coerceAtMost(dimF - 1)
-                                        var mL = computeTemporalFrequencyWienerResidualMask(
-                                            prevM = prevL[k],
-                                            curM = curL[k],
-                                            nextM = nextL[k],
-                                            leftBinM = curL[kPrev],
-                                            rightBinM = curL[kNext]
-                                        )
-                                        var mR = computeTemporalFrequencyWienerResidualMask(
-                                            prevM = prevR[k],
-                                            curM = curR[k],
-                                            nextM = nextR[k],
-                                            leftBinM = curR[kPrev],
-                                            rightBinM = curR[kNext]
-                                        )
-                                        if (k < VOCAL_LOW_CUT_BINS) {
-                                            val lowTaper = vocalLowCutTaper[k]
-                                            mL *= lowTaper
-                                            mR *= lowTaper
-                                        } else if (mL < 0.52f || mR < 0.52f) {
-                                            val midRe = rawLRe + rawRRe
-                                            val midIm = rawLIm + rawRIm
-                                            val sideRe = rawLRe - rawRRe
-                                            val sideIm = rawLIm - rawRIm
-                                            val midE = midRe * midRe + midIm * midIm
-                                            val totalE = midE + sideRe * sideRe + sideIm * sideIm
-                                            if (totalE > 1e-12f) {
-                                                val centerRatio = midE / totalE
-                                                if (centerRatio < 0.24f) {
-                                                    val gate = 0.42f + 0.58f * (centerRatio * (1.0f / 0.24f))
-                                                    if (mL < 0.52f) mL *= gate
-                                                    if (mR < 0.52f) mR *= gate
+                                        hpssMask[0] = 0f
+                                        hpssMask[1] = 0f
+                                        var b = 2
+                                        while (b < mdxBandCount) {
+                                            val curMag = curRow[b]
+                                            if (curMag < 1e-6f) {
+                                                hpssMask[b] = 0f
+                                                b++
+                                                continue
+                                            }
+                                            val hMed = median9(
+                                                r0[b], r1[b], r2[b], r3[b], r4[b],
+                                                r5[b], r6[b], r7[b], r8[b]
+                                            )
+                                            val pVal: Float
+                                            val pBias: Float
+                                            if (b < 12) {
+                                                val vMed = median5(
+                                                    curRow[b - 2], curRow[b - 1], curRow[b],
+                                                    curRow[b + 1], curRow[b + 2]
+                                                )
+                                                val onset = (curRow[b] - hMed * 1.15f).coerceAtLeast(0f)
+                                                pVal = max(vMed, onset * 1.35f)
+                                                pBias = 1.05f
+                                            } else {
+                                                val bM4 = (b - 4).coerceAtLeast(0)
+                                                val bM3 = (b - 3).coerceAtLeast(0)
+                                                val bM2 = (b - 2).coerceAtLeast(0)
+                                                val bM1 = b - 1
+                                                val bP1 = (b + 1).coerceAtMost(mdxBandCount - 1)
+                                                val bP2 = (b + 2).coerceAtMost(mdxBandCount - 1)
+                                                val bP3 = (b + 3).coerceAtMost(mdxBandCount - 1)
+                                                val bP4 = (b + 4).coerceAtMost(mdxBandCount - 1)
+                                                pVal = median9(
+                                                    curRow[bM4], curRow[bM3], curRow[bM2], curRow[bM1],
+                                                    curRow[b],
+                                                    curRow[bP1], curRow[bP2], curRow[bP3], curRow[bP4]
+                                                )
+                                                pBias = when {
+                                                    b < 280 -> 0.86f
+                                                    b < 480 -> 1.08f
+                                                    else -> 1.22f
                                                 }
                                             }
+                                            hpssMask[b] = computeDrumHpssPower25Mask(pVal, pBias, hMed)
+                                            b++
                                         }
-                                        if (k in VOCAL_WIENER_MIN_BIN..VOCAL_WIENER_MAX_BIN) {
-                                            mL = refineVocalBandWienerMask(mL)
-                                            mR = refineVocalBandWienerMask(mR)
-                                        }
-                                        val iLRe = rawLRe * (1.0f - mL)
-                                        val iLIm = rawLIm * (1.0f - mL)
-                                        val iRRe = rawRRe * (1.0f - mR)
-                                        val iRIm = rawRIm * (1.0f - mR)
-                                        dstBandRow[k] = 0.5f * (
-                                            sqrt(iLRe * iLRe + iLIm * iLIm) +
-                                                sqrt(iRRe * iRRe + iRIm * iRIm)
-                                            )
-                                        k++
-                                    }
 
-                                    // High bands 512..2048 (6 kHz -> 24 kHz): 4-bin grouped resolution (384 bands)
-                                    var band = HPSS_FULL_RES_BINS
-                                    k = HPSS_FULL_RES_BINS
-                                    while (band < HPSS_BAND_COUNT) {
-                                        var sumMag = 0f
-                                        var sub = 0
-                                        while (sub < 4 && k < halfBins) {
+                                        val sOff = t * hop
+                                        var n = 0
+                                        while (n < nFft) {
+                                            val wv = hannWindow[n] * INV_SHORT_MAX
+                                            re[n] = mixPcmL[sOff + n] * wv
+                                            im[n] = mixPcmR[sOff + n] * wv
+                                            n++
+                                        }
+                                        fft7680.forwardInPlace(re, im)
+
+                                        re[0] = 0f
+                                        im[0] = 0f
+                                        var k = 1
+                                        while (k < nFft / 2) {
                                             val kc = nFft - k
                                             val zrk = re[k]
                                             val zik = im[k]
-                                            val zrc = if (k < nFft / 2) re[kc] else zrk
-                                            val zic = if (k < nFft / 2) im[kc] else zik
+                                            val zrc = re[kc]
+                                            val zic = im[kc]
+                                            var iLRe = 0.5f * (zrk + zrc)
+                                            var iLIm = 0.5f * (zik - zic)
+                                            var iRRe = 0.5f * (zik + zic)
+                                            var iRIm = 0.5f * (zrc - zrk)
+                                            if (k < dimF) {
+                                                val ftIdx = k * dimT + t
+                                                iLRe -= sanitizeFinite(specView.get(ch0Base + ftIdx))
+                                                iLIm -= sanitizeFinite(specView.get(ch1Base + ftIdx))
+                                                iRRe -= sanitizeFinite(specView.get(ch2Base + ftIdx))
+                                                iRIm -= sanitizeFinite(specView.get(ch3Base + ftIdx))
+                                            }
+                                            val bandIdx = if (k < 1024) {
+                                                k shr 1
+                                            } else {
+                                                (512 + ((k - 1024) shr 3)).coerceAtMost(mdxBandCount - 1)
+                                            }
+                                            val dm = hpssMask[bandIdx]
+                                            val dLRe = iLRe * dm
+                                            val dLIm = iLIm * dm
+                                            val dRRe = iRRe * dm
+                                            val dRIm = iRIm * dm
+                                            re[k] = dLRe - dRIm
+                                            im[k] = dLIm + dRRe
+                                            re[kc] = dLRe + dRIm
+                                            im[kc] = -dLIm + dRRe
+                                            k++
+                                        }
+                                        val nyqDm = hpssMask[mdxBandCount - 1]
+                                        re[nFft / 2] *= nyqDm
+                                        im[nFft / 2] *= nyqDm
+
+                                        fft7680.inverseInPlace(re, im)
+
+                                        n = 0
+                                        while (n < nFft) {
+                                            val g = sOff + n
+                                            if (g >= validStart && g < validEnd) {
+                                                val wv = synthWindow[n]
+                                                val dL = re[n] * wv
+                                                val dR = im[n] * wv
+                                                when {
+                                                    g < lSeamEnd -> {
+                                                        val idx = g - sStart
+                                                        leftL[idx] += dL
+                                                        leftR[idx] += dR
+                                                    }
+                                                    g >= rSeamStart -> {
+                                                        val idx = g - rSeamStart
+                                                        rightL[idx] += dL
+                                                        rightR[idx] += dR
+                                                    }
+                                                    else -> {
+                                                        val dst = g - validStart
+                                                        drmL[dst] += dL
+                                                        drmR[dst] += dR
+                                                    }
+                                                }
+                                            }
+                                            n++
+                                        }
+
+                                        writeSlot = (writeSlot + 1) % HPSS_H_WINDOW
+                                        centerSlot = (centerSlot + 1) % HPSS_H_WINDOW
+                                        t++
+                                    }
+                                } else {
+                                    val fft = worker.fft
+                                    val prevL = worker.prevRowL
+                                    val prevR = worker.prevRowR
+                                    val curL = worker.rowL
+                                    val curR = worker.rowR
+                                    val nextL = worker.nextRowL
+                                    val nextR = worker.nextRowR
+                                    val maskViewL = directMaskBuf.duplicate()
+                                    val maskViewR = directMaskBuf.duplicate()
+                                    val hfEnd = min(nFft / 2, dimF + SPLEETER_HF_TAPER_BINS)
+                                    val anchorStart = (dimF - 16).coerceAtLeast(1)
+                                    val anchorInv = 1.0f / (dimF - anchorStart).coerceAtLeast(1).toFloat()
+
+                                    fun computeInstMagnitudeRow(frameIdx: Int, dstBandRow: FloatArray) {
+                                        val clampedT = frameIdx.coerceIn(0, dimT - 1)
+                                        val sOff = clampedT * hop
+                                        var n = 0
+                                        while (n < nFft) {
+                                            val wv = hannWindow[n] * INV_SHORT_MAX
+                                            re[n] = mixPcmL[sOff + n] * wv
+                                            im[n] = mixPcmR[sOff + n] * wv
+                                            n++
+                                        }
+                                        fft.forwardInPlace(re, im)
+
+                                        readMaskRowClamped(maskViewL, 0, clampedT - 1, dimT, dimF, prevL)
+                                        readMaskRowClamped(maskViewR, channelStride, clampedT - 1, dimT, dimF, prevR)
+                                        readMaskRowClamped(maskViewL, 0, clampedT, dimT, dimF, curL)
+                                        readMaskRowClamped(maskViewR, channelStride, clampedT, dimT, dimF, curR)
+                                        readMaskRowClamped(maskViewL, 0, clampedT + 1, dimT, dimF, nextL)
+                                        readMaskRowClamped(maskViewR, channelStride, clampedT + 1, dimT, dimF, nextR)
+
+                                        dstBandRow[0] = 0f
+                                        var anchorL = 0f
+                                        var anchorR = 0f
+
+                                        // Low/mid bands 1..511 (11.7 Hz -> 6 kHz): full 1:1 bin resolution
+                                        var k = 1
+                                        while (k < HPSS_FULL_RES_BINS) {
+                                            val kc = nFft - k
+                                            val zrk = re[k]
+                                            val zik = im[k]
+                                            val zrc = re[kc]
+                                            val zic = im[kc]
                                             val rawLRe = 0.5f * (zrk + zrc)
                                             val rawLIm = 0.5f * (zik - zic)
                                             val rawRRe = 0.5f * (zik + zic)
                                             val rawRIm = 0.5f * (zrc - zrk)
-                                            var mL = 0f
-                                            var mR = 0f
-                                            if (k < dimF) {
-                                                val hkPrev = (k - 1).coerceAtLeast(1)
-                                                val hkNext = (k + 1).coerceAtMost(dimF - 1)
-                                                mL = computeTemporalFrequencyWienerResidualMask(
-                                                    prevM = prevL[k],
-                                                    curM = curL[k],
-                                                    nextM = nextL[k],
-                                                    leftBinM = curL[hkPrev],
-                                                    rightBinM = curL[hkNext]
-                                                )
-                                                mR = computeTemporalFrequencyWienerResidualMask(
-                                                    prevM = prevR[k],
-                                                    curM = curR[k],
-                                                    nextM = nextR[k],
-                                                    leftBinM = curR[hkPrev],
-                                                    rightBinM = curR[hkNext]
-                                                )
-                                                if (mL < 0.52f || mR < 0.52f) {
-                                                    val midRe = rawLRe + rawRRe
-                                                    val midIm = rawLIm + rawRIm
-                                                    val sideRe = rawLRe - rawRRe
-                                                    val sideIm = rawLIm - rawRIm
-                                                    val midE = midRe * midRe + midIm * midIm
-                                                    val totalE = midE + sideRe * sideRe + sideIm * sideIm
-                                                    if (totalE > 1e-12f) {
-                                                        val centerRatio = midE / totalE
-                                                        if (centerRatio < 0.24f) {
-                                                            val gate = 0.42f + 0.58f * (centerRatio * (1.0f / 0.24f))
-                                                            if (mL < 0.52f) mL *= gate
-                                                            if (mR < 0.52f) mR *= gate
-                                                        }
+
+                                            val kPrev = (k - 1).coerceAtLeast(1)
+                                            val kNext = (k + 1).coerceAtMost(dimF - 1)
+                                            var mL = computeTemporalFrequencyWienerResidualMask(
+                                                prevM = prevL[k],
+                                                curM = curL[k],
+                                                nextM = nextL[k],
+                                                leftBinM = curL[kPrev],
+                                                rightBinM = curL[kNext]
+                                            )
+                                            var mR = computeTemporalFrequencyWienerResidualMask(
+                                                prevM = prevR[k],
+                                                curM = curR[k],
+                                                nextM = nextR[k],
+                                                leftBinM = curR[kPrev],
+                                                rightBinM = curR[kNext]
+                                            )
+                                            if (k < VOCAL_LOW_CUT_BINS) {
+                                                val lowTaper = vocalLowCutTaper[k]
+                                                mL *= lowTaper
+                                                mR *= lowTaper
+                                            } else if (mL < 0.52f || mR < 0.52f) {
+                                                val midRe = rawLRe + rawRRe
+                                                val midIm = rawLIm + rawRIm
+                                                val sideRe = rawLRe - rawRRe
+                                                val sideIm = rawLIm - rawRIm
+                                                val midE = midRe * midRe + midIm * midIm
+                                                val totalE = midE + sideRe * sideRe + sideIm * sideIm
+                                                if (totalE > 1e-12f) {
+                                                    val centerRatio = midE / totalE
+                                                    if (centerRatio < 0.24f) {
+                                                        val gate = 0.42f + 0.58f * (centerRatio * (1.0f / 0.24f))
+                                                        if (mL < 0.52f) mL *= gate
+                                                        if (mR < 0.52f) mR *= gate
                                                     }
                                                 }
-                                                if (k >= anchorStart) {
-                                                    anchorL += mL
-                                                    anchorR += mR
-                                                }
-                                            } else if (k < hfEnd) {
-                                                val effAnchorL = anchorL * anchorInv
-                                                val effAnchorR = anchorR * anchorInv
-                                                if (effAnchorL > 0.10f || effAnchorR > 0.10f) {
-                                                    val taper = hfAirTaper[k - dimF]
-                                                    val midRe = rawLRe + rawRRe
-                                                    val midIm = rawLIm + rawRIm
-                                                    val sideRe = rawLRe - rawRRe
-                                                    val sideIm = rawLIm - rawRIm
-                                                    val midE = midRe * midRe + midIm * midIm
-                                                    val totalE = midE + sideRe * sideRe + sideIm * sideIm
-                                                    val centerGate = if (totalE > 1e-12f) {
-                                                        0.40f + 0.60f * (midE / totalE)
-                                                    } else {
-                                                        1.0f
-                                                    }
-                                                    mL = (if (effAnchorL > 0.10f) effAnchorL else 0f) * taper * centerGate
-                                                    mR = (if (effAnchorR > 0.10f) effAnchorR else 0f) * taper * centerGate
-                                                }
+                                            }
+                                            if (k in VOCAL_WIENER_MIN_BIN..VOCAL_WIENER_MAX_BIN) {
+                                                mL = refineVocalBandWienerMask(mL)
+                                                mR = refineVocalBandWienerMask(mR)
                                             }
                                             val iLRe = rawLRe * (1.0f - mL)
                                             val iLIm = rawLIm * (1.0f - mL)
                                             val iRRe = rawRRe * (1.0f - mR)
                                             val iRIm = rawRIm * (1.0f - mR)
-                                            sumMag += 0.5f * (
+                                            dstBandRow[k] = 0.5f * (
                                                 sqrt(iLRe * iLRe + iLIm * iLIm) +
                                                     sqrt(iRRe * iRRe + iRIm * iRIm)
                                                 )
                                             k++
-                                            sub++
                                         }
-                                        dstBandRow[band] = sumMag * 0.25f
-                                        band++
-                                    }
-                                }
 
-                                // Pre-fill 8 frames of the 9-frame HPSS ring: [tStart - 4 .. tStart + 3]
-                                var pre = 0
-                                while (pre < HPSS_H_WINDOW - 1) {
-                                    val frame = tStart - HPSS_H_RADIUS + pre
-                                    computeInstMagnitudeRow(frame, ring[pre])
-                                    pre++
-                                }
-
-                                var writeSlot = HPSS_H_WINDOW - 1 // slot 8 receives t + 4
-                                var centerSlot = HPSS_H_RADIUS    // slot 4 holds current frame t
-
-                                var t = tStart
-                                while (t < tEnd) {
-                                    // 1. Populate lookahead frame (t + 4) into ring[writeSlot]
-                                    computeInstMagnitudeRow(t + HPSS_H_RADIUS, ring[writeSlot])
-
-                                    // 2. Compute exact 9-frame horizontal median vs vertical median HPSS mask
-                                    val r0 = ring[0]
-                                    val r1 = ring[1]
-                                    val r2 = ring[2]
-                                    val r3 = ring[3]
-                                    val r4 = ring[4]
-                                    val r5 = ring[5]
-                                    val r6 = ring[6]
-                                    val r7 = ring[7]
-                                    val r8 = ring[8]
-                                    val curRow = ring[centerSlot]
-
-                                    hpssMask[0] = 0f
-                                    hpssMask[1] = 0f
-                                    var b = 2
-                                    while (b < HPSS_BAND_COUNT) {
-                                        val curMag = curRow[b]
-                                        if (curMag < 1e-6f) {
-                                            hpssMask[b] = 0f
-                                            b++
-                                            continue
-                                        }
-                                        val hMed = median9(
-                                            r0[b], r1[b], r2[b], r3[b], r4[b],
-                                            r5[b], r6[b], r7[b], r8[b]
-                                        )
-                                        val pVal: Float
-                                        val pBias: Float
-                                        if (b < 13) {
-                                            // Kick/sub-bass band (23-140 Hz): 5-bin vertical median + transient
-                                            // kick-onset boost keeps kick punch 100% in DRM and steady basslines in HRM.
-                                            val vMed = median5(
-                                                curRow[b - 2], curRow[b - 1], curRow[b],
-                                                curRow[b + 1], curRow[b + 2]
-                                            )
-                                            val onset = (curRow[b] - hMed * 1.15f).coerceAtLeast(0f)
-                                            pVal = max(vMed, onset * 1.35f)
-                                            pBias = 1.05f
-                                        } else {
-                                            val bM4 = (b - 4).coerceAtLeast(0)
-                                            val bM3 = (b - 3).coerceAtLeast(0)
-                                            val bM2 = (b - 2).coerceAtLeast(0)
-                                            val bM1 = b - 1
-                                            val bP1 = (b + 1).coerceAtMost(HPSS_BAND_COUNT - 1)
-                                            val bP2 = (b + 2).coerceAtMost(HPSS_BAND_COUNT - 1)
-                                            val bP3 = (b + 3).coerceAtMost(HPSS_BAND_COUNT - 1)
-                                            val bP4 = (b + 4).coerceAtMost(HPSS_BAND_COUNT - 1)
-                                            pVal = median9(
-                                                curRow[bM4], curRow[bM3], curRow[bM2], curRow[bM1],
-                                                curRow[b],
-                                                curRow[bP1], curRow[bP2], curRow[bP3], curRow[bP4]
-                                            )
-                                            pBias = when {
-                                                b < 300 -> 0.86f // 150 Hz - 3.5 kHz: keep guitars/piano/synths cleanly in HRM
-                                                b < 512 -> 1.08f // 3.5 kHz - 6 kHz: crisp snare crack & snap in DRM
-                                                else -> 1.22f    // 6 kHz - 24 kHz: hi-hats, shakers, cymbals punchy in DRM
-                                            }
-                                        }
-                                        hpssMask[b] = computeDrumHpssPower25Mask(pVal, pBias, hMed)
-                                        b++
-                                    }
-
-                                    // 3. Recompute complex spectrum of frame t, apply (1 - mVoc) * hpssMask, IFFT -> OLA DRM
-                                    val sOff = t * hop
-                                    var n = 0
-                                    while (n < nFft) {
-                                        val wv = hannWindow[n] * INV_SHORT_MAX
-                                        re[n] = mixPcmL[sOff + n] * wv
-                                        im[n] = mixPcmR[sOff + n] * wv
-                                        n++
-                                    }
-                                    fft.forwardInPlace(re, im)
-
-                                    readMaskRowClamped(maskViewL, 0, t - 1, dimT, dimF, prevL)
-                                    readMaskRowClamped(maskViewR, channelStride, t - 1, dimT, dimF, prevR)
-                                    readMaskRowClamped(maskViewL, 0, t, dimT, dimF, curL)
-                                    readMaskRowClamped(maskViewR, channelStride, t, dimT, dimF, curR)
-                                    readMaskRowClamped(maskViewL, 0, t + 1, dimT, dimF, nextL)
-                                    readMaskRowClamped(maskViewR, channelStride, t + 1, dimT, dimF, nextR)
-
-                                    re[0] = 0f
-                                    im[0] = 0f
-                                    var anchorL = 0f
-                                    var anchorR = 0f
-
-                                    var k = 1
-                                    while (k < dimF) {
-                                        val kc = nFft - k
-                                        val zrk = re[k]
-                                        val zik = im[k]
-                                        val zrc = re[kc]
-                                        val zic = im[kc]
-                                        val rawLRe = 0.5f * (zrk + zrc)
-                                        val rawLIm = 0.5f * (zik - zic)
-                                        val rawRRe = 0.5f * (zik + zic)
-                                        val rawRIm = 0.5f * (zrc - zrk)
-
-                                        val kPrev = (k - 1).coerceAtLeast(1)
-                                        val kNext = (k + 1).coerceAtMost(dimF - 1)
-                                        var mVocL = computeTemporalFrequencyWienerResidualMask(
-                                            prevM = prevL[k],
-                                            curM = curL[k],
-                                            nextM = nextL[k],
-                                            leftBinM = curL[kPrev],
-                                            rightBinM = curL[kNext]
-                                        )
-                                        var mVocR = computeTemporalFrequencyWienerResidualMask(
-                                            prevM = prevR[k],
-                                            curM = curR[k],
-                                            nextM = nextR[k],
-                                            leftBinM = curR[kPrev],
-                                            rightBinM = curR[kNext]
-                                        )
-                                        if (k < VOCAL_LOW_CUT_BINS) {
-                                            val lowTaper = vocalLowCutTaper[k]
-                                            mVocL *= lowTaper
-                                            mVocR *= lowTaper
-                                        } else if (mVocL < 0.52f || mVocR < 0.52f) {
-                                            val midRe = rawLRe + rawRRe
-                                            val midIm = rawLIm + rawRIm
-                                            val sideRe = rawLRe - rawRRe
-                                            val sideIm = rawLIm - rawRIm
-                                            val midE = midRe * midRe + midIm * midIm
-                                            val totalE = midE + sideRe * sideRe + sideIm * sideIm
-                                            if (totalE > 1e-12f) {
-                                                val centerRatio = midE / totalE
-                                                if (centerRatio < 0.24f) {
-                                                    val gate = 0.42f + 0.58f * (centerRatio * (1.0f / 0.24f))
-                                                    if (mVocL < 0.52f) mVocL *= gate
-                                                    if (mVocR < 0.52f) mVocR *= gate
+                                        // High bands 512..2048 (6 kHz -> 24 kHz): 4-bin grouped resolution (384 bands)
+                                        var band = HPSS_FULL_RES_BINS
+                                        k = HPSS_FULL_RES_BINS
+                                        while (band < HPSS_BAND_COUNT) {
+                                            var sumMag = 0f
+                                            var sub = 0
+                                            while (sub < 4 && k < halfBins) {
+                                                val kc = nFft - k
+                                                val zrk = re[k]
+                                                val zik = im[k]
+                                                val zrc = if (k < nFft / 2) re[kc] else zrk
+                                                val zic = if (k < nFft / 2) im[kc] else zik
+                                                val rawLRe = 0.5f * (zrk + zrc)
+                                                val rawLIm = 0.5f * (zik - zic)
+                                                val rawRRe = 0.5f * (zik + zic)
+                                                val rawRIm = 0.5f * (zrc - zrk)
+                                                var mL = 0f
+                                                var mR = 0f
+                                                if (k < dimF) {
+                                                    val hkPrev = (k - 1).coerceAtLeast(1)
+                                                    val hkNext = (k + 1).coerceAtMost(dimF - 1)
+                                                    mL = computeTemporalFrequencyWienerResidualMask(
+                                                        prevM = prevL[k],
+                                                        curM = curL[k],
+                                                        nextM = nextL[k],
+                                                        leftBinM = curL[hkPrev],
+                                                        rightBinM = curL[hkNext]
+                                                    )
+                                                    mR = computeTemporalFrequencyWienerResidualMask(
+                                                        prevM = prevR[k],
+                                                        curM = curR[k],
+                                                        nextM = nextR[k],
+                                                        leftBinM = curR[hkPrev],
+                                                        rightBinM = curR[hkNext]
+                                                    )
+                                                    if (mL < 0.52f || mR < 0.52f) {
+                                                        val midRe = rawLRe + rawRRe
+                                                        val midIm = rawLIm + rawRIm
+                                                        val sideRe = rawLRe - rawRRe
+                                                        val sideIm = rawLIm - rawRIm
+                                                        val midE = midRe * midRe + midIm * midIm
+                                                        val totalE = midE + sideRe * sideRe + sideIm * sideIm
+                                                        if (totalE > 1e-12f) {
+                                                            val centerRatio = midE / totalE
+                                                            if (centerRatio < 0.24f) {
+                                                                val gate = 0.42f + 0.58f * (centerRatio * (1.0f / 0.24f))
+                                                                if (mL < 0.52f) mL *= gate
+                                                                if (mR < 0.52f) mR *= gate
+                                                            }
+                                                        }
+                                                    }
+                                                    if (k >= anchorStart) {
+                                                        anchorL += mL
+                                                        anchorR += mR
+                                                    }
+                                                } else if (k < hfEnd) {
+                                                    val effAnchorL = anchorL * anchorInv
+                                                    val effAnchorR = anchorR * anchorInv
+                                                    if (effAnchorL > 0.10f || effAnchorR > 0.10f) {
+                                                        val taper = hfAirTaper[k - dimF]
+                                                        val midRe = rawLRe + rawRRe
+                                                        val midIm = rawLIm + rawRIm
+                                                        val sideRe = rawLRe - rawRRe
+                                                        val sideIm = rawLIm - rawRIm
+                                                        val midE = midRe * midRe + midIm * midIm
+                                                        val totalE = midE + sideRe * sideRe + sideIm * sideIm
+                                                        val centerGate = if (totalE > 1e-12f) {
+                                                            0.40f + 0.60f * (midE / totalE)
+                                                        } else {
+                                                            1.0f
+                                                        }
+                                                        mL = (if (effAnchorL > 0.10f) effAnchorL else 0f) * taper * centerGate
+                                                        mR = (if (effAnchorR > 0.10f) effAnchorR else 0f) * taper * centerGate
+                                                    }
                                                 }
+                                                val iLRe = rawLRe * (1.0f - mL)
+                                                val iLIm = rawLIm * (1.0f - mL)
+                                                val iRRe = rawRRe * (1.0f - mR)
+                                                val iRIm = rawRIm * (1.0f - mR)
+                                                sumMag += 0.5f * (
+                                                    sqrt(iLRe * iLRe + iLIm * iLIm) +
+                                                        sqrt(iRRe * iRRe + iRIm * iRIm)
+                                                    )
+                                                k++
+                                                sub++
                                             }
+                                            dstBandRow[band] = sumMag * 0.25f
+                                            band++
                                         }
-                                        if (k in VOCAL_WIENER_MIN_BIN..VOCAL_WIENER_MAX_BIN) {
-                                            mVocL = refineVocalBandWienerMask(mVocL)
-                                            mVocR = refineVocalBandWienerMask(mVocR)
-                                        }
-                                        if (k >= anchorStart) {
-                                            anchorL += mVocL
-                                            anchorR += mVocR
-                                        }
-
-                                        val dm = if (k < HPSS_FULL_RES_BINS) {
-                                            hpssMask[k]
-                                        } else {
-                                            hpssMask[HPSS_FULL_RES_BINS + ((k - HPSS_FULL_RES_BINS) shr 2)]
-                                        }
-                                        val gL = (1.0f - mVocL) * dm
-                                        val gR = (1.0f - mVocR) * dm
-                                        val lRe = rawLRe * gL
-                                        val lIm = rawLIm * gL
-                                        val rRe = rawRRe * gR
-                                        val rIm = rawRIm * gR
-                                        re[k] = lRe - rIm
-                                        im[k] = lIm + rRe
-                                        re[kc] = lRe + rIm
-                                        im[kc] = -lIm + rRe
-                                        k++
                                     }
 
-                                    // High-frequency bins dimF..nFft/2 (12 kHz -> 24 kHz): stereo hi-hat/cymbal sheen
-                                    anchorL *= anchorInv
-                                    anchorR *= anchorInv
-                                    val effAnchorL = if (anchorL > 0.10f) anchorL else 0f
-                                    val effAnchorR = if (anchorR > 0.10f) anchorR else 0f
-                                    k = dimF
-                                    while (k < nFft / 2) {
-                                        val kc = nFft - k
-                                        val zrk = re[k]
-                                        val zik = im[k]
-                                        val zrc = re[kc]
-                                        val zic = im[kc]
-                                        val rawLRe = 0.5f * (zrk + zrc)
-                                        val rawLIm = 0.5f * (zik - zic)
-                                        val rawRRe = 0.5f * (zik + zic)
-                                        val rawRIm = 0.5f * (zrc - zrk)
-                                        var mVocL = 0f
-                                        var mVocR = 0f
-                                        if (k < hfEnd && (effAnchorL > 0f || effAnchorR > 0f)) {
-                                            val taper = hfAirTaper[k - dimF]
-                                            val midRe = rawLRe + rawRRe
-                                            val midIm = rawLIm + rawRIm
-                                            val sideRe = rawLRe - rawRRe
-                                            val sideIm = rawLIm - rawRIm
-                                            val midE = midRe * midRe + midIm * midIm
-                                            val totalE = midE + sideRe * sideRe + sideIm * sideIm
-                                            val centerGate = if (totalE > 1e-12f) {
-                                                0.40f + 0.60f * (midE / totalE)
+                                    // Pre-fill 8 frames of the 9-frame HPSS ring: [tStart - 4 .. tStart + 3]
+                                    var pre = 0
+                                    while (pre < HPSS_H_WINDOW - 1) {
+                                        val frame = tStart - HPSS_H_RADIUS + pre
+                                        computeInstMagnitudeRow(frame, ring[pre])
+                                        pre++
+                                    }
+
+                                    var writeSlot = HPSS_H_WINDOW - 1 // slot 8 receives t + 4
+                                    var centerSlot = HPSS_H_RADIUS    // slot 4 holds current frame t
+
+                                    var t = tStart
+                                    while (t < tEnd) {
+                                        // 1. Populate lookahead frame (t + 4) into ring[writeSlot]
+                                        computeInstMagnitudeRow(t + HPSS_H_RADIUS, ring[writeSlot])
+
+                                        // 2. Compute exact 9-frame horizontal median vs vertical median HPSS mask
+                                        val r0 = ring[0]
+                                        val r1 = ring[1]
+                                        val r2 = ring[2]
+                                        val r3 = ring[3]
+                                        val r4 = ring[4]
+                                        val r5 = ring[5]
+                                        val r6 = ring[6]
+                                        val r7 = ring[7]
+                                        val r8 = ring[8]
+                                        val curRow = ring[centerSlot]
+
+                                        hpssMask[0] = 0f
+                                        hpssMask[1] = 0f
+                                        var b = 2
+                                        while (b < HPSS_BAND_COUNT) {
+                                            val curMag = curRow[b]
+                                            if (curMag < 1e-6f) {
+                                                hpssMask[b] = 0f
+                                                b++
+                                                continue
+                                            }
+                                            val hMed = median9(
+                                                r0[b], r1[b], r2[b], r3[b], r4[b],
+                                                r5[b], r6[b], r7[b], r8[b]
+                                            )
+                                            val pVal: Float
+                                            val pBias: Float
+                                            if (b < 13) {
+                                                // Kick/sub-bass band (23-140 Hz): 5-bin vertical median + transient
+                                                // kick-onset boost keeps kick punch 100% in DRM and steady basslines in HRM.
+                                                val vMed = median5(
+                                                    curRow[b - 2], curRow[b - 1], curRow[b],
+                                                    curRow[b + 1], curRow[b + 2]
+                                                )
+                                                val onset = (curRow[b] - hMed * 1.15f).coerceAtLeast(0f)
+                                                pVal = max(vMed, onset * 1.35f)
+                                                pBias = 1.05f
                                             } else {
-                                                1.0f
-                                            }
-                                            mVocL = effAnchorL * taper * centerGate
-                                            mVocR = effAnchorR * taper * centerGate
-                                        }
-                                        val bandIdx = (HPSS_FULL_RES_BINS + ((k - HPSS_FULL_RES_BINS) shr 2))
-                                            .coerceAtMost(HPSS_BAND_COUNT - 1)
-                                        val dm = hpssMask[bandIdx]
-                                        val gL = (1.0f - mVocL) * dm
-                                        val gR = (1.0f - mVocR) * dm
-                                        val lRe = rawLRe * gL
-                                        val lIm = rawLIm * gL
-                                        val rRe = rawRRe * gR
-                                        val rIm = rawRIm * gR
-                                        re[k] = lRe - rIm
-                                        im[k] = lIm + rRe
-                                        re[kc] = lRe + rIm
-                                        im[kc] = -lIm + rRe
-                                        k++
-                                    }
-                                    // Nyquist bin
-                                    val nyqDm = hpssMask[HPSS_BAND_COUNT - 1]
-                                    re[nFft / 2] *= nyqDm
-                                    im[nFft / 2] *= nyqDm
-
-                                    fft.inverseInPlace(re, im)
-
-                                    n = 0
-                                    while (n < nFft) {
-                                        val g = sOff + n
-                                        if (g >= validStart && g < validEnd) {
-                                            val wv = synthWindow[n]
-                                            val dL = re[n] * wv
-                                            val dR = im[n] * wv
-                                            when {
-                                                g < lSeamEnd -> {
-                                                    val idx = g - sStart
-                                                    leftL[idx] += dL
-                                                    leftR[idx] += dR
-                                                }
-                                                g >= rSeamStart -> {
-                                                    val idx = g - rSeamStart
-                                                    rightL[idx] += dL
-                                                    rightR[idx] += dR
-                                                }
-                                                else -> {
-                                                    val dst = g - validStart
-                                                    drmL[dst] += dL
-                                                    drmR[dst] += dR
+                                                val bM4 = (b - 4).coerceAtLeast(0)
+                                                val bM3 = (b - 3).coerceAtLeast(0)
+                                                val bM2 = (b - 2).coerceAtLeast(0)
+                                                val bM1 = b - 1
+                                                val bP1 = (b + 1).coerceAtMost(HPSS_BAND_COUNT - 1)
+                                                val bP2 = (b + 2).coerceAtMost(HPSS_BAND_COUNT - 1)
+                                                val bP3 = (b + 3).coerceAtMost(HPSS_BAND_COUNT - 1)
+                                                val bP4 = (b + 4).coerceAtMost(HPSS_BAND_COUNT - 1)
+                                                pVal = median9(
+                                                    curRow[bM4], curRow[bM3], curRow[bM2], curRow[bM1],
+                                                    curRow[b],
+                                                    curRow[bP1], curRow[bP2], curRow[bP3], curRow[bP4]
+                                                )
+                                                pBias = when {
+                                                    b < 300 -> 0.86f // 150 Hz - 3.5 kHz: keep guitars/piano/synths cleanly in HRM
+                                                    b < 512 -> 1.08f // 3.5 kHz - 6 kHz: crisp snare crack & snap in DRM
+                                                    else -> 1.22f    // 6 kHz - 24 kHz: hi-hats, shakers, cymbals punchy in DRM
                                                 }
                                             }
+                                            hpssMask[b] = computeDrumHpssPower25Mask(pVal, pBias, hMed)
+                                            b++
                                         }
-                                        n++
-                                    }
 
-                                    writeSlot = (writeSlot + 1) % HPSS_H_WINDOW
-                                    centerSlot = (centerSlot + 1) % HPSS_H_WINDOW
-                                    t++
+                                        // 3. Recompute complex spectrum of frame t, apply (1 - mVoc) * hpssMask, IFFT -> OLA DRM
+                                        val sOff = t * hop
+                                        var n = 0
+                                        while (n < nFft) {
+                                            val wv = hannWindow[n] * INV_SHORT_MAX
+                                            re[n] = mixPcmL[sOff + n] * wv
+                                            im[n] = mixPcmR[sOff + n] * wv
+                                            n++
+                                        }
+                                        fft.forwardInPlace(re, im)
+
+                                        readMaskRowClamped(maskViewL, 0, t - 1, dimT, dimF, prevL)
+                                        readMaskRowClamped(maskViewR, channelStride, t - 1, dimT, dimF, prevR)
+                                        readMaskRowClamped(maskViewL, 0, t, dimT, dimF, curL)
+                                        readMaskRowClamped(maskViewR, channelStride, t, dimT, dimF, curR)
+                                        readMaskRowClamped(maskViewL, 0, t + 1, dimT, dimF, nextL)
+                                        readMaskRowClamped(maskViewR, channelStride, t + 1, dimT, dimF, nextR)
+
+                                        re[0] = 0f
+                                        im[0] = 0f
+                                        var anchorL = 0f
+                                        var anchorR = 0f
+
+                                        var k = 1
+                                        while (k < dimF) {
+                                            val kc = nFft - k
+                                            val zrk = re[k]
+                                            val zik = im[k]
+                                            val zrc = re[kc]
+                                            val zic = im[kc]
+                                            val rawLRe = 0.5f * (zrk + zrc)
+                                            val rawLIm = 0.5f * (zik - zic)
+                                            val rawRRe = 0.5f * (zik + zic)
+                                            val rawRIm = 0.5f * (zrc - zrk)
+
+                                            val kPrev = (k - 1).coerceAtLeast(1)
+                                            val kNext = (k + 1).coerceAtMost(dimF - 1)
+                                            var mVocL = computeTemporalFrequencyWienerResidualMask(
+                                                prevM = prevL[k],
+                                                curM = curL[k],
+                                                nextM = nextL[k],
+                                                leftBinM = curL[kPrev],
+                                                rightBinM = curL[kNext]
+                                            )
+                                            var mVocR = computeTemporalFrequencyWienerResidualMask(
+                                                prevM = prevR[k],
+                                                curM = curR[k],
+                                                nextM = nextR[k],
+                                                leftBinM = curR[kPrev],
+                                                rightBinM = curR[kNext]
+                                            )
+                                            if (k < VOCAL_LOW_CUT_BINS) {
+                                                val lowTaper = vocalLowCutTaper[k]
+                                                mVocL *= lowTaper
+                                                mVocR *= lowTaper
+                                            } else if (mVocL < 0.52f || mVocR < 0.52f) {
+                                                val midRe = rawLRe + rawRRe
+                                                val midIm = rawLIm + rawRIm
+                                                val sideRe = rawLRe - rawRRe
+                                                val sideIm = rawLIm - rawRIm
+                                                val midE = midRe * midRe + midIm * midIm
+                                                val totalE = midE + sideRe * sideRe + sideIm * sideIm
+                                                if (totalE > 1e-12f) {
+                                                    val centerRatio = midE / totalE
+                                                    if (centerRatio < 0.24f) {
+                                                        val gate = 0.42f + 0.58f * (centerRatio * (1.0f / 0.24f))
+                                                        if (mVocL < 0.52f) mVocL *= gate
+                                                        if (mVocR < 0.52f) mVocR *= gate
+                                                    }
+                                                }
+                                            }
+                                            if (k in VOCAL_WIENER_MIN_BIN..VOCAL_WIENER_MAX_BIN) {
+                                                mVocL = refineVocalBandWienerMask(mVocL)
+                                                mVocR = refineVocalBandWienerMask(mVocR)
+                                            }
+                                            if (k >= anchorStart) {
+                                                anchorL += mVocL
+                                                anchorR += mVocR
+                                            }
+
+                                            val dm = if (k < HPSS_FULL_RES_BINS) {
+                                                hpssMask[k]
+                                            } else {
+                                                hpssMask[HPSS_FULL_RES_BINS + ((k - HPSS_FULL_RES_BINS) shr 2)]
+                                            }
+                                            val gL = (1.0f - mVocL) * dm
+                                            val gR = (1.0f - mVocR) * dm
+                                            val lRe = rawLRe * gL
+                                            val lIm = rawLIm * gL
+                                            val rRe = rawRRe * gR
+                                            val rIm = rawRIm * gR
+                                            re[k] = lRe - rIm
+                                            im[k] = lIm + rRe
+                                            re[kc] = lRe + rIm
+                                            im[kc] = -lIm + rRe
+                                            k++
+                                        }
+
+                                        // High-frequency bins dimF..nFft/2 (12 kHz -> 24 kHz): stereo hi-hat/cymbal sheen
+                                        anchorL *= anchorInv
+                                        anchorR *= anchorInv
+                                        val effAnchorL = if (anchorL > 0.10f) anchorL else 0f
+                                        val effAnchorR = if (anchorR > 0.10f) anchorR else 0f
+                                        k = dimF
+                                        while (k < nFft / 2) {
+                                            val kc = nFft - k
+                                            val zrk = re[k]
+                                            val zik = im[k]
+                                            val zrc = re[kc]
+                                            val zic = im[kc]
+                                            val rawLRe = 0.5f * (zrk + zrc)
+                                            val rawLIm = 0.5f * (zik - zic)
+                                            val rawRRe = 0.5f * (zik + zic)
+                                            val rawRIm = 0.5f * (zrc - zrk)
+                                            var mVocL = 0f
+                                            var mVocR = 0f
+                                            if (k < hfEnd && (effAnchorL > 0f || effAnchorR > 0f)) {
+                                                val taper = hfAirTaper[k - dimF]
+                                                val midRe = rawLRe + rawRRe
+                                                val midIm = rawLIm + rawRIm
+                                                val sideRe = rawLRe - rawRRe
+                                                val sideIm = rawLIm - rawRIm
+                                                val midE = midRe * midRe + midIm * midIm
+                                                val totalE = midE + sideRe * sideRe + sideIm * sideIm
+                                                val centerGate = if (totalE > 1e-12f) {
+                                                    0.40f + 0.60f * (midE / totalE)
+                                                } else {
+                                                    1.0f
+                                                }
+                                                mVocL = effAnchorL * taper * centerGate
+                                                mVocR = effAnchorR * taper * centerGate
+                                            }
+                                            val bandIdx = (HPSS_FULL_RES_BINS + ((k - HPSS_FULL_RES_BINS) shr 2))
+                                                .coerceAtMost(HPSS_BAND_COUNT - 1)
+                                            val dm = hpssMask[bandIdx]
+                                            val gL = (1.0f - mVocL) * dm
+                                            val gR = (1.0f - mVocR) * dm
+                                            val lRe = rawLRe * gL
+                                            val lIm = rawLIm * gL
+                                            val rRe = rawRRe * gR
+                                            val rIm = rawRIm * gR
+                                            re[k] = lRe - rIm
+                                            im[k] = lIm + rRe
+                                            re[kc] = lRe + rIm
+                                            im[kc] = -lIm + rRe
+                                            k++
+                                        }
+                                        // Nyquist bin
+                                        val nyqDm = hpssMask[HPSS_BAND_COUNT - 1]
+                                        re[nFft / 2] *= nyqDm
+                                        im[nFft / 2] *= nyqDm
+
+                                        fft.inverseInPlace(re, im)
+
+                                        n = 0
+                                        while (n < nFft) {
+                                            val g = sOff + n
+                                            if (g >= validStart && g < validEnd) {
+                                                val wv = synthWindow[n]
+                                                val dL = re[n] * wv
+                                                val dR = im[n] * wv
+                                                when {
+                                                    g < lSeamEnd -> {
+                                                        val idx = g - sStart
+                                                        leftL[idx] += dL
+                                                        leftR[idx] += dR
+                                                    }
+                                                    g >= rSeamStart -> {
+                                                        val idx = g - rSeamStart
+                                                        rightL[idx] += dL
+                                                        rightR[idx] += dR
+                                                    }
+                                                    else -> {
+                                                        val dst = g - validStart
+                                                        drmL[dst] += dL
+                                                        drmR[dst] += dR
+                                                    }
+                                                }
+                                            }
+                                            n++
+                                        }
+
+                                        writeSlot = (writeSlot + 1) % HPSS_H_WINDOW
+                                        centerSlot = (centerSlot + 1) % HPSS_H_WINDOW
+                                        t++
+                                    }
                                 }
                             }
                         )
@@ -1886,6 +2283,15 @@ class NeuralStemSeparator(private val context: Context) {
         }
 
         mergeWorkerSeams(scratch, sliceStarts, sliceEnds, leftSeamEnds, rightSeamStarts, validStart, validEnd, drmL, drmR)
+        if (isMdxComplex) {
+            var dst = 0
+            while (dst < validCount) {
+                val invGain = scratch.getOlaInvGain(validStart + dst)
+                drmL[dst] *= invGain
+                drmR[dst] *= invGain
+                dst++
+            }
+        }
     }
 
     private fun mergeWorkerSeams(
@@ -1962,7 +2368,13 @@ class NeuralStemSeparator(private val context: Context) {
 
     private fun ensureSessionLocked(modelFile: File): OrtSession {
         synchronized(sessionLock) {
-            ortSession?.let { return it }
+            val existing = ortSession
+            if (existing != null && cachedModelPath == modelFile.absolutePath) {
+                return existing
+            }
+            if (existing != null) {
+                closeOrtObjectsLocked()
+            }
             val (availMemBytes, isLowMem) = getMemoryAvailability()
             if (isLowMem || availMemBytes < MIN_REQUIRED_AVAIL_RAM_BYTES) {
                 val availMb = (availMemBytes / (1024L * 1024L)).coerceAtLeast(0L)
@@ -2003,13 +2415,11 @@ class NeuralStemSeparator(private val context: Context) {
                 cachedInputName = inputName
                 val info = (session.inputInfo[inputName]?.info as? TensorInfo)
                 val shape = info?.shape
-                if (shape != null && shape.size >= 4) {
-                    // Spleeter 2-stems shape: [2, num_splits, dimT=512, dimF=1024]
-                    val t = shape[2].toInt()
-                    val f = shape[3].toInt()
-                    if (t in 64..SPLEETER_DIM_T) cachedDimT = t
-                    if (f in SPLEETER_DIM_F..SPLEETER_HALF_BINS) cachedDimF = f
-                }
+                val detected = detectModelGeometryFromShape(shape)
+                cachedModelGeometry = detected
+                cachedDimT = detected.dimT
+                cachedDimF = detected.dimF
+                cachedModelPath = modelFile.absolutePath
                 ortSession = session
                 ortRunOptions = runOpts
                 return session
@@ -2020,16 +2430,27 @@ class NeuralStemSeparator(private val context: Context) {
                 ortSession = null
                 runCatching { ortEnv?.close() }
                 ortEnv = null
+                cachedModelPath = null
+                cachedModelGeometry = defaultSpleeterGeometry()
                 throw t
             }
         }
     }
 
-    internal class StftWorkerScratch(dimF: Int = SPLEETER_DIM_F) {
-        private val safeDimF = dimF.coerceIn(SPLEETER_DIM_F, SPLEETER_HALF_BINS)
+    internal class StftWorkerScratch(
+        dimF: Int = SPLEETER_DIM_F,
+        isMdxComplex: Boolean = false
+    ) {
+        private val safeDimF = if (isMdxComplex) {
+            dimF.coerceIn(SPLEETER_DIM_F, MDX_HALF_BINS)
+        } else {
+            dimF.coerceIn(SPLEETER_DIM_F, SPLEETER_HALF_BINS)
+        }
+        private val nFft = if (isMdxComplex) MDX_N_FFT else SPLEETER_N_FFT
         val fft = Radix2Fft4096()
-        val fftRe = FloatArray(SPLEETER_N_FFT)
-        val fftIm = FloatArray(SPLEETER_N_FFT)
+        val fft7680 = if (isMdxComplex) MixedRadix7680Fft() else null
+        val fftRe = FloatArray(nFft)
+        val fftIm = FloatArray(nFft)
         val prevRowL = FloatArray(safeDimF)
         val prevRowR = FloatArray(safeDimF)
         val rowL = FloatArray(safeDimF)
@@ -2039,11 +2460,11 @@ class NeuralStemSeparator(private val context: Context) {
         // Compact 9-frame x 896-band HPSS ring buffer (31.5 KB/worker) + mask (3.5 KB/worker)
         val hpssRing = Array(HPSS_H_WINDOW) { FloatArray(HPSS_BAND_COUNT) }
         val hpssMask = FloatArray(HPSS_BAND_COUNT)
-        // Tiny 3,072-sample (12 KB each) seam overlap buffers instead of 1+ MB full-slice OLA arrays
-        val leftSeamL = FloatArray(SPLEETER_N_FFT - SPLEETER_HOP_SIZE)
-        val leftSeamR = FloatArray(SPLEETER_N_FFT - SPLEETER_HOP_SIZE)
-        val rightSeamL = FloatArray(SPLEETER_N_FFT - SPLEETER_HOP_SIZE)
-        val rightSeamR = FloatArray(SPLEETER_N_FFT - SPLEETER_HOP_SIZE)
+        // Tiny seam overlap buffers instead of 1+ MB full-slice OLA arrays
+        val leftSeamL = FloatArray(nFft - SPLEETER_HOP_SIZE)
+        val leftSeamR = FloatArray(nFft - SPLEETER_HOP_SIZE)
+        val rightSeamL = FloatArray(nFft - SPLEETER_HOP_SIZE)
+        val rightSeamR = FloatArray(nFft - SPLEETER_HOP_SIZE)
 
         fun clearSeams() {
             Arrays.fill(leftSeamL, 0f)
@@ -2056,40 +2477,79 @@ class NeuralStemSeparator(private val context: Context) {
     internal class ChunkScratchBuffers(
         val dimF: Int,
         val dimT: Int,
-        workerCount: Int
+        workerCount: Int,
+        val isMdxComplex: Boolean = false
     ) {
-        val hop = SPLEETER_HOP_SIZE
-        val nFft = SPLEETER_N_FFT
+        val hop = if (isMdxComplex) MDX_HOP_SIZE else SPLEETER_HOP_SIZE
+        val nFft = if (isMdxComplex) MDX_N_FFT else SPLEETER_N_FFT
         val chunkSamples = dimT * hop
-        val readSamples = chunkSamples + (nFft - hop) // 527,360 samples for 512 center=false frames
-        val marginSamples = SPLEETER_MARGIN_SAMPLES // 4,096 samples (~85 ms) exact 4x Hann COLA margin
-        val stepSamples = (chunkSamples - 2 * marginSamples).coerceAtLeast(hop * 16) // 516,096 (~10.75s)
+        val readSamples = chunkSamples + (nFft - hop)
+        val marginSamples = SPLEETER_MARGIN_SAMPLES // 4,096 samples (~85 ms) Hann OLA margin
+        val stepSamples = (chunkSamples - 2 * marginSamples).coerceAtLeast(hop * 16)
 
-        val stftWorkers = Array(workerCount.coerceIn(1, 4)) { StftWorkerScratch(dimF) }
+        val stftWorkers = Array(workerCount.coerceIn(1, 4)) { StftWorkerScratch(dimF, isMdxComplex) }
         val hannWindow = FloatArray(nFft).also { win ->
             val twoPiOverN = (2.0 * PI) / nFft.toDouble()
             for (n in 0 until nFft) {
                 win[n] = (0.5 * (1.0 - cos(twoPiOverN * n.toDouble()))).toFloat()
             }
         }
-        // Exact 75%-overlap 4-frame Hann COLA normalization constant (sum of win^2 == 1.5f)
+        // Exact 75%-overlap 4-frame Hann COLA normalization constant (sum of win^2 == 1.5f) for Spleeter
         val synthWindow = FloatArray(nFft) { i -> hannWindow[i] * (2.0f / 3.0f) }
 
-        // Lossless 16-bit PCM input arrays (2.11 MB total — half the RAM of FloatArray!)
+        // Exact periodic OLA inverse window-squared envelope for arbitrary nFft/hop (e.g. 7680/1024)
+        private val invOlaPeriodic = FloatArray(hop).also { arr ->
+            for (r in 0 until hop) {
+                var sumSq = 0.0
+                var pos = r
+                while (pos < nFft) {
+                    val w = hannWindow[pos].toDouble()
+                    sumSq += w * w
+                    pos += hop
+                }
+                arr[r] = if (sumSq > 1e-6) (1.0 / sumSq).toFloat() else 0f
+            }
+        }
+
+        internal fun getOlaInvGain(globalSampleIdx: Int): Float {
+            if (globalSampleIdx >= nFft - hop && globalSampleIdx < dimT * hop) {
+                return invOlaPeriodic[globalSampleIdx % hop]
+            }
+            val num = globalSampleIdx - nFft + hop
+            val tMin = if (num <= 0) 0 else num / hop
+            val tMax = min(dimT - 1, globalSampleIdx / hop)
+            var sumSq = 0.0
+            var t = tMin
+            while (t <= tMax) {
+                val n = globalSampleIdx - t * hop
+                if (n in 0 until nFft) {
+                    val w = hannWindow[n].toDouble()
+                    sumSq += w * w
+                }
+                t++
+            }
+            return if (sumSq > 1e-6) (1.0 / sumSq).toFloat() else 0f
+        }
+
+        // Lossless 16-bit PCM input arrays
         val mixPcmL = ShortArray(readSamples)
         val mixPcmR = ShortArray(readSamples)
-        // Compact vocal/drum output arrays sized strictly to valid stepSamples (4.13 MB total; reused for DRM)
+        // Compact vocal/drum output arrays sized strictly to valid stepSamples (reused for DRM)
         val vocL = FloatArray(stepSamples)
         val vocR = FloatArray(stepSamples)
 
-        val tensorElementCount = 2 * dimT * dimF
-        // Single 4.19 MB direct buffer reused in-place for both ONNX input magnitudes and output ratio mask
+        val tensorElementCount = if (isMdxComplex) 4 * dimF * dimT else 2 * dimT * dimF
+        // Single direct buffer reused in-place for ONNX input & output
         val inputDirectBuffer: FloatBuffer = ByteBuffer.allocateDirect(tensorElementCount * 4)
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer()
-        val inputShape = longArrayOf(2L, 1L, dimT.toLong(), dimF.toLong())
+        val inputShape = if (isMdxComplex) {
+            longArrayOf(1L, 4L, dimF.toLong(), dimT.toLong())
+        } else {
+            longArrayOf(2L, 1L, dimT.toLong(), dimF.toLong())
+        }
 
-        // Tiny 16 KB scratch blocks for zero-allocation in-place mask construction
+        // Tiny 16 KB scratch blocks for zero-allocation in-place mask/buffer copy
         private val maskBlockSize = 4096
         private val maskTmpIn = FloatArray(maskBlockSize)
         private val maskTmpOut = FloatArray(maskBlockSize)
@@ -2101,10 +2561,40 @@ class NeuralStemSeparator(private val context: Context) {
         val outHrmBytes = ByteArray(ioBufSize)
 
         /**
+         * Copies MDX-Net predicted complex vocal STFT `[1, 4, dimF, dimT]` from [src] directly into
+         * [inputDirectBuffer] in 16 KB blocks (sanitizing NaN/Inf) so native ORT tensors close immediately.
+         */
+        fun copyOutputDirectInPlaceFrom(src: FloatBuffer) {
+            val outView = src.duplicate().apply { clear() }
+            val inWriteView = inputDirectBuffer.duplicate().apply { clear() }
+            val available = min(outView.remaining(), tensorElementCount)
+            var pos = 0
+            while (pos < available) {
+                val batch = min(maskBlockSize, available - pos)
+                outView.get(maskTmpOut, 0, batch)
+                var j = 0
+                while (j < batch) {
+                    maskTmpOut[j] = sanitizeFinite(maskTmpOut[j])
+                    j++
+                }
+                inWriteView.put(maskTmpOut, 0, batch)
+                pos += batch
+            }
+            if (pos < tensorElementCount) {
+                Arrays.fill(maskTmpOut, 0f)
+                while (pos < tensorElementCount) {
+                    val batch = min(maskBlockSize, tensorElementCount - pos)
+                    inWriteView.put(maskTmpOut, 0, batch)
+                    pos += batch
+                }
+            }
+            inputDirectBuffer.rewind()
+        }
+
+        /**
          * Reads ONNX predicted vocal magnitudes from [src] in 16 KB blocks, computes a smooth
-         * Power-1.8 Wiener Soft Mask `pow(v, 1.8) / (pow(v, 1.8) + pow(a, 1.8) + 1e-12)` with
-         * gentle floor (`0.015f`) so isolated vocals and single instruments stay full and natural,
-         * and overwrites [inputDirectBuffer] in-place with zero extra MB-scale allocations.
+         * Power-1.8 Wiener Soft Mask `pow(v, 1.8) / (pow(v, 1.8) + pow(a, 1.8) + 1e-12)` (zeroing
+         * silent bins where `vMag < xMag * 0.05f`), and overwrites [inputDirectBuffer] in-place.
          */
         fun buildMaskInPlaceFrom(src: FloatBuffer) {
             val outView = src.duplicate().apply { clear() }
@@ -3024,9 +3514,9 @@ class NeuralStemSeparator(private val context: Context) {
         val LEGACY_MODEL_FILE_NAMES = listOf("spleeter_vocals_int8.onnx")
 
         const val MDX_PRIMARY_MODEL_URL =
-            "https://huggingface.co/csukuangfj/sherpa-onnx-uvr-mdx-net-vocals/resolve/main/mdx_vocal_hq.onnx"
+            "https://huggingface.co/seanghay/uvr_models/resolve/main/Kim_Vocal_2.onnx"
         const val MDX_MIRROR_MODEL_URL =
-            "https://huggingface.co/csukuangfj/sherpa-onnx-mdx-kim-vocal-2/resolve/main/kim_vocal_2.onnx"
+            "https://huggingface.co/Politrees/UVR_resources/resolve/main/models/MDXNet/Kim_Vocal_2.onnx"
 
         const val PRIMARY_MODEL_URL =
             "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems/resolve/main/vocals.onnx"
@@ -3077,13 +3567,63 @@ class NeuralStemSeparator(private val context: Context) {
             }
         }
 
-        // Retained legacy MDX constants for MixedRadix7680Fft unit tests
+        // MDX-Net Kim_Vocal_2 complex-STFT geometry ([1, 4, 3072, 256])
         const val MDX_N_FFT = 7680
         const val MDX_HOP_SIZE = 1024
         const val MDX_HALF_BINS = MDX_N_FFT / 2 + 1 // 3841
+        const val MDX_DIM_F = 3072
+        const val MDX_DIM_T = 256
         const val DEFAULT_DIM_F = SPLEETER_DIM_F
         const val DEFAULT_DIM_T = SPLEETER_DIM_T
         private const val INV_SHORT_MAX = 1.0f / 32768.0f
+
+        internal enum class ModelMode {
+            SPLEETER_MAGNITUDE,
+            MDX_COMPLEX_STFT
+        }
+
+        internal data class DetectedModelGeometry(
+            val mode: ModelMode,
+            val nFft: Int,
+            val hopSize: Int,
+            val dimF: Int,
+            val dimT: Int
+        )
+
+        internal fun defaultSpleeterGeometry(): DetectedModelGeometry = DetectedModelGeometry(
+            mode = ModelMode.SPLEETER_MAGNITUDE,
+            nFft = SPLEETER_N_FFT,
+            hopSize = SPLEETER_HOP_SIZE,
+            dimF = SPLEETER_DIM_F,
+            dimT = SPLEETER_DIM_T
+        )
+
+        internal fun detectModelGeometryFromShape(shape: LongArray?): DetectedModelGeometry {
+            if (shape != null && shape.size >= 4 && shape[1] == 4L) {
+                val rawF = shape[2].toInt()
+                val rawT = shape[3].toInt()
+                val f = if (rawF in SPLEETER_DIM_F..MDX_HALF_BINS) rawF else MDX_DIM_F
+                val t = if (rawT in 64..512) rawT else MDX_DIM_T
+                return DetectedModelGeometry(
+                    mode = ModelMode.MDX_COMPLEX_STFT,
+                    nFft = MDX_N_FFT,
+                    hopSize = MDX_HOP_SIZE,
+                    dimF = f,
+                    dimT = t
+                )
+            }
+            val rawT = shape?.getOrNull(2)?.toInt() ?: SPLEETER_DIM_T
+            val rawF = shape?.getOrNull(3)?.toInt() ?: SPLEETER_DIM_F
+            val t = if (rawT in 64..SPLEETER_DIM_T) rawT else SPLEETER_DIM_T
+            val f = if (rawF in SPLEETER_DIM_F..SPLEETER_HALF_BINS) rawF else SPLEETER_DIM_F
+            return DetectedModelGeometry(
+                mode = ModelMode.SPLEETER_MAGNITUDE,
+                nFft = SPLEETER_N_FFT,
+                hopSize = SPLEETER_HOP_SIZE,
+                dimF = f,
+                dimT = t
+            )
+        }
 
         private fun sanitizeFinite(v: Float): Float = if (v.isFinite()) v else 0f
 
@@ -3096,14 +3636,15 @@ class NeuralStemSeparator(private val context: Context) {
         }
 
         /**
-         * Smooth Power-1.8 Wiener Soft Mask `pow(v, 1.8) / (pow(v, 1.8) + pow(a, 1.8) + 1e-12)`
-         * with a gentle minimum mask floor (`0.015f`) when signal is active so isolated vocals and
-         * single instruments sound full and natural instead of metallic or underwater.
+         * Smooth Power-1.8 Wiener Soft Mask `pow(v, 1.8) / (pow(v, 1.8) + pow(a, 1.8) + 1e-12)`:
+         * returns `0.0f` when `vMag < xMag * 0.05f` so silent vocal bins don't leak instruments,
+         * and uses gentle floor (`0.015f`) on active vocal bins so vocals stay full and natural.
          */
         internal fun computeSoftWienerMask(rawVocMag: Float, rawMixMag: Float): Float {
             val vMag = sanitizeFinite(rawVocMag).coerceAtLeast(0f)
             val xMag = sanitizeFinite(rawMixMag).coerceAtLeast(0f)
             if (xMag <= 1e-7f && vMag <= 1e-7f) return 0f
+            if (vMag < xMag * 0.05f) return 0f
             val aMag = (xMag - vMag).coerceAtLeast(0f)
             val vPow = Math.pow(vMag.toDouble(), 1.8).toFloat()
             val aPow = Math.pow(aMag.toDouble(), 1.8).toFloat()

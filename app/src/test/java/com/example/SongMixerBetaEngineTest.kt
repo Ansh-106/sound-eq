@@ -4045,12 +4045,13 @@ class SongMixerBetaViewModelLifecycleTest {
             NeuralStemSeparator.selectRecommendedModelTier(950L * 1024L * 1024L, isLowMem = true)
         )
 
-        // 2. Smooth Power-1.8 Soft Wiener Mask keeps active floor >= 0.015f, smooth 0.5 mid, strong vocal, NaN-safe
+        // 2. Smooth Power-1.8 Soft Wiener Mask zeros silent vocal bins (< 5% mix), keeps active low-level floor >= 0.015f, smooth 0.5 mid, strong vocal, NaN-safe
         assertEquals(0f, NeuralStemSeparator.computeSoftWienerMask(0f, 0f), 1e-6f)
         assertEquals(0f, NeuralStemSeparator.computeSoftWienerMask(Float.NaN, Float.POSITIVE_INFINITY), 1e-6f)
+        assertEquals(0f, NeuralStemSeparator.computeSoftWienerMask(0.01f, 10.0f), 1e-6f)
         assertEquals(
             NeuralStemSeparator.MIN_SOFT_MASK_FLOOR,
-            NeuralStemSeparator.computeSoftWienerMask(0.01f, 10.0f),
+            NeuralStemSeparator.computeSoftWienerMask(0.60f, 10.0f),
             1e-4f
         )
         assertEquals(0.5f, NeuralStemSeparator.computeSoftWienerMask(5.0f, 10.0f), 1e-4f)
@@ -4347,6 +4348,155 @@ class SongMixerBetaViewModelLifecycleTest {
             repo.clearByokCloudAiConfig()
             manifold.close()
             tempManifoldDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun mdxNetComplexStft_dualGeometryDetection_andMixedRadix7680Roundtrip() = runBlocking {
+        // 1. Verify verified public Kim_Vocal_2 HuggingFace ONNX URLs
+        assertEquals(
+            "https://huggingface.co/seanghay/uvr_models/resolve/main/Kim_Vocal_2.onnx",
+            NeuralStemSeparator.MDX_PRIMARY_MODEL_URL
+        )
+        assertEquals(
+            "https://huggingface.co/Politrees/UVR_resources/resolve/main/models/MDXNet/Kim_Vocal_2.onnx",
+            NeuralStemSeparator.MDX_MIRROR_MODEL_URL
+        )
+
+        // 2. Verify dual tensor geometry detection: [1, 4, 3072, 256] -> MDX_COMPLEX_STFT vs [2, 1, 512, 1024] -> SPLEETER_MAGNITUDE
+        val mdxGeom = NeuralStemSeparator.detectModelGeometryFromShape(longArrayOf(1L, 4L, 3072L, 256L))
+        assertEquals(NeuralStemSeparator.Companion.ModelMode.MDX_COMPLEX_STFT, mdxGeom.mode)
+        assertEquals(7680, mdxGeom.nFft)
+        assertEquals(1024, mdxGeom.hopSize)
+        assertEquals(3072, mdxGeom.dimF)
+        assertEquals(256, mdxGeom.dimT)
+
+        val spleeterGeom = NeuralStemSeparator.detectModelGeometryFromShape(longArrayOf(2L, 1L, 512L, 1024L))
+        assertEquals(NeuralStemSeparator.Companion.ModelMode.SPLEETER_MAGNITUDE, spleeterGeom.mode)
+        assertEquals(4096, spleeterGeom.nFft)
+        assertEquals(1024, spleeterGeom.hopSize)
+        assertEquals(1024, spleeterGeom.dimF)
+        assertEquals(512, spleeterGeom.dimT)
+
+        // 3. MixedRadix7680Fft 2-for-1 stereo forward -> [1, 4, 3072, 256] complex pack -> inverse Hann OLA round-trip
+        val app = RuntimeEnvironment.getApplication()
+        val sep = NeuralStemSeparator(app)
+        val scratch = NeuralStemSeparator.ChunkScratchBuffers(
+            dimF = NeuralStemSeparator.MDX_DIM_F,
+            dimT = NeuralStemSeparator.MDX_DIM_T,
+            workerCount = 4,
+            isMdxComplex = true
+        )
+        assertTrue(scratch.isMdxComplex)
+        org.junit.Assert.assertArrayEquals(longArrayOf(1L, 4L, 3072L, 256L), scratch.inputShape)
+        assertEquals(4 * 3072 * 256, scratch.tensorElementCount)
+        assertEquals(4 * NeuralStemSeparator.MDX_HOP_SIZE, scratch.marginSamples)
+
+        val sr = 48_000.0
+        for (i in 0 until scratch.readSamples) {
+            // 440 Hz on Left, 880 Hz + 15 kHz air on Right (all within dimF=3072 -> 19.2 kHz!)
+            scratch.mixPcmL[i] = (kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * i / sr) * 0.60 * 32767.0)
+                .toInt().coerceIn(-32768, 32767).toShort()
+            scratch.mixPcmR[i] = ((0.45 * kotlin.math.sin(2.0 * kotlin.math.PI * 880.0 * i / sr) +
+                0.20 * kotlin.math.sin(2.0 * kotlin.math.PI * 15_000.0 * i / sr)) * 32767.0)
+                .toInt().coerceIn(-32768, 32767).toShort()
+        }
+
+        sep.parallelForwardStft(scratch)
+        scratch.copyOutputDirectInPlaceFrom(scratch.inputDirectBuffer)
+        val validStart = scratch.marginSamples
+        val validEnd = validStart + scratch.stepSamples
+        sep.parallelInverseStft(scratch, validStart, validEnd)
+
+        var maxErrL = 0f
+        var maxErrR = 0f
+        val invShort = 1.0f / 32768.0f
+        for (idx in 0 until scratch.stepSamples) {
+            val expectedL = scratch.mixPcmL[validStart + idx] * invShort
+            val expectedR = scratch.mixPcmR[validStart + idx] * invShort
+            maxErrL = kotlin.math.max(maxErrL, kotlin.math.abs(scratch.vocL[idx] - expectedL))
+            maxErrR = kotlin.math.max(maxErrR, kotlin.math.abs(scratch.vocR[idx] - expectedR))
+        }
+        assertTrue("MDX-Net 7680-pt stereo L reconstruction maxErr=$maxErrL must be < 5e-3f", maxErrL < 5e-3f)
+        assertTrue("MDX-Net 7680-pt stereo R reconstruction maxErr=$maxErrR must be < 5e-3f", maxErrR < 5e-3f)
+
+        // 4. End-to-end separatePcmFileToStems in MDX_COMPLEX_STFT mode preserves exact 3-stem conservation
+        val cacheSubDir = File(app.cacheDir, "song_mixer_beta_mdx_test").apply { mkdirs() }
+        val totalFrames = 48_000 * 3 // 3 seconds
+        val srcFile = File(cacheSubDir, "mdx_roundtrip.pcm")
+        try {
+            val pcmBytes = ByteArray(totalFrames * 4)
+            for (f in 0 until totalFrames) {
+                val t = f.toDouble() / sr
+                val l = ((0.35 * kotlin.math.sin(2.0 * kotlin.math.PI * 60.0 * t) +
+                    0.25 * kotlin.math.sin(2.0 * kotlin.math.PI * 1000.0 * t)) * 32767.0).toInt().coerceIn(-32768, 32767)
+                val r = ((0.35 * kotlin.math.sin(2.0 * kotlin.math.PI * 60.0 * t) +
+                    0.25 * kotlin.math.sin(2.0 * kotlin.math.PI * 1000.0 * t)) * 32767.0).toInt().coerceIn(-32768, 32767)
+                val off = f * 4
+                pcmBytes[off] = (l and 0xFF).toByte()
+                pcmBytes[off + 1] = ((l shr 8) and 0xFF).toByte()
+                pcmBytes[off + 2] = (r and 0xFF).toByte()
+                pcmBytes[off + 3] = ((r shr 8) and 0xFF).toByte()
+            }
+            srcFile.writeBytes(pcmBytes)
+
+            sep.testSkipModelValidation = true
+            sep.testModelGeometry = mdxGeom
+            val tmpOut = FloatArray(scratch.tensorElementCount)
+            val mockMdxOut = ByteBuffer.allocateDirect(scratch.tensorElementCount * 4)
+                .order(ByteOrder.nativeOrder())
+                .asFloatBuffer()
+            sep.testChunkRunner = NeuralStemSeparator.ChunkModelRunner { _, _, inputBuf, dimF, dimT, onOutput ->
+                val count = 4 * dimF * dimT
+                val dup = inputBuf.duplicate().apply { clear() }
+                dup.get(tmpOut, 0, count)
+                // Zero out < 200 Hz (~bin 32 at 6.25 Hz/bin) in predicted complex vocals so 60 Hz stays in DRM/HRM
+                val cutoffBin = (200.0 * NeuralStemSeparator.MDX_N_FFT / sr).toInt()
+                for (c in 0 until 4) {
+                    val cOff = c * dimF * dimT
+                    for (k in 0 until cutoffBin) {
+                        val kOff = cOff + k * dimT
+                        for (t in 0 until dimT) {
+                            tmpOut[kOff + t] = 0f
+                        }
+                    }
+                }
+                mockMdxOut.clear()
+                mockMdxOut.put(tmpOut, 0, count)
+                mockMdxOut.rewind()
+                onOutput(mockMdxOut)
+            }
+
+            val res = sep.separatePcmFileToStems(
+                deck = MixerDeckId.DECK_A,
+                sourcePcmFile = srcFile,
+                totalFrames = totalFrames,
+                outputCacheDir = cacheSubDir,
+                onProgress = {}
+            )
+            assertTrue("MDX complex separation must succeed", res.isSuccess)
+            val stems = res.getOrThrow()
+            assertEquals(totalFrames, stems.totalFrames)
+            assertTrue(stems.usedNeuralOnnx)
+
+            // Verify bit-faithful 3-stem sum (voc + drm + hrm == mix)
+            val vocBytes = stems.vocalsFile.readBytes()
+            val drmBytes = stems.drumsFile.readBytes()
+            val hrmBytes = stems.harmonicsFile.readBytes()
+            assertEquals(totalFrames * 4, vocBytes.size)
+            assertEquals(totalFrames * 4, drmBytes.size)
+            assertEquals(totalFrames * 4, hrmBytes.size)
+            for (f in 0 until totalFrames step 97) {
+                val off = f * 4
+                val mixL = ((pcmBytes[off + 1].toInt() shl 8) or (pcmBytes[off].toInt() and 0xFF)).toShort().toInt()
+                val vL = ((vocBytes[off + 1].toInt() shl 8) or (vocBytes[off].toInt() and 0xFF)).toShort().toInt()
+                val dL = ((drmBytes[off + 1].toInt() shl 8) or (drmBytes[off].toInt() and 0xFF)).toShort().toInt()
+                val hL = ((hrmBytes[off + 1].toInt() shl 8) or (hrmBytes[off].toInt() and 0xFF)).toShort().toInt()
+                assertEquals("MDX 3-stem sum must equal original mix at frame=$f", mixL, vL + dL + hL)
+            }
+        } finally {
+            sep.closeNativeHandles()
+            cacheSubDir.deleteRecursively()
         }
     }
 
