@@ -80,6 +80,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     @Volatile private var savedYouTubeTracks: List<YouTubeAudioTrack> = emptyList()
     @Volatile private var recentYouTubeTracks: List<YouTubeAudioTrack> = emptyList()
     @Volatile private var youtubeSavedIds: Set<String> = emptySet()
+    @Volatile private var expandedPlaylistId: String? = null
+    @Volatile private var expandedPlaylistTracks: Map<String, List<YouTubeAudioTrack>> = emptyMap()
+    @Volatile private var loadingPlaylistIds: Set<String> = emptySet()
     @Volatile private var localListsLoaded: Boolean = false
     @Volatile private var youtubePreviewTrack: YouTubeAudioTrack? = null
     @Volatile private var isYouTubePreviewLoading: Boolean = false
@@ -113,6 +116,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     private var youtubeSearchJob: Job? = null
     private var youtubePreviewJob: Job? = null
     private var youtubeLoadJob: Job? = null
+    private var playlistExpandJob: Job? = null
     private var deckALoadJob: Job? = null
     private var deckBLoadJob: Job? = null
     private var deckASepJob: Job? = null
@@ -793,9 +797,66 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         youtubeQuery = ""
         youtubeSearchJob?.cancel()
         youtubeError = null
+        expandedPlaylistId = null
         viewModelScope.launch {
             ensureLocalTrackListsLoaded()
             loadActiveYouTubeTabTracks()
+        }
+    }
+
+    fun togglePlaylistExpand(track: YouTubeAudioTrack) {
+        if (isExitingAndWiping || !track.isPlaylist) return
+        if (expandedPlaylistId == track.id) {
+            expandedPlaylistId = null
+            syncSnapshot()
+            return
+        }
+        expandedPlaylistId = track.id
+        if (expandedPlaylistTracks.containsKey(track.id)) {
+            syncSnapshot()
+            return
+        }
+
+        val app = getApplication<Application>()
+        if (YouTubeAudioSearchClient.testPlaylistTracksOverride == null &&
+            !YouTubeAudioSearchClient.isNetworkAvailable(app)
+        ) {
+            isOffline = true
+            youtubeError = "Offline — connect to expand playlist tracklist"
+            syncSnapshot()
+            return
+        }
+
+        isOffline = false
+        loadingPlaylistIds = loadingPlaylistIds + track.id
+        syncSnapshot()
+
+        playlistExpandJob = viewModelScope.launch {
+            try {
+                val children = YouTubeAudioSearchClient.fetchPlaylistTracks(track)
+                if (isExitingAndWiping) return@launch
+                val updatedMap = LinkedHashMap<String, List<YouTubeAudioTrack>>(expandedPlaylistTracks.size + 1)
+                for ((k, v) in expandedPlaylistTracks) {
+                    if (k != track.id) updatedMap[k] = v
+                }
+                while (updatedMap.size >= MAX_CACHED_PLAYLISTS) {
+                    val oldestKey = updatedMap.keys.firstOrNull() ?: break
+                    updatedMap.remove(oldestKey)
+                }
+                updatedMap[track.id] = children
+                expandedPlaylistTracks = updatedMap
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (!isExitingAndWiping) {
+                    expandedPlaylistTracks = expandedPlaylistTracks + (track.id to emptyList())
+                }
+            } finally {
+                if (!isExitingAndWiping) {
+                    loadingPlaylistIds = loadingPlaylistIds - track.id
+                    syncSnapshot()
+                }
+            }
         }
     }
 
@@ -911,9 +972,35 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     fun togglePreviewYouTubeTrack(track: YouTubeAudioTrack) {
         if (isExitingAndWiping) return
+        if (track.isPlaylist) {
+            togglePlaylistExpand(track)
+            return
+        }
         if (youtubePreviewTrack?.id == track.id && !isYouTubePreviewLoading) {
             toggleYouTubePreviewPlayPause()
             return
+        }
+        // Fast chapter jump when another chapter from the same jukebox video is already buffered
+        if (youtubePreviewTrack?.videoUrl == track.videoUrl && !isYouTubePreviewLoading) {
+            val activePlayer = synchronized(previewPlayerLock) { previewMediaPlayer }
+            if (activePlayer != null) {
+                val seekMs = (track.startTimeSec.toLong() * 1000L)
+                    .coerceIn(0L, Int.MAX_VALUE.toLong())
+                    .toInt()
+                val jumped = runCatching {
+                    activePlayer.seekTo(seekMs)
+                    if (!activePlayer.isPlaying) activePlayer.start()
+                    true
+                }.getOrDefault(false)
+                if (jumped) {
+                    recordRecentYouTubeTrack(track)
+                    youtubePreviewTrack = track
+                    isYouTubePreviewPlaying = true
+                    youtubePreviewError = null
+                    syncSnapshot()
+                    return
+                }
+            }
         }
         stopAndReleaseYouTubePreview(sync = false)
         val app = getApplication<Application>()
@@ -1052,6 +1139,12 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     true
                 }
                 prepare()
+                if (track.startTimeSec > 0) {
+                    val seekMs = (track.startTimeSec.toLong() * 1000L)
+                        .coerceIn(0L, Int.MAX_VALUE.toLong())
+                        .toInt()
+                    runCatching { seekTo(seekMs) }
+                }
             }
             if (isExitingAndWiping || youtubePreviewTrack?.id != track.id) {
                 runCatching { player.release() }
@@ -1135,6 +1228,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         val trimmed = query.trim().take(120)
         youtubeQuery = trimmed
         youtubeSearchJob?.cancel()
+        expandedPlaylistId = null
         if (trimmed.isEmpty()) {
             loadActiveYouTubeTabTracks()
             return
@@ -1176,6 +1270,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     fun clearYouTubeSearch() {
         youtubeSearchJob?.cancel()
         youtubeQuery = ""
+        expandedPlaylistId = null
         isSearchingYouTube = false
         youtubeError = null
         loadActiveYouTubeTabTracks()
@@ -1269,6 +1364,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     return@launch
                 }
                 if (decoded) {
+                    if (track.startTimeSec > 0) {
+                        activeEngine.seekToMs(deck, track.startTimeSec.toLong() * 1000L)
+                    }
                     youtubeError = null
                     publishDeckTrackMetadataForAi(
                         title = track.title,
@@ -1806,6 +1904,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             youtubeSearchJob = null
             youtubeLoadJob?.cancel()
             youtubeLoadJob = null
+            playlistExpandJob?.cancel()
+            playlistExpandJob = null
             deckALoadJob?.cancel()
             deckALoadJob = null
             deckBLoadJob?.cancel()
@@ -1827,6 +1927,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             savedYouTubeTracks = emptyList()
             recentYouTubeTracks = emptyList()
             youtubeSavedIds = emptySet()
+            expandedPlaylistId = null
+            expandedPlaylistTracks = emptyMap()
+            loadingPlaylistIds = emptySet()
             localListsLoaded = false
             isSearchingYouTube = false
             resolvingYouTubeTrackId = null
@@ -1972,6 +2075,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 youtubeActiveTab = youtubeActiveTab,
                 youtubeResults = youtubeResults,
                 youtubeSavedIds = youtubeSavedIds,
+                expandedPlaylistId = expandedPlaylistId,
+                expandedPlaylistTracks = expandedPlaylistTracks,
+                loadingPlaylistIds = loadingPlaylistIds,
                 youtubePreviewTrack = youtubePreviewTrack,
                 isYouTubePreviewLoading = isYouTubePreviewLoading,
                 isYouTubePreviewPlaying = isYouTubePreviewPlaying,
@@ -2007,6 +2113,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             youtubeActiveTab = youtubeActiveTab,
             youtubeResults = youtubeResults,
             youtubeSavedIds = youtubeSavedIds,
+            expandedPlaylistId = expandedPlaylistId,
+            expandedPlaylistTracks = expandedPlaylistTracks,
+            loadingPlaylistIds = loadingPlaylistIds,
             youtubePreviewTrack = youtubePreviewTrack,
             isYouTubePreviewLoading = isYouTubePreviewLoading,
             isYouTubePreviewPlaying = isYouTubePreviewPlaying,
@@ -2128,6 +2237,14 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 val artist = obj.optString("artist").trim().ifBlank { "YouTube" }
                 val durationSec = obj.optInt("durationSec", 0).coerceAtLeast(0)
                 val thumb = obj.optString("thumbnailUrl").trim().takeIf { it.isNotEmpty() }
+                val playlistId = obj.optString("playlistId").trim().takeIf { it.isNotEmpty() }
+                val isPlaylist = obj.optBoolean(
+                    "isPlaylist",
+                    playlistId != null || durationSec >= YouTubeAudioSearchClient.JUKEBOX_MIN_DURATION_SEC
+                )
+                val trackCountHint = obj.optInt("trackCountHint", 0).takeIf { it > 0 }
+                val startTimeSec = obj.optInt("startTimeSec", 0).coerceAtLeast(0)
+                val endTimeSec = obj.optInt("endTimeSec", 0).takeIf { it > startTimeSec }
                 out.add(
                     YouTubeAudioTrack(
                         id = id,
@@ -2135,7 +2252,12 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                         artist = artist,
                         durationSec = durationSec,
                         thumbnailUrl = thumb,
-                        videoUrl = videoUrl
+                        videoUrl = videoUrl,
+                        isPlaylist = isPlaylist,
+                        playlistId = playlistId,
+                        trackCountHint = trackCountHint,
+                        startTimeSec = startTimeSec,
+                        endTimeSec = endTimeSec
                     )
                 )
             }
@@ -2155,6 +2277,11 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                         put("durationSec", track.durationSec)
                         put("thumbnailUrl", track.thumbnailUrl.orEmpty())
                         put("videoUrl", track.videoUrl)
+                        put("isPlaylist", track.isPlaylist)
+                        put("playlistId", track.playlistId.orEmpty())
+                        put("trackCountHint", track.trackCountHint ?: 0)
+                        put("startTimeSec", track.startTimeSec)
+                        put("endTimeSec", track.endTimeSec ?: 0)
                     }
                 )
             }
@@ -2214,6 +2341,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     companion object {
         private const val MAX_LOCAL_TRACK_HISTORY = 50
+        private const val MAX_CACHED_PLAYLISTS = 16
         private const val MAX_AI_CHAT_MESSAGES = 24
         private const val SAVED_TRACKS_FILE_NAME = "youtube_saved_tracks.json"
         private const val RECENT_TRACKS_FILE_NAME = "youtube_recent_tracks.json"

@@ -3,19 +3,26 @@ package com.example
 import com.example.data.AudioStreamCandidate
 import com.example.data.ResolvedYouTubeAudio
 import com.example.data.YouTubeAudioSearchClient
+import com.example.data.YouTubeAudioTrack
+import com.example.viewmodel.SongMixerBetaViewModel
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import android.os.Looper
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -658,5 +665,299 @@ class YouTubeAudioDownloadProtocolTest {
             "Expected Blocked unsafe redirect target, got: ${redirectBlocked.exceptionOrNull()?.message}",
             redirectBlocked.exceptionOrNull()?.message?.contains("Blocked unsafe redirect target") == true
         )
+    }
+
+    @Test
+    fun parseInnerTubeSearchTracks_flagsLongJukeboxesAndPlaylistRenderersAsExpandable() {
+        val searchJson = """
+            {
+              "contents": {
+                "twoColumnSearchResultsRenderer": {
+                  "primaryContents": {
+                    "sectionListRenderer": {
+                      "contents": [
+                        {
+                          "itemSectionRenderer": {
+                            "contents": [
+                              {
+                                "videoRenderer": {
+                                  "videoId": "singleTrack1",
+                                  "title": { "runs": [{ "text": "Midnight Groove (Official Audio)" }] },
+                                  "ownerText": { "runs": [{ "text": "Studio Artist" }] },
+                                  "lengthText": { "simpleText": "3:42" },
+                                  "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/singleTrack1/hqdefault.jpg" }] }
+                                }
+                              },
+                              {
+                                "videoRenderer": {
+                                  "videoId": "jukeboxVid01",
+                                  "title": { "runs": [{ "text": "Nonstop 90s Bollywood Jukebox | Full Album" }] },
+                                  "ownerText": { "runs": [{ "text": "Retro Music" }] },
+                                  "lengthText": { "simpleText": "48:30" },
+                                  "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/jukeboxVid01/hqdefault.jpg" }] }
+                                }
+                              },
+                              {
+                                "videoRenderer": {
+                                  "videoId": "jukeboxEdge1",
+                                  "title": { "runs": [{ "text": "Exact 15 Min Compilation" }] },
+                                  "ownerText": { "runs": [{ "text": "Club Mixes" }] },
+                                  "lengthText": { "simpleText": "15:00" },
+                                  "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/jukeboxEdge1/hqdefault.jpg" }] }
+                                }
+                              },
+                              {
+                                "playlistRenderer": {
+                                  "playlistId": "PLstudioMix123456",
+                                  "title": { "simpleText": "Top Club Mashups 2026" },
+                                  "shortBylineText": { "runs": [{ "text": "DJ Collective" }] },
+                                  "videoCount": "18",
+                                  "thumbnails": [
+                                    { "thumbnails": [{ "url": "https://i.ytimg.com/vi/singleTrack1/hqdefault.jpg" }] }
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val tracks = YouTubeAudioSearchClient.parseInnerTubeSearchTracks(searchJson)
+        assertEquals(4, tracks.size)
+
+        val single = tracks.first { it.id == "singleTrack1" }
+        assertFalse("3:42 track must not be flagged as playlist", single.isPlaylist)
+        assertNull(single.playlistId)
+        assertEquals(222, single.durationSec)
+
+        val jukebox48 = tracks.first { it.id == "jukeboxVid01" }
+        assertTrue("48:30 video (>= 900s) must be flagged as expandable jukebox", jukebox48.isPlaylist)
+        assertNull(jukebox48.playlistId)
+        assertEquals(2910, jukebox48.durationSec)
+
+        val jukebox15 = tracks.first { it.id == "jukeboxEdge1" }
+        assertTrue("15:00 video (== 900s) must be flagged as expandable jukebox", jukebox15.isPlaylist)
+        assertEquals(900, jukebox15.durationSec)
+
+        val playlist = tracks.first { it.playlistId == "PLstudioMix123456" }
+        assertTrue("playlistRenderer must be flagged isPlaylist = true", playlist.isPlaylist)
+        assertEquals(18, playlist.trackCountHint)
+        assertEquals("https://www.youtube.com/playlist?list=PLstudioMix123456", playlist.videoUrl)
+
+        // Prioritize recommendations: individual 90..540s songs appear before playlists/jukeboxes
+        val prioritized = YouTubeAudioSearchClient.prioritizeRecommendations(
+            listOf(playlist, jukebox48, single)
+        )
+        assertEquals("singleTrack1", prioritized.first().id)
+        assertFalse(prioritized.first().isPlaylist)
+        assertTrue(prioritized[1].isPlaylist)
+        assertTrue(prioritized[2].isPlaylist)
+    }
+
+    @Test
+    fun parseTimestampChaptersFromDescription_extractsSongsWithAccurateStartAndEndTimes() {
+        val parentJukebox = YouTubeAudioTrack(
+            id = "jukeboxABC12",
+            title = "Best Acoustic Jukebox 2026",
+            artist = "Acoustic Channel",
+            durationSec = 4200,
+            thumbnailUrl = "https://i.ytimg.com/vi/jukeboxABC12/hqdefault.jpg",
+            videoUrl = "https://www.youtube.com/watch?v=jukeboxABC12",
+            isPlaylist = true
+        )
+        val description = """
+            Subscribe for more acoustic mixes!
+            Tracklist:
+            00:00 Song A
+            03:45 - Song B (Unplugged)
+            07:30 | Song C
+            1:02:15 Song D Finale
+            Thanks for listening.
+        """.trimIndent()
+
+        val chapters = YouTubeAudioSearchClient.parseTimestampChaptersFromDescription(
+            description = description,
+            parent = parentJukebox
+        )
+        assertEquals(4, chapters.size)
+
+        assertEquals("Song A", chapters[0].title)
+        assertEquals(0, chapters[0].startTimeSec)
+        assertEquals(225, chapters[0].endTimeSec)
+        assertEquals(225, chapters[0].durationSec)
+        assertFalse(chapters[0].isPlaylist)
+        assertEquals(parentJukebox.videoUrl, chapters[0].videoUrl)
+        assertEquals(parentJukebox.thumbnailUrl, chapters[0].thumbnailUrl)
+
+        assertEquals("Song B (Unplugged)", chapters[1].title)
+        assertEquals(225, chapters[1].startTimeSec)
+        assertEquals(450, chapters[1].endTimeSec)
+        assertEquals(225, chapters[1].durationSec)
+
+        assertEquals("Song C", chapters[2].title)
+        assertEquals(450, chapters[2].startTimeSec)
+        assertEquals(3735, chapters[2].endTimeSec)
+        assertEquals(3285, chapters[2].durationSec)
+
+        assertEquals("Song D Finale", chapters[3].title)
+        assertEquals(3735, chapters[3].startTimeSec)
+        assertEquals(4200, chapters[3].endTimeSec)
+        assertEquals(465, chapters[3].durationSec)
+    }
+
+    @Test
+    fun parseInnerTubeBrowsePlaylistTracks_extractsIndividualTracksAndRespectsCap() {
+        val browseJson = """
+            {
+              "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                  "tabs": [
+                    {
+                      "tabRenderer": {
+                        "content": {
+                          "sectionListRenderer": {
+                            "contents": [
+                              {
+                                "itemSectionRenderer": {
+                                  "contents": [
+                                    {
+                                      "playlistVideoListRenderer": {
+                                        "contents": [
+                                          {
+                                            "playlistVideoRenderer": {
+                                              "videoId": "plSong00001",
+                                              "title": { "runs": [{ "text": "Track One" }] },
+                                              "shortBylineText": { "runs": [{ "text": "Artist One" }] },
+                                              "lengthSeconds": "210",
+                                              "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/plSong00001/hqdefault.jpg" }] }
+                                            }
+                                          },
+                                          {
+                                            "playlistVideoRenderer": {
+                                              "videoId": "plSong00002",
+                                              "title": { "runs": [{ "text": "Track Two" }] },
+                                              "shortBylineText": { "runs": [{ "text": "Artist Two" }] },
+                                              "lengthText": { "simpleText": "4:05" },
+                                              "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/plSong00002/hqdefault.jpg" }] }
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val items = YouTubeAudioSearchClient.parseInnerTubeBrowsePlaylistTracks(browseJson)
+        assertEquals(2, items.size)
+        assertEquals("plSong00001", items[0].id)
+        assertEquals("Track One", items[0].title)
+        assertEquals("Artist One", items[0].artist)
+        assertEquals(210, items[0].durationSec)
+        assertFalse(items[0].isPlaylist)
+
+        assertEquals("plSong00002", items[1].id)
+        assertEquals("Track Two", items[1].title)
+        assertEquals(245, items[1].durationSec)
+        assertFalse(items[1].isPlaylist)
+    }
+
+    @Test
+    fun songMixerBetaViewModel_expandPlaylistCachesOnceAndExitAndEraseAllRamClearsState() {
+        val fetchCount = AtomicInteger(0)
+        val jukebox = YouTubeAudioTrack(
+            id = "jukeboxRam01",
+            title = "Studio Hits Jukebox",
+            artist = "Hits Channel",
+            durationSec = 2400,
+            thumbnailUrl = "https://i.ytimg.com/vi/jukeboxRam01/hqdefault.jpg",
+            videoUrl = "https://www.youtube.com/watch?v=jukeboxRam01",
+            isPlaylist = true
+        )
+        val childTracks = listOf(
+            YouTubeAudioTrack(
+                id = "jukeboxRam01#ch0_0",
+                title = "Opening Track",
+                artist = "Hits Channel",
+                durationSec = 225,
+                thumbnailUrl = jukebox.thumbnailUrl,
+                videoUrl = jukebox.videoUrl,
+                isPlaylist = false,
+                startTimeSec = 0,
+                endTimeSec = 225
+            ),
+            YouTubeAudioTrack(
+                id = "jukeboxRam01#ch1_225",
+                title = "Second Track",
+                artist = "Hits Channel",
+                durationSec = 240,
+                thumbnailUrl = jukebox.thumbnailUrl,
+                videoUrl = jukebox.videoUrl,
+                isPlaylist = false,
+                startTimeSec = 225,
+                endTimeSec = 465
+            )
+        )
+
+        YouTubeAudioSearchClient.testPlaylistTracksOverride = { requested ->
+            assertEquals(jukebox.id, requested.id)
+            fetchCount.incrementAndGet()
+            childTracks
+        }
+
+        val vm = SongMixerBetaViewModel(RuntimeEnvironment.getApplication())
+        try {
+            vm.onMixerOpened()
+            vm.togglePlaylistExpand(jukebox)
+
+            val deadlineMs = System.currentTimeMillis() + 3000L
+            while (
+                System.currentTimeMillis() < deadlineMs &&
+                vm.state.value.expandedPlaylistTracks[jukebox.id] == null
+            ) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(15)
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals(jukebox.id, vm.state.value.expandedPlaylistId)
+            assertEquals(2, vm.state.value.expandedPlaylistTracks[jukebox.id]?.size)
+            assertTrue(vm.state.value.loadingPlaylistIds.isEmpty())
+            assertEquals(1, fetchCount.get())
+
+            // Collapse and expand again -> must reuse cache without triggering a second fetch
+            vm.togglePlaylistExpand(jukebox)
+            assertNull(vm.state.value.expandedPlaylistId)
+
+            vm.togglePlaylistExpand(jukebox)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(jukebox.id, vm.state.value.expandedPlaylistId)
+            assertEquals(1, fetchCount.get())
+
+            // Exiting mixer must wipe all expanded playlist caches
+            vm.exitAndEraseAllRam()
+            assertNull(vm.state.value.expandedPlaylistId)
+            assertTrue(vm.state.value.expandedPlaylistTracks.isEmpty())
+            assertTrue(vm.state.value.loadingPlaylistIds.isEmpty())
+        } finally {
+            YouTubeAudioSearchClient.testPlaylistTracksOverride = null
+            vm.exitAndEraseAllRam()
+        }
     }
 }

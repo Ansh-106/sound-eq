@@ -44,6 +44,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -64,6 +66,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -92,6 +95,7 @@ import com.example.data.YouTubeAudioTrack
 import com.example.model.MixerDeckId
 import com.example.model.YouTubeSearchTab
 import com.example.ui.theme.LocalStudioColors
+import com.example.viewmodel.SongMixerBetaViewModel
 import java.util.Locale
 
 /**
@@ -128,12 +132,34 @@ fun YouTubeSearchModalOverlay(
     onSelectTab: (YouTubeSearchTab) -> Unit = {},
     onToggleSaveTrack: (YouTubeAudioTrack) -> Unit = {},
     onTogglePreviewTrack: (YouTubeAudioTrack) -> Unit = {},
-    onTogglePreviewPlayPause: () -> Unit = {}
+    onTogglePreviewPlayPause: () -> Unit = {},
+    expandedPlaylistId: String? = null,
+    expandedPlaylistTracks: Map<String, List<YouTubeAudioTrack>> = emptyMap(),
+    loadingPlaylistIds: Set<String> = emptySet(),
+    onTogglePlaylistExpand: ((YouTubeAudioTrack) -> Unit)? = null
 ) {
     val studioColors = LocalStudioColors.current
     val deck1Color = MaterialTheme.colorScheme.primary
     val deck2Color = MaterialTheme.colorScheme.tertiary
     val isResolvingAny = !resolvingTrackId.isNullOrBlank()
+
+    // Live binding fallback to SongMixerBetaViewModel when caller doesn't pass explicit playlist params
+    val activeVm = SongMixerBetaViewModel.activeInstance
+    val liveVmState = activeVm?.state?.collectAsState()?.value
+    val effectiveExpandedPlaylistId = expandedPlaylistId ?: liveVmState?.expandedPlaylistId
+    val effectiveExpandedTracks = if (expandedPlaylistTracks.isNotEmpty()) {
+        expandedPlaylistTracks
+    } else {
+        liveVmState?.expandedPlaylistTracks ?: emptyMap()
+    }
+    val effectiveLoadingPlaylistIds = if (loadingPlaylistIds.isNotEmpty()) {
+        loadingPlaylistIds
+    } else {
+        liveVmState?.loadingPlaylistIds ?: emptySet()
+    }
+    val effectiveTogglePlaylistExpand: (YouTubeAudioTrack) -> Unit = onTogglePlaylistExpand ?: { item ->
+        activeVm?.togglePlaylistExpand(item)
+    }
 
     LaunchedEffect(Unit) {
         onOverlayOpened()
@@ -429,23 +455,64 @@ fun YouTubeSearchModalOverlay(
                                     val isThisResolving = resolvingTrackId == track.id
                                     val isThisPreviewing = previewTrack?.id == track.id
                                     val isSaved = savedTrackIds.contains(track.id)
+                                    val isPlaylistExpanded = track.isPlaylist && effectiveExpandedPlaylistId == track.id
+                                    val isPlaylistLoading = track.isPlaylist && effectiveLoadingPlaylistIds.contains(track.id)
+                                    val childTracks = if (track.isPlaylist) effectiveExpandedTracks[track.id] else null
 
-                                    YouTubeTrackRow(
-                                        track = track,
-                                        isResolving = isThisResolving,
-                                        isAnyResolving = isResolvingAny,
-                                        isPreviewSelected = isThisPreviewing,
-                                        isPreviewLoading = isThisPreviewing && isPreviewLoading,
-                                        isPreviewPlaying = isThisPreviewing && isPreviewPlaying,
-                                        isSaved = isSaved,
-                                        deck1Color = deck1Color,
-                                        deck2Color = deck2Color,
-                                        cardBorder = studioColors.cardBorder,
-                                        onTapPreview = { onTogglePreviewTrack(track) },
-                                        onToggleSave = { onToggleSaveTrack(track) },
-                                        onLoadDeck1 = { onLoadToDeck(MixerDeckId.DECK_A, track, onDismiss) },
-                                        onLoadDeck2 = { onLoadToDeck(MixerDeckId.DECK_B, track, onDismiss) }
-                                    )
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        YouTubeTrackRow(
+                                            track = track,
+                                            isResolving = isThisResolving,
+                                            isAnyResolving = isResolvingAny,
+                                            isPreviewSelected = isThisPreviewing,
+                                            isPreviewLoading = isThisPreviewing && isPreviewLoading,
+                                            isPreviewPlaying = isThisPreviewing && isPreviewPlaying,
+                                            isSaved = isSaved,
+                                            isPlaylistExpanded = isPlaylistExpanded,
+                                            isPlaylistLoading = isPlaylistLoading,
+                                            deck1Color = deck1Color,
+                                            deck2Color = deck2Color,
+                                            cardBorder = studioColors.cardBorder,
+                                            onTapRow = {
+                                                if (track.isPlaylist) {
+                                                    effectiveTogglePlaylistExpand(track)
+                                                } else {
+                                                    onTogglePreviewTrack(track)
+                                                }
+                                            },
+                                            onToggleSave = { onToggleSaveTrack(track) },
+                                            onLoadDeck1 = { onLoadToDeck(MixerDeckId.DECK_A, track, onDismiss) },
+                                            onLoadDeck2 = { onLoadToDeck(MixerDeckId.DECK_B, track, onDismiss) }
+                                        )
+
+                                        if (track.isPlaylist) {
+                                            AnimatedVisibility(
+                                                visible = isPlaylistExpanded,
+                                                enter = fadeIn() + expandVertically(),
+                                                exit = fadeOut() + shrinkVertically()
+                                            ) {
+                                                PlaylistTracksDropdown(
+                                                    parentTrack = track,
+                                                    tracks = childTracks,
+                                                    isLoading = isPlaylistLoading,
+                                                    resolvingTrackId = resolvingTrackId,
+                                                    isAnyResolving = isResolvingAny,
+                                                    previewTrackId = previewTrack?.id,
+                                                    isPreviewLoading = isPreviewLoading,
+                                                    isPreviewPlaying = isPreviewPlaying,
+                                                    deck1Color = deck1Color,
+                                                    deck2Color = deck2Color,
+                                                    cardBorder = studioColors.cardBorder,
+                                                    onTapChildPreview = { child -> onTogglePreviewTrack(child) },
+                                                    onLoadChildDeck1 = { child -> onLoadToDeck(MixerDeckId.DECK_A, child, onDismiss) },
+                                                    onLoadChildDeck2 = { child -> onLoadToDeck(MixerDeckId.DECK_B, child, onDismiss) }
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -490,25 +557,27 @@ private fun YouTubeTrackRow(
     isPreviewLoading: Boolean,
     isPreviewPlaying: Boolean,
     isSaved: Boolean,
+    isPlaylistExpanded: Boolean,
+    isPlaylistLoading: Boolean,
     deck1Color: Color,
     deck2Color: Color,
     cardBorder: Color,
-    onTapPreview: () -> Unit,
+    onTapRow: () -> Unit,
     onToggleSave: () -> Unit,
     onLoadDeck1: () -> Unit,
     onLoadDeck2: () -> Unit
 ) {
     Surface(
-        color = if (isPreviewSelected) {
+        color = if (isPreviewSelected || isPlaylistExpanded) {
             MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.95f)
         } else {
             MaterialTheme.colorScheme.surfaceVariant
         },
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(
-            width = if (isResolving || isPreviewSelected) 1.dp else 0.5.dp,
+            width = if (isResolving || isPreviewSelected || isPlaylistExpanded) 1.dp else 0.5.dp,
             color = when {
-                isResolving || isPreviewSelected -> deck1Color
+                isResolving || isPreviewSelected || isPlaylistExpanded -> deck1Color
                 else -> cardBorder
             }
         ),
@@ -523,14 +592,16 @@ private fun YouTubeTrackRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Left + Center tappable area triggers instant audio preview
+            // Left + Center tappable area triggers playlist expand or instant audio preview
             Row(
                 modifier = Modifier
                     .weight(1f)
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable(enabled = !isAnyResolving, onClick = onTapPreview)
+                    .clickable(enabled = !isAnyResolving || track.isPlaylist, onClick = onTapRow)
                     .padding(vertical = 2.dp)
-                    .testTag("youtube_preview_tap_${track.id}"),
+                    .testTag(
+                        if (track.isPlaylist) "youtube_playlist_tap_${track.id}" else "youtube_preview_tap_${track.id}"
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -539,8 +610,8 @@ private fun YouTubeTrackRow(
                     contentDescription = "${track.title} album art",
                     size = 48.dp,
                     cornerRadius = 8.dp,
-                    borderColor = if (isPreviewSelected) deck1Color else cardBorder,
-                    showPlayingOverlay = isPreviewPlaying,
+                    borderColor = if (isPreviewSelected || isPlaylistExpanded) deck1Color else cardBorder,
+                    showPlayingOverlay = isPreviewPlaying && !track.isPlaylist,
                     accentColor = deck1Color
                 )
 
@@ -555,37 +626,68 @@ private fun YouTubeTrackRow(
                         Text(
                             text = track.title,
                             style = MaterialTheme.typography.titleSmall.copy(
-                                fontWeight = if (isPreviewSelected) FontWeight.Bold else FontWeight.Medium
+                                fontWeight = if (isPreviewSelected || isPlaylistExpanded) FontWeight.Bold else FontWeight.Medium
                             ),
-                            color = if (isPreviewSelected) deck1Color else MaterialTheme.colorScheme.onSurface,
+                            color = if (isPreviewSelected || isPlaylistExpanded) deck1Color else MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
-                        when {
-                            isPreviewLoading -> {
-                                CircularProgressIndicator(
-                                    modifier = Modifier
-                                        .size(13.dp)
-                                        .testTag("youtube_preview_loading_${track.id}"),
-                                    strokeWidth = 1.8.dp,
-                                    color = deck1Color
+                        if (track.isPlaylist) {
+                            val badgeLabel = when {
+                                track.playlistId != null && track.trackCountHint != null ->
+                                    "PLAYLIST • ${track.trackCountHint}"
+                                track.playlistId != null -> "PLAYLIST"
+                                else -> "JUKEBOX"
+                            }
+                            Surface(
+                                color = MaterialTheme.colorScheme.surface,
+                                shape = RoundedCornerShape(4.dp),
+                                border = BorderStroke(0.5.dp, if (isPlaylistExpanded) deck1Color else cardBorder),
+                                modifier = Modifier.testTag("youtube_playlist_badge_${track.id}")
+                            ) {
+                                Text(
+                                    text = badgeLabel,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = if (isPlaylistExpanded) deck1Color else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                                 )
                             }
-                            isPreviewPlaying -> {
-                                MiniEqualizerBars(
-                                    barColor = deck1Color,
-                                    modifier = Modifier
-                                        .size(14.dp)
-                                        .testTag("youtube_preview_eq_${track.id}")
-                                )
+                        } else {
+                            when {
+                                isPreviewLoading -> {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier
+                                            .size(13.dp)
+                                            .testTag("youtube_preview_loading_${track.id}"),
+                                        strokeWidth = 1.8.dp,
+                                        color = deck1Color
+                                    )
+                                }
+                                isPreviewPlaying -> {
+                                    MiniEqualizerBars(
+                                        barColor = deck1Color,
+                                        modifier = Modifier
+                                            .size(14.dp)
+                                            .testTag("youtube_preview_eq_${track.id}")
+                                    )
+                                }
                             }
                         }
                     }
 
-                    val durText = formatSeconds(track.durationSec)
+                    val metaSuffix = when {
+                        track.isPlaylist && track.durationSec > 0 ->
+                            "${formatSeconds(track.durationSec)} • Tap for songs"
+                        track.isPlaylist -> "Tap for tracklist"
+                        else -> formatSeconds(track.durationSec)
+                    }
                     Text(
-                        text = "${track.artist} • $durText",
+                        text = "${track.artist} • $metaSuffix",
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -594,11 +696,13 @@ private fun YouTubeTrackRow(
                 }
             }
 
-            if (isResolving) {
+            if (isResolving || isPlaylistLoading) {
                 CircularProgressIndicator(
                     modifier = Modifier
                         .size(20.dp)
-                        .testTag("youtube_track_resolving_${track.id}"),
+                        .testTag(
+                            if (isPlaylistLoading) "youtube_playlist_loading_${track.id}" else "youtube_track_resolving_${track.id}"
+                        ),
                     strokeWidth = 2.dp
                 )
             }
@@ -616,37 +720,311 @@ private fun YouTubeTrackRow(
                 )
             }
 
-            OutlinedButton(
-                onClick = onLoadDeck1,
-                enabled = !isAnyResolving,
-                border = BorderStroke(1.dp, deck1Color),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = deck1Color),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .testTag("youtube_load_deck1_${track.id}")
-            ) {
-                Text(
-                    text = "Load 1",
-                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace)
-                )
-            }
+            if (track.isPlaylist) {
+                IconButton(
+                    onClick = onTapRow,
+                    modifier = Modifier.testTag("youtube_playlist_expand_${track.id}")
+                ) {
+                    Icon(
+                        imageVector = if (isPlaylistExpanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                        contentDescription = if (isPlaylistExpanded) "Collapse ${track.title} tracklist" else "Expand ${track.title} tracklist",
+                        tint = if (isPlaylistExpanded) deck1Color else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onLoadDeck1,
+                    enabled = !isAnyResolving,
+                    border = BorderStroke(1.dp, deck1Color),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = deck1Color),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("youtube_load_deck1_${track.id}")
+                ) {
+                    Text(
+                        text = "Load 1",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace)
+                    )
+                }
 
-            OutlinedButton(
-                onClick = onLoadDeck2,
-                enabled = !isAnyResolving,
-                border = BorderStroke(1.dp, deck2Color),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = deck2Color),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .testTag("youtube_load_deck2_${track.id}")
+                OutlinedButton(
+                    onClick = onLoadDeck2,
+                    enabled = !isAnyResolving,
+                    border = BorderStroke(1.dp, deck2Color),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = deck2Color),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("youtube_load_deck2_${track.id}")
+                ) {
+                    Text(
+                        text = "Load 2",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaylistTracksDropdown(
+    parentTrack: YouTubeAudioTrack,
+    tracks: List<YouTubeAudioTrack>?,
+    isLoading: Boolean,
+    resolvingTrackId: String?,
+    isAnyResolving: Boolean,
+    previewTrackId: String?,
+    isPreviewLoading: Boolean,
+    isPreviewPlaying: Boolean,
+    deck1Color: Color,
+    deck2Color: Color,
+    cardBorder: Color,
+    onTapChildPreview: (YouTubeAudioTrack) -> Unit,
+    onLoadChildDeck1: (YouTubeAudioTrack) -> Unit,
+    onLoadChildDeck2: (YouTubeAudioTrack) -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(0.5.dp, cardBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp)
+            .testTag("youtube_playlist_dropdown_${parentTrack.id}")
+    ) {
+        when {
+            isLoading || tracks == null -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = deck1Color
+                    )
+                    Text(
+                        text = "Loading songs inside \"${parentTrack.title}\"…",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            tracks.isEmpty() -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "No individual chapters found.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (parentTrack.playlistId == null) {
+                        val directFullTrack = parentTrack.copy(isPlaylist = false)
+                        OutlinedButton(
+                            onClick = { onLoadChildDeck1(directFullTrack) },
+                            enabled = !isAnyResolving,
+                            border = BorderStroke(1.dp, deck1Color),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = deck1Color),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                        ) {
+                            Text(
+                                text = "Load 1",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { onLoadChildDeck2(directFullTrack) },
+                            enabled = !isAnyResolving,
+                            border = BorderStroke(1.dp, deck2Color),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = deck2Color),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                        ) {
+                            Text(
+                                text = "Load 2",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+                            )
+                        }
+                    }
+                }
+            }
+            else -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                ) {
+                    tracks.forEachIndexed { index, child ->
+                        val isChildPreviewing = previewTrackId == child.id
+                        val isChildResolving = resolvingTrackId == child.id
+                        PlaylistChildTrackRow(
+                            trackNumber = index + 1,
+                            track = child,
+                            isResolving = isChildResolving,
+                            isAnyResolving = isAnyResolving,
+                            isPreviewSelected = isChildPreviewing,
+                            isPreviewLoading = isChildPreviewing && isPreviewLoading,
+                            isPreviewPlaying = isChildPreviewing && isPreviewPlaying,
+                            deck1Color = deck1Color,
+                            deck2Color = deck2Color,
+                            onTapPreview = { onTapChildPreview(child) },
+                            onLoadDeck1 = { onLoadChildDeck1(child) },
+                            onLoadDeck2 = { onLoadChildDeck2(child) }
+                        )
+                        if (index < tracks.lastIndex) {
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = cardBorder.copy(alpha = 0.6f),
+                                modifier = Modifier.padding(horizontal = 8.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaylistChildTrackRow(
+    trackNumber: Int,
+    track: YouTubeAudioTrack,
+    isResolving: Boolean,
+    isAnyResolving: Boolean,
+    isPreviewSelected: Boolean,
+    isPreviewLoading: Boolean,
+    isPreviewPlaying: Boolean,
+    deck1Color: Color,
+    deck2Color: Color,
+    onTapPreview: () -> Unit,
+    onLoadDeck1: () -> Unit,
+    onLoadDeck2: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (isPreviewSelected) deck1Color.copy(alpha = 0.08f) else Color.Transparent)
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .testTag("youtube_playlist_child_${track.id}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(enabled = !isAnyResolving, onClick = onTapPreview)
+                .padding(horizontal = 4.dp, vertical = 4.dp)
+                .testTag("youtube_playlist_child_preview_${track.id}"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = String.format(Locale.US, "%02d", trackNumber),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                ),
+                color = if (isPreviewSelected) deck1Color else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp)
             ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = track.title,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = if (isPreviewSelected) FontWeight.Bold else FontWeight.Medium
+                        ),
+                        color = if (isPreviewSelected) deck1Color else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    when {
+                        isPreviewLoading -> {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                strokeWidth = 1.6.dp,
+                                color = deck1Color
+                            )
+                        }
+                        isPreviewPlaying -> {
+                            MiniEqualizerBars(
+                                barColor = deck1Color,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                    }
+                }
+                val tsPart = if (track.startTimeSec > 0) "@ ${formatSeconds(track.startTimeSec)} • " else ""
                 Text(
-                    text = "Load 2",
-                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace)
+                    text = "${track.artist} • $tsPart${formatSeconds(track.durationSec)}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
+        }
+
+        if (isResolving) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 1.8.dp
+            )
+        }
+
+        OutlinedButton(
+            onClick = onLoadDeck1,
+            enabled = !isAnyResolving,
+            border = BorderStroke(1.dp, deck1Color),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = deck1Color),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("youtube_playlist_child_load1_${track.id}")
+        ) {
+            Text(
+                text = "Load 1",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+            )
+        }
+
+        OutlinedButton(
+            onClick = onLoadDeck2,
+            enabled = !isAnyResolving,
+            border = BorderStroke(1.dp, deck2Color),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = deck2Color),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("youtube_playlist_child_load2_${track.id}")
+        ) {
+            Text(
+                text = "Load 2",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+            )
         }
     }
 }

@@ -29,9 +29,12 @@ import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
 import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
+import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.extractor.stream.StreamSegment
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -58,7 +61,12 @@ data class YouTubeAudioTrack(
     val artist: String,
     val durationSec: Int,
     val thumbnailUrl: String?,
-    val videoUrl: String
+    val videoUrl: String,
+    val isPlaylist: Boolean = false,
+    val playlistId: String? = null,
+    val trackCountHint: Int? = null,
+    val startTimeSec: Int = 0,
+    val endTimeSec: Int? = null
 )
 
 /**
@@ -119,7 +127,16 @@ object YouTubeAudioSearchClient {
     private const val WEB_SEARCH_CLIENT_VERSION = "2.20241120.01.00"
     private const val ACCEPT_LANGUAGE_EN_US = "en-US,en;q=0.9"
     private val VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{6,32}$")
+    private val PLAYLIST_ID_REGEX = Regex("^[A-Za-z0-9_-]{8,64}$")
+    private val TIMESTAMP_TOKEN_REGEX =
+        Regex("(?:^|[\\s\\[(\\|•–—-])((?:\\d{1,2}:)?\\d{1,2}:\\d{2})(?=[\\s\\])\\|•–—:-]|$)")
+    private val LEADING_TRACK_INDEX_REGEX =
+        Regex("^\\s*(?:\\d{1,3}\\s*[.)\\]:\\-–—]|[-–—•|:]+)\\s*")
+    private val TRAILING_DELIM_REGEX = Regex("[\\s\\-–—•|:(\\[]+$")
+    private val DIGITS_REGEX = Regex("(\\d+)")
 
+    const val JUKEBOX_MIN_DURATION_SEC = 900 // 15+ minutes -> expandable jukebox/compilation
+    const val MAX_PLAYLIST_TRACKS = 25
     private const val CONNECT_TIMEOUT_SEC = 10L
     private const val READ_TIMEOUT_SEC = 15L
     private const val WRITE_TIMEOUT_SEC = 15L
@@ -138,6 +155,7 @@ object YouTubeAudioSearchClient {
     private const val INNERTUBE_GAPIS_PLAYER_URL = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
     private const val INNERTUBE_VISITOR_ID_URL = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false"
     internal const val INNERTUBE_SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+    internal const val INNERTUBE_BROWSE_URL = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
     private const val YOUTUBE_ORIGIN = "https://www.youtube.com"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val CPN_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -200,6 +218,12 @@ object YouTubeAudioSearchClient {
 
     @Volatile
     internal var testRecommendationOverride: (suspend (YouTubeSearchTab) -> Result<List<YouTubeAudioTrack>>)? = null
+
+    @Volatile
+    internal var testPlaylistTracksOverride: (suspend (YouTubeAudioTrack) -> List<YouTubeAudioTrack>)? = null
+
+    @Volatile
+    internal var testBrowseClientOverride: OkHttpClient? = null
 
     private val newPipeDownloader: OkHttpNewPipeDownloader by lazy {
         OkHttpNewPipeDownloader(okHttpClient)
@@ -615,13 +639,14 @@ object YouTubeAudioSearchClient {
             val query = when (tab) {
                 YouTubeSearchTab.FOR_YOU -> "top hit music songs official audio"
                 YouTubeSearchTab.TRENDING -> "trending music songs official audio"
-                else -> return@withContext Result.success(emptyList())
+                YouTubeSearchTab.SAVED, YouTubeSearchTab.RECENT ->
+                    return@withContext Result.success(emptyList())
             }
 
             // Use hardened InnerTube JSON endpoint first for fast, zero-HTML discovery
             val androidRes = runCatching { searchViaInnerTube(query = query, useAndroidClient = true) }
             if (androidRes.exceptionOrNull() is CancellationException) throw androidRes.exceptionOrNull()!!
-            val androidTracks = androidRes.getOrNull().orEmpty()
+            val androidTracks = prioritizeRecommendations(androidRes.getOrNull().orEmpty())
             if (androidTracks.isNotEmpty()) {
                 recommendationCache[tab] = androidTracks
                 return@withContext Result.success(androidTracks)
@@ -630,14 +655,14 @@ object YouTubeAudioSearchClient {
             currentCoroutineContext().ensureActive()
             val webRes = runCatching { searchViaInnerTube(query = query, useAndroidClient = false) }
             if (webRes.exceptionOrNull() is CancellationException) throw webRes.exceptionOrNull()!!
-            val webTracks = webRes.getOrNull().orEmpty()
+            val webTracks = prioritizeRecommendations(webRes.getOrNull().orEmpty())
             if (webTracks.isNotEmpty()) {
                 recommendationCache[tab] = webTracks
                 return@withContext Result.success(webTracks)
             }
 
             currentCoroutineContext().ensureActive()
-            val fallbackRes = searchSongs(query)
+            val fallbackRes = searchSongs(query).map { prioritizeRecommendations(it) }
             fallbackRes.onSuccess { tracks ->
                 if (tracks.isNotEmpty()) {
                     recommendationCache[tab] = tracks
@@ -645,6 +670,460 @@ object YouTubeAudioSearchClient {
             }
             fallbackRes
         }
+
+    /**
+     * Prioritizes individual songs (`90s..540s`) for `For You` and `Trending` discovery tabs
+     * while ensuring any returned playlists or long (`>= 900s`) jukeboxes carry `isPlaylist = true`.
+     */
+    internal fun prioritizeRecommendations(tracks: List<YouTubeAudioTrack>): List<YouTubeAudioTrack> {
+        if (tracks.isEmpty()) return emptyList()
+        val normalized = tracks.map { track ->
+            val shouldFlagPlaylist = track.isPlaylist ||
+                !track.playlistId.isNullOrBlank() ||
+                track.durationSec >= JUKEBOX_MIN_DURATION_SEC
+            if (shouldFlagPlaylist != track.isPlaylist) {
+                track.copy(isPlaylist = shouldFlagPlaylist)
+            } else {
+                track
+            }
+        }
+        val idealSongs = ArrayList<YouTubeAudioTrack>(normalized.size)
+        val otherSongs = ArrayList<YouTubeAudioTrack>(normalized.size)
+        val playlistsAndJukeboxes = ArrayList<YouTubeAudioTrack>(normalized.size)
+        for (track in normalized) {
+            when {
+                track.isPlaylist -> playlistsAndJukeboxes.add(track)
+                track.durationSec in 90..540 -> idealSongs.add(track)
+                else -> otherSongs.add(track)
+            }
+        }
+        val out = ArrayList<YouTubeAudioTrack>(normalized.size)
+        out.addAll(idealSongs)
+        out.addAll(otherSongs)
+        out.addAll(playlistsAndJukeboxes)
+        return out
+    }
+
+    /**
+     * Fetches the individual songs inside a YouTube playlist or long jukebox/compilation video
+     * on [Dispatchers.IO] using the SSRF-hardened [okHttpClient] stack:
+     * - **Case A (`item.playlistId != null`):** `NewPipeExtractor.getPlaylistExtractor(...)` with
+     *   direct InnerTube `/youtubei/v1/browse` (`browseId = "VL${item.playlistId}"`) JSON fallback
+     *   (up to [MAX_PLAYLIST_TRACKS] individual songs).
+     * - **Case B (`item.durationSec >= 900` / jukebox):** Extracts YouTube chapters from
+     *   `StreamInfo.streamSegments`, falling back to regex `MM:SS` / `H:MM:SS` timestamp parsing
+     *   in the video description, and finally a quick individual-song search if no chapters exist.
+     */
+    suspend fun fetchPlaylistTracks(item: YouTubeAudioTrack): List<YouTubeAudioTrack> =
+        withContext(Dispatchers.IO) {
+            testPlaylistTracksOverride?.let { return@withContext it(item) }
+
+            val playlistId = item.playlistId?.trim()?.takeIf { PLAYLIST_ID_REGEX.matches(it) }
+                ?: extractPlaylistId(item.videoUrl)
+
+            // Case A: Real YouTube Playlist
+            if (playlistId != null) {
+                val newPipeRes = runCatching { fetchPlaylistTracksViaNewPipe(item.videoUrl, playlistId) }
+                if (newPipeRes.exceptionOrNull() is CancellationException) throw newPipeRes.exceptionOrNull()!!
+                val newPipeTracks = newPipeRes.getOrNull().orEmpty()
+                if (newPipeTracks.isNotEmpty()) {
+                    return@withContext newPipeTracks
+                }
+
+                currentCoroutineContext().ensureActive()
+                val browseRes = runCatching { fetchPlaylistTracksViaInnerTubeBrowse(playlistId) }
+                if (browseRes.exceptionOrNull() is CancellationException) throw browseRes.exceptionOrNull()!!
+                return@withContext browseRes.getOrNull().orEmpty()
+            }
+
+            // Case B: Long Jukebox / Compilation Video
+            val safeVideoUrl = validateSafeHttpsUrl(item.videoUrl) ?: return@withContext emptyList()
+            var extractedDescription = ""
+
+            val streamInfoRes = runCatching {
+                ensureInitialized()
+                val info = StreamInfo.getInfo(ServiceList.YouTube, safeVideoUrl)
+                extractedDescription = info.description?.content.orEmpty()
+                val segments = info.streamSegments.orEmpty()
+                buildChapterTracksFromSegments(segments, item)
+            }
+            if (streamInfoRes.exceptionOrNull() is CancellationException) throw streamInfoRes.exceptionOrNull()!!
+            val segmentTracks = streamInfoRes.getOrNull().orEmpty()
+            if (segmentTracks.isNotEmpty()) {
+                return@withContext segmentTracks
+            }
+
+            // Fallback B1: Parse MM:SS / H:MM:SS timestamps from video description (or InnerTube shortDescription)
+            if (extractedDescription.isBlank()) {
+                currentCoroutineContext().ensureActive()
+                val videoId = extractVideoId(safeVideoUrl)
+                if (videoId != null) {
+                    extractedDescription = fetchVideoShortDescriptionViaInnerTube(videoId).orEmpty()
+                }
+            }
+            if (extractedDescription.isNotBlank()) {
+                val parsedChapters = parseTimestampChaptersFromDescription(extractedDescription, item)
+                if (parsedChapters.isNotEmpty()) {
+                    return@withContext parsedChapters
+                }
+            }
+
+            // Fallback B2: Parse song titles from title/description and run a quick search for individual songs
+            currentCoroutineContext().ensureActive()
+            val queries = extractCandidateSongQueriesFromJukebox(
+                title = item.title,
+                description = extractedDescription,
+                artist = item.artist
+            )
+            val discovered = ArrayList<YouTubeAudioTrack>(12)
+            val seenIds = HashSet<String>(16)
+            seenIds.add(item.id)
+            for (query in queries) {
+                currentCoroutineContext().ensureActive()
+                if (discovered.size >= 12) break
+                val searchRes = searchSongs(query).getOrNull().orEmpty()
+                for (candidate in searchRes) {
+                    if (candidate.isPlaylist || candidate.durationSec >= JUKEBOX_MIN_DURATION_SEC) continue
+                    if (candidate.durationSec < 45) continue
+                    if (seenIds.add(candidate.id)) {
+                        discovered.add(candidate.copy(isPlaylist = false))
+                        if (discovered.size >= 12) break
+                    }
+                }
+            }
+            discovered
+        }
+
+    private fun fetchPlaylistTracksViaNewPipe(rawUrl: String, playlistId: String): List<YouTubeAudioTrack> {
+        ensureInitialized()
+        val safeUrl = validateSafeHttpsUrl(rawUrl)
+            ?: validateSafeHttpsUrl("$YOUTUBE_ORIGIN/playlist?list=$playlistId")
+            ?: return emptyList()
+        val extractor = ServiceList.YouTube.getPlaylistExtractor(safeUrl)
+        extractor.fetchPage()
+
+        val items = extractor.initialPage.items.orEmpty()
+        val out = ArrayList<YouTubeAudioTrack>(MAX_PLAYLIST_TRACKS)
+        val seenIds = HashSet<String>(MAX_PLAYLIST_TRACKS)
+        for (entry in items) {
+            if (out.size >= MAX_PLAYLIST_TRACKS) break
+            if (entry !is StreamInfoItem) continue
+            val videoUrl = validateSafeHttpsUrl(entry.url) ?: continue
+            val durationSec = entry.duration.coerceAtLeast(0L).coerceAtMost(86_400L).toInt()
+            if (durationSec <= 0) continue
+            val title = entry.name?.trim().orEmpty().take(96)
+            if (title.isEmpty()) continue
+            val artist = entry.uploaderName?.trim().orEmpty().take(72).ifBlank { "YouTube" }
+            val thumb = entry.thumbnails
+                .firstOrNull { validateSafeHttpsUrl(it.url) != null }
+                ?.url
+                ?.let { validateSafeHttpsUrl(it) }
+            val id = extractVideoId(videoUrl) ?: "pl_item_${out.size}_${videoUrl.hashCode()}"
+            if (seenIds.add(id)) {
+                out.add(
+                    YouTubeAudioTrack(
+                        id = id,
+                        title = title,
+                        artist = artist,
+                        durationSec = durationSec,
+                        thumbnailUrl = thumb,
+                        videoUrl = videoUrl,
+                        isPlaylist = false
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private fun fetchPlaylistTracksViaInnerTubeBrowse(playlistId: String): List<YouTubeAudioTrack> {
+        val browseUrl = validateSafeHttpsUrl(INNERTUBE_BROWSE_URL)
+            ?: throw IOException("Blocked unsafe InnerTube browse URL")
+        val browseId = if (playlistId.startsWith("VL")) playlistId else "VL$playlistId"
+        val clientObj = JSONObject().apply {
+            put("clientName", "WEB")
+            put("clientVersion", WEB_SEARCH_CLIENT_VERSION)
+            put("hl", DEFAULT_LOCALIZATION.languageCode)
+            put("gl", DEFAULT_CONTENT_COUNTRY.countryCode)
+            put("utcOffsetMinutes", 0)
+        }
+        val payload = JSONObject().apply {
+            put("browseId", browseId)
+            put("context", JSONObject().apply { put("client", clientObj) })
+        }
+        val req = okhttp3.Request.Builder()
+            .url(browseUrl)
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .header("Content-Type", "application/json; charset=utf-8")
+            .header("Accept", "application/json")
+            .header("Accept-Language", ACCEPT_LANGUAGE_EN_US)
+            .header("Origin", YOUTUBE_ORIGIN)
+            .header("Referer", "$YOUTUBE_ORIGIN/playlist?list=$playlistId")
+            .header("Cookie", "SOCS=CAI")
+            .header("User-Agent", USER_AGENT)
+            .header("X-YouTube-Client-Name", "1")
+            .header("X-YouTube-Client-Version", WEB_SEARCH_CLIENT_VERSION)
+            .build()
+
+        val activeClient = testBrowseClientOverride ?: okHttpClient
+        activeClient.newCall(req).execute().use { resp ->
+            val respContentType = resp.header("Content-Type")?.lowercase(Locale.US).orEmpty()
+            val bodyString = readBoundedResponseBody(resp) ?: ""
+            if (respContentType.contains("text/html") || bodyString.trimStart().startsWith("<")) {
+                clearCookieJars(activeClient)
+                throw IOException("InnerTube browse returned HTML instead of JSON")
+            }
+            if (!resp.isSuccessful) {
+                throw IOException("InnerTube browse failed (HTTP ${resp.code})")
+            }
+            return parseInnerTubeBrowsePlaylistTracks(bodyString)
+        }
+    }
+
+    internal fun parseInnerTubeBrowsePlaylistTracks(rawJson: String): List<YouTubeAudioTrack> {
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
+        val tracks = ArrayList<YouTubeAudioTrack>(MAX_PLAYLIST_TRACKS)
+        val seenIds = HashSet<String>(MAX_PLAYLIST_TRACKS)
+        collectInnerTubePlaylistVideoTracks(root, depth = 0, seenIds = seenIds, out = tracks)
+        return tracks
+    }
+
+    private fun collectInnerTubePlaylistVideoTracks(
+        node: Any?,
+        depth: Int,
+        seenIds: MutableSet<String>,
+        out: MutableList<YouTubeAudioTrack>
+    ) {
+        if (node == null || depth > 28 || out.size >= MAX_PLAYLIST_TRACKS) return
+        when (node) {
+            is JSONObject -> {
+                val renderer = node.optJSONObject("playlistVideoRenderer")
+                    ?: node.optJSONObject("playlistPanelVideoRenderer")
+                    ?: node.optJSONObject("videoRenderer")
+                if (renderer != null) {
+                    parseRendererToTrack(renderer)?.let { track ->
+                        val child = track.copy(isPlaylist = false, playlistId = null)
+                        if (seenIds.add(child.id) && out.size < MAX_PLAYLIST_TRACKS) {
+                            out.add(child)
+                        }
+                    }
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    if (out.size >= MAX_PLAYLIST_TRACKS) return
+                    val k = keys.next()
+                    if (k == "playlistVideoRenderer" || k == "playlistPanelVideoRenderer" || k == "videoRenderer") {
+                        continue
+                    }
+                    collectInnerTubePlaylistVideoTracks(node.opt(k), depth + 1, seenIds, out)
+                }
+            }
+            is org.json.JSONArray -> {
+                for (i in 0 until node.length()) {
+                    if (out.size >= MAX_PLAYLIST_TRACKS) return
+                    collectInnerTubePlaylistVideoTracks(node.opt(i), depth + 1, seenIds, out)
+                }
+            }
+        }
+    }
+
+    private fun buildChapterTracksFromSegments(
+        segments: List<StreamSegment>,
+        parent: YouTubeAudioTrack
+    ): List<YouTubeAudioTrack> {
+        if (segments.size < 2) return emptyList()
+        val sorted = segments
+            .filter { it.title.isNotBlank() && it.startTimeSeconds >= 0 }
+            .sortedBy { it.startTimeSeconds }
+            .take(MAX_PLAYLIST_TRACKS)
+        if (sorted.size < 2) return emptyList()
+
+        val out = ArrayList<YouTubeAudioTrack>(sorted.size)
+        for (i in sorted.indices) {
+            val seg = sorted[i]
+            val startSec = seg.startTimeSeconds.coerceAtLeast(0)
+            val nextStart = sorted.getOrNull(i + 1)?.startTimeSeconds
+            val endSec = when {
+                nextStart != null && nextStart > startSec -> nextStart
+                parent.durationSec > startSec -> parent.durationSec
+                else -> null
+            }
+            val durSec = ((endSec ?: (startSec + 180)) - startSec).coerceAtLeast(1)
+            val segThumb = validateSafeHttpsUrl(seg.previewUrl) ?: parent.thumbnailUrl
+            val cleanTitle = cleanChapterTitle(seg.title).ifBlank { seg.title.trim().take(96) }
+            out.add(
+                YouTubeAudioTrack(
+                    id = "${parent.id}_ch_${i}_$startSec",
+                    title = cleanTitle.take(96),
+                    artist = parent.artist,
+                    durationSec = durSec,
+                    thumbnailUrl = segThumb,
+                    videoUrl = parent.videoUrl,
+                    isPlaylist = false,
+                    playlistId = null,
+                    trackCountHint = null,
+                    startTimeSec = startSec,
+                    endTimeSec = endSec
+                )
+            )
+        }
+        return out
+    }
+
+    /**
+     * Parses `MM:SS` and `H:MM:SS` tracklist timestamps from a jukebox/compilation video
+     * description into chapter-backed [YouTubeAudioTrack] items with exact [YouTubeAudioTrack.startTimeSec]
+     * and [YouTubeAudioTrack.endTimeSec].
+     */
+    internal fun parseTimestampChaptersFromDescription(
+        description: String,
+        parent: YouTubeAudioTrack
+    ): List<YouTubeAudioTrack> {
+        if (description.isBlank()) return emptyList()
+        val rawChapters = ArrayList<Pair<Int, String>>(MAX_PLAYLIST_TRACKS)
+        val seenStarts = HashSet<Int>(MAX_PLAYLIST_TRACKS)
+
+        val lines = description.lineSequence()
+        for (rawLine in lines) {
+            val line = rawLine.trim()
+            if (line.length < 4) continue
+            val match = TIMESTAMP_TOKEN_REGEX.find(line) ?: continue
+            val tsToken = match.groupValues.getOrNull(1).orEmpty()
+            val startSec = parseDurationSeconds(tsToken)
+            if (startSec == 0 && !tsToken.startsWith("0")) continue
+            if (parent.durationSec > 0 && startSec >= parent.durationSec) continue
+
+            val before = line.substring(0, match.range.first).trim()
+            val after = line.substring(match.range.last + 1).trim()
+            val candidateTitle = when {
+                after.isNotBlank() && cleanChapterTitle(after).isNotBlank() -> cleanChapterTitle(after)
+                before.isNotBlank() && cleanChapterTitle(before).isNotBlank() -> cleanChapterTitle(before)
+                else -> ""
+            }
+            if (candidateTitle.length < 2) continue
+            if (seenStarts.add(startSec)) {
+                rawChapters.add(startSec to candidateTitle.take(96))
+            }
+            if (rawChapters.size >= MAX_PLAYLIST_TRACKS) break
+        }
+
+        if (rawChapters.size < 2) return emptyList()
+        rawChapters.sortBy { it.first }
+
+        val out = ArrayList<YouTubeAudioTrack>(rawChapters.size)
+        for (i in rawChapters.indices) {
+            val (startSec, title) = rawChapters[i]
+            val nextStart = rawChapters.getOrNull(i + 1)?.first
+            val endSec = when {
+                nextStart != null && nextStart > startSec -> nextStart
+                parent.durationSec > startSec -> parent.durationSec
+                else -> null
+            }
+            val durSec = ((endSec ?: (startSec + 180)) - startSec).coerceAtLeast(1)
+            out.add(
+                YouTubeAudioTrack(
+                    id = "${parent.id}_ts_${i}_$startSec",
+                    title = title,
+                    artist = parent.artist,
+                    durationSec = durSec,
+                    thumbnailUrl = parent.thumbnailUrl,
+                    videoUrl = parent.videoUrl,
+                    isPlaylist = false,
+                    playlistId = null,
+                    trackCountHint = null,
+                    startTimeSec = startSec,
+                    endTimeSec = endSec
+                )
+            )
+        }
+        return out
+    }
+
+    private fun cleanChapterTitle(raw: String): String {
+        var cleaned = raw.trim()
+        var prev: String
+        var guard = 0
+        do {
+            prev = cleaned
+            cleaned = cleaned
+                .replace(LEADING_TRACK_INDEX_REGEX, "")
+                .replace(TRAILING_DELIM_REGEX, "")
+                .trim()
+            guard++
+        } while (cleaned != prev && guard < 4)
+        return cleaned
+    }
+
+    private fun fetchVideoShortDescriptionViaInnerTube(videoId: String): String? {
+        return runCatching {
+            val client = FALLBACK_CLIENTS.firstOrNull() ?: return@runCatching null
+            val payload = JSONObject().apply {
+                put("videoId", videoId)
+                put("contentCheckOk", true)
+                put("racyCheckOk", true)
+                put("context", buildInnerTubeContextJson(client, visitorData = null))
+            }
+            val req = okhttp3.Request.Builder()
+                .url(INNERTUBE_PLAYER_URL)
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .header("User-Agent", client.userAgent)
+                .header("Content-Type", "application/json")
+                .header("Origin", YOUTUBE_ORIGIN)
+                .header("X-YouTube-Client-Name", client.clientHeaderId)
+                .header("X-YouTube-Client-Version", client.clientVersion)
+                .build()
+            (testBrowseClientOverride ?: okHttpClient).newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val body = readBoundedResponseBody(resp) ?: return@runCatching null
+                JSONObject(body)
+                    .optJSONObject("videoDetails")
+                    ?.optString("shortDescription")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+            }
+        }.getOrNull()
+    }
+
+    internal fun extractCandidateSongQueriesFromJukebox(
+        title: String,
+        description: String,
+        artist: String
+    ): List<String> {
+        val queries = ArrayList<String>(4)
+        val seen = HashSet<String>(6)
+
+        // 1. Check numbered track lines without timestamps in the description
+        if (description.isNotBlank()) {
+            val numberedLineRegex = Regex("^\\s*\\d{1,2}[.)]\\s+(.{4,72})$")
+            for (rawLine in description.lineSequence()) {
+                val m = numberedLineRegex.find(rawLine.trim()) ?: continue
+                val songName = cleanChapterTitle(m.groupValues[1])
+                if (songName.length >= 4 && !songName.contains("http", ignoreCase = true)) {
+                    val key = songName.lowercase(Locale.US)
+                    if (seen.add(key)) {
+                        queries.add("$songName official audio")
+                        if (queries.size >= 3) break
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback: sanitize jukebox title into a clean song discovery query
+        if (queries.isEmpty()) {
+            val strippedTitle = title
+                .replace(Regex("(?i)\\b(jukebox|nonstop|non-stop|full album|mashup|compilation|playlist|hits|mix|1 hour|2 hours)\\b"), " ")
+                .replace(Regex("[|\\[\\]()•]+"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            val baseQuery = when {
+                strippedTitle.length >= 4 -> "$strippedTitle official song"
+                artist.isNotBlank() && !artist.equals("YouTube", ignoreCase = true) -> "$artist top songs official audio"
+                else -> "top hit music songs official audio"
+            }
+            queries.add(baseQuery.take(96))
+        }
+        return queries
+    }
 
     fun getCachedThumbnail(url: String?): Bitmap? {
         val safeUrl = validateSafeHttpsUrl(url) ?: return null
@@ -738,32 +1217,63 @@ object YouTubeAudioSearchClient {
         val tracks = ArrayList<YouTubeAudioTrack>(MAX_SEARCH_RESULTS)
         for (item in items) {
             if (tracks.size >= MAX_SEARCH_RESULTS) break
-            if (item !is StreamInfoItem) continue
-            val safeVideoUrl = validateSafeHttpsUrl(item.url) ?: continue
-            val durationSec = item.duration.coerceAtLeast(0L).coerceAtMost(86_400L).toInt()
-            // Skip livestreams (negative/zero duration) because Dual-Deck PCM decoding requires bounded length
-            if (item.duration <= 0L) continue
+            when (item) {
+                is StreamInfoItem -> {
+                    val safeVideoUrl = validateSafeHttpsUrl(item.url) ?: continue
+                    val durationSec = item.duration.coerceAtLeast(0L).coerceAtMost(86_400L).toInt()
+                    // Skip livestreams (negative/zero duration) because Dual-Deck PCM decoding requires bounded length
+                    if (item.duration <= 0L) continue
 
-            val cleanTitle = item.name?.trim().orEmpty().take(96)
-            if (cleanTitle.isEmpty()) continue
-            val cleanArtist = item.uploaderName?.trim().orEmpty().take(72)
-                .ifBlank { "YouTube" }
-            val thumbUrl = item.thumbnails
-                .firstOrNull { validateSafeHttpsUrl(it.url) != null }
-                ?.url
-                ?.let { validateSafeHttpsUrl(it) }
-            val trackId = extractVideoId(safeVideoUrl) ?: "yt_${tracks.size}_${safeVideoUrl.hashCode()}"
+                    val cleanTitle = item.name?.trim().orEmpty().take(96)
+                    if (cleanTitle.isEmpty()) continue
+                    val cleanArtist = item.uploaderName?.trim().orEmpty().take(72)
+                        .ifBlank { "YouTube" }
+                    val thumbUrl = item.thumbnails
+                        .firstOrNull { validateSafeHttpsUrl(it.url) != null }
+                        ?.url
+                        ?.let { validateSafeHttpsUrl(it) }
+                    val trackId = extractVideoId(safeVideoUrl) ?: "yt_${tracks.size}_${safeVideoUrl.hashCode()}"
 
-            tracks.add(
-                YouTubeAudioTrack(
-                    id = trackId,
-                    title = cleanTitle,
-                    artist = cleanArtist,
-                    durationSec = durationSec,
-                    thumbnailUrl = thumbUrl,
-                    videoUrl = safeVideoUrl
-                )
-            )
+                    tracks.add(
+                        YouTubeAudioTrack(
+                            id = trackId,
+                            title = cleanTitle,
+                            artist = cleanArtist,
+                            durationSec = durationSec,
+                            thumbnailUrl = thumbUrl,
+                            videoUrl = safeVideoUrl,
+                            isPlaylist = durationSec >= JUKEBOX_MIN_DURATION_SEC
+                        )
+                    )
+                }
+                is PlaylistInfoItem -> {
+                    val safePlaylistUrl = validateSafeHttpsUrl(item.url) ?: continue
+                    val playlistId = extractPlaylistId(safePlaylistUrl) ?: continue
+                    val cleanTitle = item.name?.trim().orEmpty().take(96)
+                    if (cleanTitle.isEmpty()) continue
+                    val cleanArtist = item.uploaderName?.trim().orEmpty().take(72)
+                        .ifBlank { "YouTube Playlist" }
+                    val thumbUrl = item.thumbnails
+                        .firstOrNull { validateSafeHttpsUrl(it.url) != null }
+                        ?.url
+                        ?.let { validateSafeHttpsUrl(it) }
+                    val countHint = item.streamCount.takeIf { it > 0L }?.coerceAtMost(999L)?.toInt()
+
+                    tracks.add(
+                        YouTubeAudioTrack(
+                            id = "pl_$playlistId",
+                            title = cleanTitle,
+                            artist = cleanArtist,
+                            durationSec = 0,
+                            thumbnailUrl = thumbUrl,
+                            videoUrl = safePlaylistUrl,
+                            isPlaylist = true,
+                            playlistId = playlistId,
+                            trackCountHint = countHint
+                        )
+                    )
+                }
+            }
         }
         return tracks
     }
@@ -849,11 +1359,20 @@ object YouTubeAudioSearchClient {
         if (node == null || depth > 24 || out.size >= MAX_SEARCH_RESULTS) return
         when (node) {
             is JSONObject -> {
-                val renderer = node.optJSONObject("videoRenderer")
+                val videoRenderer = node.optJSONObject("videoRenderer")
                     ?: node.optJSONObject("compactVideoRenderer")
                     ?: node.optJSONObject("videoWithContextRenderer")
-                if (renderer != null) {
-                    parseRendererToTrack(renderer)?.let { track ->
+                if (videoRenderer != null) {
+                    parseRendererToTrack(videoRenderer)?.let { track ->
+                        if (seenIds.add(track.id) && out.size < MAX_SEARCH_RESULTS) {
+                            out.add(track)
+                        }
+                    }
+                }
+                val playlistRenderer = node.optJSONObject("playlistRenderer")
+                    ?: node.optJSONObject("compactPlaylistRenderer")
+                if (playlistRenderer != null) {
+                    parsePlaylistRendererToTrack(playlistRenderer)?.let { track ->
                         if (seenIds.add(track.id) && out.size < MAX_SEARCH_RESULTS) {
                             out.add(track)
                         }
@@ -863,7 +1382,12 @@ object YouTubeAudioSearchClient {
                 while (keys.hasNext()) {
                     if (out.size >= MAX_SEARCH_RESULTS) return
                     val k = keys.next()
-                    if (k == "videoRenderer" || k == "compactVideoRenderer" || k == "videoWithContextRenderer") {
+                    if (k == "videoRenderer" ||
+                        k == "compactVideoRenderer" ||
+                        k == "videoWithContextRenderer" ||
+                        k == "playlistRenderer" ||
+                        k == "compactPlaylistRenderer"
+                    ) {
                         continue
                     }
                     collectInnerTubeRendererTracks(node.opt(k), depth + 1, seenIds, out)
@@ -935,7 +1459,55 @@ object YouTubeAudioSearchClient {
             artist = rawArtist,
             durationSec = durationSec,
             thumbnailUrl = safeThumbUrl,
-            videoUrl = safeVideoUrl
+            videoUrl = safeVideoUrl,
+            isPlaylist = durationSec >= JUKEBOX_MIN_DURATION_SEC
+        )
+    }
+
+    private fun parsePlaylistRendererToTrack(renderer: JSONObject): YouTubeAudioTrack? {
+        val playlistId = renderer.optString("playlistId").trim()
+        if (!PLAYLIST_ID_REGEX.matches(playlistId)) return null
+
+        val safePlaylistUrl = validateSafeHttpsUrl("$YOUTUBE_ORIGIN/playlist?list=$playlistId") ?: return null
+        val rawTitle = extractTextNode(renderer.optJSONObject("title"))
+            .trim()
+            .take(96)
+        if (rawTitle.isEmpty()) return null
+
+        val rawArtist = extractTextNode(renderer.optJSONObject("longBylineText"))
+            .ifBlank { extractTextNode(renderer.optJSONObject("shortBylineText")) }
+            .ifBlank { extractTextNode(renderer.optJSONObject("ownerText")) }
+            .trim()
+            .take(72)
+            .ifBlank { "YouTube Playlist" }
+
+        val videoCountHint = renderer.optString("videoCount").trim().toIntOrNull()
+            ?: extractTextNode(renderer.optJSONObject("videoCountText"))
+                .let { DIGITS_REGEX.find(it)?.groupValues?.getOrNull(1)?.toIntOrNull() }
+
+        var safeThumbUrl: String? = null
+        val directThumbs = renderer.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+            ?: renderer.optJSONArray("thumbnails")?.optJSONObject(0)?.optJSONArray("thumbnails")
+        if (directThumbs != null) {
+            for (i in directThumbs.length() - 1 downTo 0) {
+                val validated = validateSafeHttpsUrl(directThumbs.optJSONObject(i)?.optString("url"))
+                if (validated != null) {
+                    safeThumbUrl = validated
+                    break
+                }
+            }
+        }
+
+        return YouTubeAudioTrack(
+            id = "pl_$playlistId",
+            title = rawTitle,
+            artist = rawArtist,
+            durationSec = 0,
+            thumbnailUrl = safeThumbUrl,
+            videoUrl = safePlaylistUrl,
+            isPlaylist = true,
+            playlistId = playlistId,
+            trackCountHint = videoCountHint?.takeIf { it > 0 }
         )
     }
 
@@ -1687,6 +2259,13 @@ object YouTubeAudioSearchClient {
         }
         val lastSeg = uri.path?.trimEnd('/')?.substringAfterLast('/')?.trim().orEmpty()
         return lastSeg.takeIf { it.isNotEmpty() && it.length <= 32 && it != "watch" }
+    }
+
+    internal fun extractPlaylistId(url: String): String? {
+        val listParam = extractQueryParam(url, "list")
+            ?.trim()
+            ?.takeIf { PLAYLIST_ID_REGEX.matches(it) }
+        return listParam
     }
 
     /**
