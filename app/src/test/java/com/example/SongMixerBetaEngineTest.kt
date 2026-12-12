@@ -3935,6 +3935,98 @@ class SongMixerBetaViewModelLifecycleTest {
         }
     }
 
+    @Test
+    fun engineReuseAfterRelease_automixStartFade_andAtomicCriticSave_workCleanly() {
+        val tempDir = java.nio.file.Files.createTempDirectory("mixer_reopen_critic_test").toFile()
+        val engine = SongMixerBetaEngine(File(tempDir, "cache"))
+        try {
+            val toneA = synthSimpleToneStereo(220f, 3.0f, 0.50f)
+            val toneB = synthSimpleToneStereo(330f, 3.0f, 0.50f)
+
+            // 1. releaseAndWipeAllMemory() marks released; prepareForSession() and loadTestPcm() cleanly re-arm
+            engine.loadTestPcm(MixerDeckId.DECK_A, toneA, "Initial Track", bpm = 124f)
+            engine.releaseAndWipeAllMemory()
+            assertTrue("releaseAndWipeAllMemory() must mark engine released", engine.isReleasedForTest())
+
+            engine.prepareForSession()
+            assertFalse("prepareForSession() must clear isReleased", engine.isReleasedForTest())
+
+            // Releasing again and directly loading via loadTestPcm() must also reset isReleased and render audio
+            engine.releaseAndWipeAllMemory()
+            assertTrue(engine.isReleasedForTest())
+            engine.loadTestPcm(MixerDeckId.DECK_A, toneA, "Reopened Deck A", bpm = 124f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, toneB, "Reopened Deck B", bpm = 124f)
+            assertFalse("loadTestPcm() must clear isReleased for reuse", engine.isReleasedForTest())
+            assertTrue(engine.snapshotState().deckA.isLoaded)
+            assertTrue(engine.snapshotState().deckB.isLoaded)
+
+            // 2. Starting Automix into an idle incoming deck arms the start micro-fade before playback
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+            engine.setPlayingForTest(MixerDeckId.DECK_B, false)
+            engine.setCrossfader(-1.0f)
+            assertTrue(engine.triggerMixNow(startAudioLoop = false))
+            assertTrue("Automix must start incoming Deck B", engine.snapshotState().deckB.isPlaying)
+            assertTrue(
+                "Automix must arm playStartFadeRemaining on idle incoming deck to prevent entry clicks",
+                engine.getPlayStartFadeRemainingForTest(MixerDeckId.DECK_B) > 0
+            )
+
+            val out = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+            engine.mixBlockZeroAlloc(out, SongMixerBetaEngine.BLOCK_FRAMES)
+            assertEquals(
+                "Start micro-fade must drain cleanly within one render block",
+                0,
+                engine.getPlayStartFadeRemainingForTest(MixerDeckId.DECK_B)
+            )
+            var peak = 0
+            repeat(4) {
+                engine.mixBlockZeroAlloc(out, SongMixerBetaEngine.BLOCK_FRAMES)
+                for (s in out) {
+                    val a = kotlin.math.abs(s.toInt())
+                    if (a > peak) peak = a
+                }
+            }
+            assertTrue("Reopened engine must render audible signal (peak=$peak)", peak > 500)
+
+            // 3. RemixMixCritic.saveToDisk() persists atomically (no leftover .tmp) and reloads accurately
+            val weightsFile = File(tempDir, "critic/remix_critic_weights.json")
+            val criticA = com.example.dsp.RemixCopilotManifold100T.RemixMixCritic(weightsFile)
+            val beforeTelemetry = com.example.model.MixerAudioEarsTelemetry(
+                masterHeadroomDb = 1.2f,
+                bassClashScore = 0.82f,
+                vocalClashScore = 0.76f,
+                mudScore = 0.65f
+            )
+            val afterTelemetry = com.example.model.MixerAudioEarsTelemetry(
+                masterHeadroomDb = 3.6f,
+                bassClashScore = 0.18f,
+                vocalClashScore = 0.22f,
+                mudScore = 0.15f
+            )
+            criticA.evaluateAndTrain(beforeTelemetry, afterTelemetry)
+            assertTrue("Atomic saveToDisk() must succeed", criticA.saveToDisk())
+            assertTrue("Weights file must exist after saveToDisk()", weightsFile.exists())
+            assertFalse(
+                "Temporary atomic staging file must not remain on disk",
+                File(weightsFile.parentFile, "${weightsFile.name}.tmp").exists()
+            )
+
+            val criticB = com.example.dsp.RemixCopilotManifold100T.RemixMixCritic(weightsFile)
+            criticB.loadFromDisk()
+            assertEquals(criticA.trainingEpisodes, criticB.trainingEpisodes)
+            assertEquals(criticA.bassCarveWeight, criticB.bassCarveWeight, 1e-4f)
+            assertEquals(criticA.vocalDuckWeight, criticB.vocalDuckWeight, 1e-4f)
+            assertEquals(criticA.midPocketWeight, criticB.midPocketWeight, 1e-4f)
+            assertEquals(criticA.hpfDepthWeight, criticB.hpfDepthWeight, 1e-4f)
+            assertEquals(criticA.lpfWarmthWeight, criticB.lpfWarmthWeight, 1e-4f)
+            assertEquals(criticA.crossfadeSmoothWeight, criticB.crossfadeSmoothWeight, 1e-4f)
+            assertEquals(criticA.lastQualityScore, criticB.lastQualityScore, 1e-4f)
+        } finally {
+            engine.releaseAndWipeAllMemory()
+            tempDir.deleteRecursively()
+        }
+    }
+
     private fun waitUntil(timeoutMs: Long, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {

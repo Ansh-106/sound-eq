@@ -118,8 +118,18 @@ class RemixCopilotManifold100T(
                     put("trainingEpisodes", trainingEpisodes)
                     put("lastQualityScore", lastQualityScore.toDouble())
                 }.toString()
-                if (json.toByteArray(Charsets.UTF_8).size <= MAX_WEIGHTS_FILE_BYTES) {
-                    weightsFile.writeText(json, Charsets.UTF_8)
+                val bytes = json.toByteArray(Charsets.UTF_8)
+                if (bytes.size <= MAX_WEIGHTS_FILE_BYTES) {
+                    val tmpFile = File(weightsFile.parentFile, "${weightsFile.name}.tmp")
+                    FileOutputStream(tmpFile).use { fos ->
+                        fos.write(bytes)
+                        fos.flush()
+                        runCatching { fos.fd.sync() }
+                    }
+                    if (!tmpFile.renameTo(weightsFile)) {
+                        tmpFile.copyTo(weightsFile, overwrite = true)
+                        tmpFile.delete()
+                    }
                     true
                 } else {
                     false

@@ -1876,11 +1876,25 @@ class SongMixerBetaEngine(
     }
 
     /**
+     * Re-arms the engine after [releaseAndWipeAllMemory] so reusing the same instance on mixer
+     * reopen never silently aborts decoding or playback.
+     */
+    fun prepareForSession() {
+        isReleased = false
+    }
+
+    internal fun isReleasedForTest(): Boolean = isReleased
+
+    internal fun getPlayStartFadeRemainingForTest(deck: MixerDeckId): Int =
+        channelFor(deck).playStartFadeRemaining
+
+    /**
      * Decodes a local audio [uri] (from `OpenDocument`) on a background I/O thread into a temporary
      * 48 kHz stereo 16-bit PCM file in [cacheDir], estimates its BPM locally via onset autocorrelation,
      * and memory-maps it read-only (0 Java heap).
      */
     fun loadTrackFromUri(context: Context, deck: MixerDeckId, uri: Uri, displayTitle: String): Boolean {
+        isReleased = false
         val ch = channelFor(deck)
         ch.isLoading = true
         val extractor = MediaExtractor()
@@ -1924,6 +1938,7 @@ class SongMixerBetaEngine(
         knownBpm: Float? = null,
         onlineSource: Boolean = true
     ): Boolean {
+        isReleased = false
         val ch = channelFor(deck)
         ch.isLoading = true
         if (!file.exists() || !file.isFile || file.length() <= 0L) {
@@ -1964,6 +1979,7 @@ class SongMixerBetaEngine(
         knownBpm: Float? = null,
         userAgent: String = YouTubeAudioSearchClient.USER_AGENT
     ): Boolean {
+        isReleased = false
         val ch = channelFor(deck)
         ch.isLoading = true
         val safeUrl = YouTubeAudioSearchClient.validateSafeHttpsUrl(streamUrl)
@@ -2228,6 +2244,7 @@ class SongMixerBetaEngine(
      * Loads a deterministic in-memory stereo PCM buffer for JVM unit tests (no Android MediaCodec needed).
      */
     fun loadTestPcm(deck: MixerDeckId, interleavedStereo: ShortArray, title: String = "Test Track", bpm: Float? = null) {
+        isReleased = false
         val resolvedBpm = bpm ?: estimateBpmFromStereoPcm(interleavedStereo)
         channelFor(deck).attachTestPcmArray(interleavedStereo, title, resolvedBpm)
     }
@@ -2243,6 +2260,7 @@ class SongMixerBetaEngine(
         title: String = "Neural 3-Stem Track",
         bpm: Float = 124.0f
     ) {
+        isReleased = false
         channelFor(deck).attachTestThreeStemArrays(
             vocInterleaved = vocInterleaved,
             drmInterleaved = drmInterleaved,
@@ -2755,8 +2773,9 @@ class SongMixerBetaEngine(
         if (outgoing.isLoaded && incoming.detectedBpm > 0f) {
             syncDeckBpm(target)
         }
+        val wasPlaying = incoming.isPlaying
         val cueFrame = incoming.firstAudibleFrame.coerceIn(0, (incoming.totalFrames - 1).coerceAtLeast(0))
-        if (!incoming.isPlaying && (
+        if (!wasPlaying && (
                 incoming.playheadFrame < cueFrame ||
                     incoming.playheadFrame >= (incoming.totalFrames - OUTPUT_SAMPLE_RATE).coerceAtLeast(0)
                 )
@@ -2764,6 +2783,10 @@ class SongMixerBetaEngine(
             incoming.playheadFrame = cueFrame.toDouble()
         } else if (incoming.playheadFrame >= (incoming.totalFrames - OUTPUT_SAMPLE_RATE).coerceAtLeast(0)) {
             incoming.playheadFrame = cueFrame.toDouble()
+        }
+        if (!wasPlaying) {
+            incoming.pauseFadeRemaining = 0
+            incoming.playStartFadeRemaining = MICRO_FADE_FRAMES
         }
         incoming.isPlaying = true
         crossfaderCurve = activeAutomixCurve
@@ -3485,6 +3508,12 @@ class SongMixerBetaEngine(
     }
 
     private fun pauseAndParkAudioLoop() {
+        val hasPendingPauseFade = deckA.pauseFadeRemaining > 0 || deckB.pauseFadeRemaining > 0
+        if (hasPendingPauseFade && isThreadRunning.get()) {
+            // Let the audio thread render & write the 5 ms pause micro-fade block before pausing/flushing AudioTrack.
+            signalPlaybackThread()
+            return
+        }
         synchronized(trackLock) {
             val track = audioTrack ?: return
             pauseAudioTrackLocked(track)
