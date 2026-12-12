@@ -111,7 +111,9 @@ class StudioStorageRepository(private val rootDir: File) {
         val showRtaOverlay: Boolean = true,
         val perAppAutoProfilesEnabled: Boolean = true,
         val perAppProfileRules: List<PerAppProfileRule> = emptyList(),
-        val manualDeviceTypeOverrides: Map<String, DeviceCategory100M> = emptyMap()
+        val manualDeviceTypeOverrides: Map<String, DeviceCategory100M> = emptyMap(),
+        val customAiApiKey: String = "",
+        val customAiModel: String = ByokCloudAiProvider.GEMINI.defaultModel
     )
 
     data class CachedSongProfile(
@@ -406,7 +408,16 @@ class StudioStorageRepository(private val rootDir: File) {
                             }
                         }
                     }
-                } ?: emptyMap()
+                } ?: emptyMap(),
+                customAiApiKey = o.optString("customAiApiKey", "")
+                    .trim()
+                    .filter { !it.isISOControl() }
+                    .take(MAX_BYOK_KEY_CHARS),
+                customAiModel = o.optString("customAiModel", ByokCloudAiProvider.GEMINI.defaultModel)
+                    .trim()
+                    .filter { !it.isISOControl() }
+                    .take(80)
+                    .ifBlank { ByokCloudAiProvider.GEMINI.defaultModel }
             )
         }.getOrDefault(PersistedSettings())
     }
@@ -494,6 +505,23 @@ class StudioStorageRepository(private val rootDir: File) {
                     }
                 }
             })
+            val explicitKey = settings.customAiApiKey
+                .trim()
+                .filter { !it.isISOControl() }
+                .take(MAX_BYOK_KEY_CHARS)
+            val explicitModel = settings.customAiModel
+                .trim()
+                .filter { !it.isISOControl() }
+                .take(80)
+                .ifBlank { ByokCloudAiProvider.GEMINI.defaultModel }
+            // Preserve active BYOK key from byok_cloud_ai.json when unrelated EQ settings screens save default PersistedSettings
+            val preservedByok = if (explicitKey.isBlank() && byokCloudAiFile.exists()) {
+                readByokFileOnlyOrNull()
+            } else {
+                null
+            }
+            put("customAiApiKey", preservedByok?.apiKey ?: explicitKey)
+            put("customAiModel", preservedByok?.effectiveModelName ?: explicitModel)
         }
         writeAtomically(settingsFile, o.toString())
     }
@@ -1092,13 +1120,12 @@ class StudioStorageRepository(private val rootDir: File) {
         return JSONObject().apply { put("d", devicesObj) }.toString()
     }
 
-    @Synchronized
-    fun loadByokCloudAiConfig(): ByokCloudAiConfig {
+    private fun readByokFileOnlyOrNull(): ByokCloudAiConfig? {
         val file = byokCloudAiFile
         if (!file.exists() || !file.isFile || file.length() > MAX_BYOK_JSON_BYTES) {
-            return ByokCloudAiConfig()
+            return null
         }
-        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return ByokCloudAiConfig()
+        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return null
         return runCatching {
             val o = JSONObject(raw)
             val provider = ByokCloudAiProvider.fromId(o.optString("provider", ByokCloudAiProvider.GEMINI.id))
@@ -1123,11 +1150,29 @@ class StudioStorageRepository(private val rootDir: File) {
                 modelName = model,
                 customEndpointUrl = safeEndpoint
             )
-        }.getOrDefault(ByokCloudAiConfig())
+        }.getOrNull()
+    }
+
+    @Synchronized
+    fun loadByokCloudAiConfig(): ByokCloudAiConfig {
+        val fromFile = readByokFileOnlyOrNull()
+        if (fromFile != null && fromFile.hasApiKey) {
+            return fromFile
+        }
+        val fromSettings = if (settingsFile.exists()) loadSettings() else null
+        if (fromSettings != null && fromSettings.customAiApiKey.isNotBlank()) {
+            return ByokCloudAiConfig(
+                provider = fromFile?.provider ?: ByokCloudAiProvider.GEMINI,
+                apiKey = fromSettings.customAiApiKey,
+                modelName = fromSettings.customAiModel.ifBlank { ByokCloudAiProvider.GEMINI.defaultModel },
+                customEndpointUrl = fromFile?.customEndpointUrl.orEmpty()
+            )
+        }
+        return fromFile ?: ByokCloudAiConfig()
     }
 
     /**
-     * Persists optional BYOK Cloud AI configuration atomically to [byokCloudAiFile].
+     * Persists optional BYOK Cloud AI configuration atomically to [byokCloudAiFile] and [settingsFile].
      * Never logs the API key and rejects any non-HTTPS or private/SSRF custom endpoint URLs.
      */
     @Synchronized
@@ -1162,6 +1207,17 @@ class StudioStorageRepository(private val rootDir: File) {
         if (json.toByteArray(Charsets.UTF_8).size <= MAX_BYOK_JSON_BYTES) {
             writeAtomically(byokCloudAiFile, json)
         }
+        if (settingsFile.exists() || cleanKey.isNotBlank()) {
+            runCatching {
+                val cur = loadSettings()
+                saveSettings(
+                    cur.copy(
+                        customAiApiKey = cleanKey,
+                        customAiModel = cleanModel
+                    )
+                )
+            }
+        }
         return sanitized
     }
 
@@ -1171,10 +1227,24 @@ class StudioStorageRepository(private val rootDir: File) {
             val tmp = safeChild("${byokCloudAiFile.name}.tmp")
             if (tmp.exists()) tmp.delete()
         }
-        return runCatching {
+        val deleted = runCatching {
             val f = byokCloudAiFile
             !f.exists() || f.delete()
         }.getOrDefault(false)
+        if (settingsFile.exists()) {
+            runCatching {
+                val cur = loadSettings()
+                if (cur.customAiApiKey.isNotBlank() || cur.customAiModel != ByokCloudAiProvider.GEMINI.defaultModel) {
+                    saveSettings(
+                        cur.copy(
+                            customAiApiKey = "",
+                            customAiModel = ByokCloudAiProvider.GEMINI.defaultModel
+                        )
+                    )
+                }
+            }
+        }
+        return deleted
     }
 
     private fun readTextSafely(file: File): String? {

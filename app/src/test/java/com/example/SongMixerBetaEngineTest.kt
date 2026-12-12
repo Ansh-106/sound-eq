@@ -3115,8 +3115,8 @@ class SongMixerBetaViewModelLifecycleTest {
         val steadyVocal = NeuralStemSeparator.temporalRefineVocalMask(0.92f, 0.94f, 0.91f)
         assertTrue("Steady vocal mask must stay preserved above 0.92 (measured=$steadyVocal)", steadyVocal > 0.92f)
 
-        // 3. Smooth Power-2.0 Soft Wiener suppresses 20% bleed cleanly (~0.059) without walkie-talkie gating,
-        //    preserves 0.50 mid-point, and retains > 0.94 vocal clarity at 80%
+        // 3. Smooth Power-1.8 Soft Wiener suppresses 20% bleed cleanly (~0.076) without walkie-talkie gating,
+        //    preserves 0.50 mid-point, and retains > 0.92 vocal clarity at 80%
         val scratch = NeuralStemSeparator.ChunkScratchBuffers(
             dimF = NeuralStemSeparator.SPLEETER_DIM_F,
             dimT = NeuralStemSeparator.SPLEETER_DIM_T,
@@ -3130,9 +3130,9 @@ class SongMixerBetaViewModelLifecycleTest {
         scratch.inputDirectBuffer.put(1, 10.0f)
         scratch.inputDirectBuffer.put(2, 10.0f)
         scratch.inputDirectBuffer.put(3, 10.0f)
-        mockOut.put(0, 2.0f) // 20% bleed -> Power-2.0 Soft Wiener 4/(4+64) = ~0.0588
+        mockOut.put(0, 2.0f) // 20% bleed -> Power-1.8 Soft Wiener ~0.0762
         mockOut.put(1, 5.0f) // 50% -> exact 0.50
-        mockOut.put(2, 8.0f) // 80% vocal -> Power-2.0 Soft Wiener 64/(64+4) = ~0.9412
+        mockOut.put(2, 8.0f) // 80% vocal -> Power-1.8 Soft Wiener ~0.9238
         mockOut.put(3, 10.0f)
         scratch.buildMaskInPlaceFrom(mockOut)
 
@@ -3140,9 +3140,9 @@ class SongMixerBetaViewModelLifecycleTest {
         val mid50 = scratch.inputDirectBuffer.get(1)
         val voc80 = scratch.inputDirectBuffer.get(2)
         val voc100 = scratch.inputDirectBuffer.get(3)
-        assertTrue("20% instrumental bleed must be smoothly suppressed < 0.08 (measured=$bleed20)", bleed20 < 0.08f && bleed20 >= NeuralStemSeparator.MIN_SOFT_MASK_FLOOR)
+        assertTrue("20% instrumental bleed must be smoothly suppressed < 0.085 (measured=$bleed20)", bleed20 < 0.085f && bleed20 >= NeuralStemSeparator.MIN_SOFT_MASK_FLOOR)
         assertEquals(0.50f, mid50, 1e-4f)
-        assertTrue("80% vocal must stay > 0.93 to prevent vocal ghosting without metallic pinching (measured=$voc80)", voc80 > 0.93f)
+        assertTrue("80% vocal must stay > 0.92 for natural warmth without metallic pinching (measured=$voc80)", voc80 > 0.92f)
         assertEquals(1.0f, voc100, 1e-4f)
     }
 
@@ -4045,7 +4045,7 @@ class SongMixerBetaViewModelLifecycleTest {
             NeuralStemSeparator.selectRecommendedModelTier(950L * 1024L * 1024L, isLowMem = true)
         )
 
-        // 2. Smooth Power-2.0 Soft Wiener Mask keeps active floor >= 0.015f, smooth 0.5 mid, strong vocal, NaN-safe
+        // 2. Smooth Power-1.8 Soft Wiener Mask keeps active floor >= 0.015f, smooth 0.5 mid, strong vocal, NaN-safe
         assertEquals(0f, NeuralStemSeparator.computeSoftWienerMask(0f, 0f), 1e-6f)
         assertEquals(0f, NeuralStemSeparator.computeSoftWienerMask(Float.NaN, Float.POSITIVE_INFINITY), 1e-6f)
         assertEquals(
@@ -4054,7 +4054,7 @@ class SongMixerBetaViewModelLifecycleTest {
             1e-4f
         )
         assertEquals(0.5f, NeuralStemSeparator.computeSoftWienerMask(5.0f, 10.0f), 1e-4f)
-        assertTrue(NeuralStemSeparator.computeSoftWienerMask(9.2f, 10.0f) > 0.99f)
+        assertTrue(NeuralStemSeparator.computeSoftWienerMask(9.2f, 10.0f) > 0.985f)
 
         // 3. Multi-frame temporal-frequency Wiener residual mask suppresses isolated 1-frame transient spikes
         val transientMask = NeuralStemSeparator.computeTemporalFrequencyWienerResidualMask(
@@ -4075,9 +4075,19 @@ class SongMixerBetaViewModelLifecycleTest {
         )
         assertTrue("Sustained vocal formant must stay open cleanly (mask=$sustainedFormantMask)", sustainedFormantMask > 0.85f)
 
-        // 4. Low-cut starts cleanly below ~70 Hz (bin 7 @ 48k/4096 = 82 Hz) & HF taper widens to ~16.9 kHz
-        assertEquals(7, NeuralStemSeparator.VOCAL_LOW_CUT_BINS)
+        // 4. Low-cut starts cleanly below ~65 Hz (bin 6 @ 48k/4096 = 70.3 Hz), HF taper widens to ~16.9 kHz,
+        //    gentle 0.35f vocal-band blend avoids hollow/phasey audio, and Power-2.5 HPSS separates HRM vs DRM
+        assertEquals(6, NeuralStemSeparator.VOCAL_LOW_CUT_BINS)
         assertTrue(NeuralStemSeparator.SPLEETER_HF_TAPER_BINS >= 400)
+        // At m = 0.70, wiener = 0.49/(0.49+0.09) = 0.8448 -> 0.35f blend gives ~0.7507 (gentler than 0.62f -> 0.790)
+        assertEquals(0.7507f, NeuralStemSeparator.refineVocalBandWienerMask(0.70f), 0.005f)
+
+        // Power-2.5 HPSS: steady harmonic (hMed=1.0, pVal=0.5, pBias=0.86) stays in HRM (dm < 0.12)
+        val hrmDomMask = NeuralStemSeparator.computeDrumHpssPower25Mask(pVal = 0.5f, pBias = 0.86f, hMed = 1.0f)
+        assertTrue("Steady harmonic instrument must stay cleanly in HRM (dm=$hrmDomMask)", hrmDomMask < 0.12f)
+        // Percussive drum hit (pVal=1.0, pBias=1.08, hMed=0.3) stays punchy in DRM (dm > 0.95)
+        val drmDomMask = NeuralStemSeparator.computeDrumHpssPower25Mask(pVal = 1.0f, pBias = 1.08f, hMed = 0.3f)
+        assertTrue("Percussive drum transient must stay punchy in DRM (dm=$drmDomMask)", drmDomMask > 0.95f)
     }
 
     @Test

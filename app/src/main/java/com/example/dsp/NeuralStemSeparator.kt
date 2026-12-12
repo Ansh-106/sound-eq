@@ -1682,22 +1682,12 @@ class NeuralStemSeparator(private val context: Context) {
                                                 curRow[bP1], curRow[bP2], curRow[bP3], curRow[bP4]
                                             )
                                             pBias = when {
-                                                b < 300 -> 0.92f // 150 Hz - 3.5 kHz: protect chords/piano/guitar from DRM bleed
-                                                b < 512 -> 1.06f // 3.5 kHz - 6 kHz: crisp snare crack & snap
-                                                else -> 1.18f    // 6 kHz - 24 kHz: hi-hats, shakers, cymbals cleanly in DRM
+                                                b < 300 -> 0.86f // 150 Hz - 3.5 kHz: keep guitars/piano/synths cleanly in HRM
+                                                b < 512 -> 1.08f // 3.5 kHz - 6 kHz: crisp snare crack & snap in DRM
+                                                else -> 1.22f    // 6 kHz - 24 kHz: hi-hats, shakers, cymbals punchy in DRM
                                             }
                                         }
-                                        val pEff = pVal * pBias
-                                        val p2 = pEff * pEff
-                                        val h2 = hMed * hMed
-                                        val denom = p2 + h2 + 1e-12f
-                                        val rawDm = (p2 / denom).coerceIn(0f, 1f)
-                                        val dm = if (pEff <= 1e-7f && hMed <= 1e-7f) {
-                                            0f
-                                        } else {
-                                            rawDm.coerceIn(MIN_SOFT_MASK_FLOOR, 1.0f)
-                                        }
-                                        hpssMask[b] = dm
+                                        hpssMask[b] = computeDrumHpssPower25Mask(pVal, pBias, hMed)
                                         b++
                                     }
 
@@ -2112,8 +2102,8 @@ class NeuralStemSeparator(private val context: Context) {
 
         /**
          * Reads ONNX predicted vocal magnitudes from [src] in 16 KB blocks, computes a smooth
-         * Power-2.0 Soft Wiener Mask `v^2 / (v^2 + max(0, x - v)^2 + eps)` with gentle floor
-         * (`0.015f`) so vocals & instruments preserve natural warmth without walkie-talkie pinching,
+         * Power-1.8 Wiener Soft Mask `pow(v, 1.8) / (pow(v, 1.8) + pow(a, 1.8) + 1e-12)` with
+         * gentle floor (`0.015f`) so isolated vocals and single instruments stay full and natural,
          * and overwrites [inputDirectBuffer] in-place with zero extra MB-scale allocations.
          */
         fun buildMaskInPlaceFrom(src: FloatBuffer) {
@@ -3062,9 +3052,9 @@ class NeuralStemSeparator(private val context: Context) {
         const val SPLEETER_CHUNK_SAMPLES = SPLEETER_DIM_T * SPLEETER_HOP_SIZE // 524,288
         const val SPLEETER_STEP_SAMPLES = SPLEETER_CHUNK_SAMPLES - 2 * SPLEETER_MARGIN_SAMPLES // 516,096 (~10.75s)
 
-        // Warm vocal sub-bass cut (0..70 Hz, preserving 80..150 Hz chest warmth), vocal-band Wiener bleed suppressor
-        // & 2D STFT HPSS geometry
-        internal const val VOCAL_LOW_CUT_BINS = 7 // 0..70.3 Hz at 11.72 Hz/bin
+        // Warm vocal sub-bass cut (0..~65 Hz, preserving 70..150 Hz chest/baritone warmth),
+        // vocal-band Wiener bleed suppressor & 2D STFT HPSS geometry
+        internal const val VOCAL_LOW_CUT_BINS = 6 // 0..58.6 Hz taper (~65 Hz rolloff at 11.72 Hz/bin)
         internal const val VOCAL_WIENER_MIN_BIN = 21  // ~246 Hz at 48 kHz / 4096 FFT
         internal const val VOCAL_WIENER_MAX_BIN = 384 // ~4.50 kHz at 48 kHz / 4096 FFT
         private const val HPSS_H_RADIUS = 4
@@ -3074,13 +3064,9 @@ class NeuralStemSeparator(private val context: Context) {
 
         internal val vocalLowCutTaper = FloatArray(VOCAL_LOW_CUT_BINS).also { arr ->
             // Bins 0..4 (0..46.9 Hz) = 0.0 (keeps 42 Hz sub-bass/kick strictly out of VOC);
-            // Bins 5..6 (58.6..70.3 Hz) = smooth rolloff preserving 80-150 Hz baritone chest warmth.
+            // Bin 5 (~58.6 Hz) = 0.50 smooth transition so 70-150 Hz chest/baritone warmth stays full.
             for (k in 0 until VOCAL_LOW_CUT_BINS) {
-                arr[k] = when {
-                    k <= 4 -> 0f
-                    k == 5 -> 0.35f
-                    else -> 0.85f
-                }
+                arr[k] = if (k <= 4) 0f else 0.50f
             }
         }
 
@@ -3110,20 +3096,36 @@ class NeuralStemSeparator(private val context: Context) {
         }
 
         /**
-         * Smooth Power-2.0 Soft Wiener Mask `v^2 / (v^2 + max(0, x - v)^2 + eps)` with a gentle
-         * minimum mask floor (`0.015f`) when signal is active so stems stay leak-proof without
-         * walkie-talkie / metallic Power-3 pinching.
+         * Smooth Power-1.8 Wiener Soft Mask `pow(v, 1.8) / (pow(v, 1.8) + pow(a, 1.8) + 1e-12)`
+         * with a gentle minimum mask floor (`0.015f`) when signal is active so isolated vocals and
+         * single instruments sound full and natural instead of metallic or underwater.
          */
         internal fun computeSoftWienerMask(rawVocMag: Float, rawMixMag: Float): Float {
             val vMag = sanitizeFinite(rawVocMag).coerceAtLeast(0f)
             val xMag = sanitizeFinite(rawMixMag).coerceAtLeast(0f)
             if (xMag <= 1e-7f && vMag <= 1e-7f) return 0f
             val aMag = (xMag - vMag).coerceAtLeast(0f)
-            val v2 = vMag * vMag
-            val a2 = aMag * aMag
-            val denom = v2 + a2 + 1e-12f
-            val wiener = (v2 / denom).coerceIn(0f, 1f)
+            val vPow = Math.pow(vMag.toDouble(), 1.8).toFloat()
+            val aPow = Math.pow(aMag.toDouble(), 1.8).toFloat()
+            val denom = vPow + aPow + 1e-12f
+            val wiener = (vPow / denom).coerceIn(0f, 1f)
             return wiener.coerceIn(MIN_SOFT_MASK_FLOOR, 1.0f)
+        }
+
+        /**
+         * Tightened Power-2.5 HPSS Wiener margin for `DRM` vs `HRM`:
+         * steady guitars, pianos, and synths stay cleanly in `HRM` without drum-transient bleed
+         * while kicks, snares, and hi-hats remain punchy in `DRM`.
+         */
+        internal fun computeDrumHpssPower25Mask(pVal: Float, pBias: Float, hMed: Float): Float {
+            val pEff = (sanitizeFinite(pVal) * sanitizeFinite(pBias)).coerceAtLeast(0f)
+            val hEff = sanitizeFinite(hMed).coerceAtLeast(0f)
+            if (pEff <= 1e-7f && hEff <= 1e-7f) return 0f
+            val p25 = pEff * pEff * sqrt(pEff)
+            val h25 = hEff * hEff * sqrt(hEff)
+            val denom = p25 + h25 + 1e-12f
+            val rawDm = (p25 / denom).coerceIn(0f, 1f)
+            return rawDm.coerceIn(MIN_SOFT_MASK_FLOOR, 1.0f)
         }
 
         /**
@@ -3150,9 +3152,7 @@ class NeuralStemSeparator(private val context: Context) {
 
         /**
          * Gentle vocal-band (`250 Hz – 4.5 kHz`) Wiener soft-mask bleed suppressor:
-         * computes `w = |voc|^2 / (|voc|^2 + |inst|^2 + eps)` and smoothly blends vocal-dominant bins
-         * (`m > 0.50`) upward so residual lead vocals do not leak into `inst` / `HRM` when `VOC` is muted,
-         * while keeping non-vocal frequencies (`m <= 0.50`) completely untouched (zero comb-filtering).
+         * uses a smooth `0.35f` blend so soloed `VOC` and `HRM` stay rich without phasey/hollow artifacts.
          */
         internal fun refineVocalBandWienerMask(rawMask: Float): Float {
             val m = sanitizeFinite(rawMask).coerceIn(0f, 1f)
@@ -3160,7 +3160,7 @@ class NeuralStemSeparator(private val context: Context) {
             val v2 = m * m
             val i2 = (1.0f - m) * (1.0f - m)
             val wiener = v2 / (v2 + i2 + 1e-12f)
-            return (m + (wiener - m) * 0.62f).coerceIn(0f, 1f)
+            return (m + (wiener - m) * 0.35f).coerceIn(0f, 1f)
         }
 
         /**

@@ -553,7 +553,7 @@ class RemixCopilotManifold100T(
         val vocalDuckScalar = 0.0f // 1-Vocal Rule: mute secondary vocals cleanly when lead VOC is active
         val midPocketScalar = (rawMidPocket * critic.midPocketWeight).coerceIn(0.62f, 0.92f)
         val hpfProtectScalar = (rawHpfProtect * critic.hpfDepthWeight).coerceIn(0.08f, MAX_ROUTINE_AI_HPF)
-        val lpfWarmScalar = (rawLpfWarm * critic.lpfWarmthWeight).coerceIn(-0.26f, -0.06f)
+        val lpfWarmScalar = (rawLpfWarm * critic.lpfWarmthWeight).coerceIn(-MAX_ROUTINE_AI_HPF, -0.06f)
 
         // Start from current stems, then compute complementary EQ + LPF/HPF + clash-free stem targets.
         // Unused LPF/HPF defaults strictly to 0.0f so muting a stem never leaves a thin/walkie-talkie filter stuck.
@@ -888,7 +888,7 @@ class RemixCopilotManifold100T(
             AiDjStyle.DRUM_SWAP -> {
                 leadTarget = RemixDeckSettings(
                     vocalsGain = 0.96f, drumsGain = 0.25f, harmonicsGain = 0.94f,
-                    eqLowGain = 0.70f, eqMidGain = 0.98f, eqHighGain = 1.02f, filterPosition = 0.14f
+                    eqLowGain = 0.72f, eqMidGain = 0.98f, eqHighGain = 1.02f, filterPosition = 0.14f
                 )
                 otherTarget = RemixDeckSettings(
                     vocalsGain = 0.0f, drumsGain = 1.20f, harmonicsGain = 0.84f,
@@ -896,7 +896,7 @@ class RemixCopilotManifold100T(
                 )
                 targetCf = 0.0f
                 deltas = listOf(
-                    "$leadLabel: DRM 25%, LOW -3.1 dB, HPF +14%",
+                    "$leadLabel: DRM 25%, LOW -2.8 dB, HPF +14%",
                     "$otherLabel: VOC MUTE, DRM 120%, LOW +1.0 dB, Filter OFF"
                 )
             }
@@ -936,7 +936,7 @@ class RemixCopilotManifold100T(
             AiDjStyle.TENSION_BUILD_DROP -> {
                 leadTarget = RemixDeckSettings(
                     vocalsGain = 1.06f, drumsGain = 0.72f, harmonicsGain = 1.02f,
-                    eqLowGain = 0.70f, eqMidGain = 1.02f, eqHighGain = 1.08f, filterPosition = 0.24f
+                    eqLowGain = 0.72f, eqMidGain = 1.02f, eqHighGain = 1.08f, filterPosition = 0.14f
                 )
                 otherTarget = RemixDeckSettings(
                     vocalsGain = 0.0f, drumsGain = 1.16f, harmonicsGain = 0.96f,
@@ -944,7 +944,7 @@ class RemixCopilotManifold100T(
                 )
                 targetCf = 0.0f
                 deltas = listOf(
-                    "$leadLabel: Timed 4B->2B tension sweep (<4s) HPF +24%",
+                    "$leadLabel: Ready for timed 2s tension sweep (<4s) HPF +14%",
                     "$otherLabel: Armed for clean Filter-0% Drop"
                 )
             }
@@ -952,7 +952,7 @@ class RemixCopilotManifold100T(
             AiDjStyle.CLUB_DROP -> {
                 leadTarget = RemixDeckSettings(
                     vocalsGain = 1.10f, drumsGain = 0.0f, harmonicsGain = 0.45f,
-                    drumsMuted = true, eqLowGain = 0.70f, eqMidGain = 1.04f, eqHighGain = 1.08f, filterPosition = 0.14f
+                    drumsMuted = true, eqLowGain = 0.72f, eqMidGain = 1.04f, eqHighGain = 1.08f, filterPosition = 0.14f
                 )
                 otherTarget = RemixDeckSettings(
                     vocalsGain = 0.0f, drumsGain = 1.28f, harmonicsGain = 1.04f,
@@ -972,19 +972,19 @@ class RemixCopilotManifold100T(
                 )
                 otherTarget = RemixDeckSettings(
                     vocalsGain = 0.0f, drumsGain = 0.84f, harmonicsGain = 1.04f,
-                    vocalsMuted = true, eqLowGain = 0.72f, eqMidGain = 0.86f, eqHighGain = 0.94f, filterPosition = -0.20f
+                    vocalsMuted = true, eqLowGain = 0.72f, eqMidGain = 0.86f, eqHighGain = 0.94f, filterPosition = -0.14f
                 )
                 targetCf = 0.0f
                 deltas = listOf(
                     "$leadLabel: Warm Deep Groove LPF -14%, HRM 106%",
-                    "$otherLabel: VOC MUTE, LPF -20%, smooth sub trim"
+                    "$otherLabel: VOC MUTE, LPF -14%, smooth sub trim"
                 )
             }
 
             AiDjStyle.HARD_CUT_SCRATCH -> {
                 leadTarget = RemixDeckSettings(
                     vocalsGain = 0.0f, drumsGain = 0.35f, harmonicsGain = 0.35f,
-                    vocalsMuted = true, eqLowGain = 0.70f, eqMidGain = 0.85f, eqHighGain = 0.95f, filterPosition = 0.0f
+                    vocalsMuted = true, eqLowGain = 0.72f, eqMidGain = 0.85f, eqHighGain = 0.95f, filterPosition = 0.0f
                 )
                 otherTarget = RemixDeckSettings(
                     vocalsGain = 1.06f, drumsGain = 1.22f, harmonicsGain = 1.04f,
@@ -998,9 +998,8 @@ class RemixCopilotManifold100T(
             }
         }
 
-        val allowRiser = style == AiDjStyle.TENSION_BUILD_DROP
-        val rawA = sanitizeRoutineRemixSettings(if (leadIsA) leadTarget else otherTarget, allowRiserHpf = allowRiser)
-        val rawB = sanitizeRoutineRemixSettings(if (leadIsA) otherTarget else leadTarget, allowRiserHpf = allowRiser)
+        val rawA = sanitizeRoutineRemixSettings(if (leadIsA) leadTarget else otherTarget, allowRiserHpf = false)
+        val rawB = sanitizeRoutineRemixSettings(if (leadIsA) otherTarget else leadTarget, allowRiserHpf = false)
         val effectiveLead = if (style == AiDjStyle.HARD_CUT_SCRATCH) leadDeck.opposite() else leadDeck
         val (aTarget, bTarget) = enforceOneVocalRule(effectiveLead, rawA, rawB, targetCf)
         return RemixSuggestionPlan(
@@ -1757,8 +1756,8 @@ class RemixCopilotManifold100T(
         }
         val leadSettings = if (leadDeck == MixerDeckId.DECK_A) deckATarget else deckBTarget
         val otherSettings = if (leadDeck == MixerDeckId.DECK_A) deckBTarget else deckATarget
-        val leadVocActive = !leadSettings.vocalsMuted && sanitize(leadSettings.vocalsGain, 0f) >= 0.35f
-        val otherVocActive = !otherSettings.vocalsMuted && sanitize(otherSettings.vocalsGain, 0f) > 0.01f
+        val leadVocActive = !leadSettings.vocalsMuted && sanitize(leadSettings.vocalsGain, 0f) > 0.02f
+        val otherVocActive = !otherSettings.vocalsMuted && sanitize(otherSettings.vocalsGain, 0f) > 0.02f
         if (!leadVocActive || !otherVocActive) {
             return deckATarget to deckBTarget
         }
@@ -1775,13 +1774,14 @@ class RemixCopilotManifold100T(
         allowRiserHpf: Boolean = false
     ): RemixDeckSettings {
         val maxHpf = if (allowRiserHpf) MAX_RISER_AI_HPF else MAX_ROUTINE_AI_HPF
+        val minLpf = if (allowRiserHpf) -0.45f else -MAX_ROUTINE_AI_HPF
         val voc = clampGain(raw.vocalsGain)
         val drm = clampGain(raw.drumsGain)
         val hrm = clampGain(raw.harmonicsGain)
         val low = clampGain(sanitize(raw.eqLowGain, 1.0f).coerceIn(MIN_ROUTINE_AI_LOW, 1.50f))
         val mid = clampGain(sanitize(raw.eqMidGain, 1.0f).coerceIn(0.45f, 1.50f))
         val high = clampGain(sanitize(raw.eqHighGain, 1.0f).coerceIn(0.55f, 1.50f))
-        val flt = clampFilter(sanitize(raw.filterPosition, 0.0f).coerceIn(-0.45f, maxHpf))
+        val flt = clampFilter(sanitize(raw.filterPosition, 0.0f).coerceIn(minLpf, maxHpf))
         return raw.copy(
             vocalsGain = voc,
             drumsGain = drm,

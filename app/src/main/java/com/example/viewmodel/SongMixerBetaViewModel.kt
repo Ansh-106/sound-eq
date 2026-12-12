@@ -2005,23 +2005,34 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     aiDjCreativeMoveApplied = true
                     aiDjTensionSubStage = 0
 
+                    val stylePlan = manifold.buildStylePresetPlan(chosenStyle, snap.deckA, snap.deckB, leadDeck, 0.0f)
+                    val safeEntryA = stylePlan.deckATarget.copy(
+                        filterPosition = stylePlan.deckATarget.filterPosition.coerceIn(
+                            -RemixCopilotManifold100T.MAX_ROUTINE_AI_HPF,
+                            RemixCopilotManifold100T.MAX_ROUTINE_AI_HPF
+                        )
+                    )
+                    val safeEntryB = stylePlan.deckBTarget.copy(
+                        filterPosition = stylePlan.deckBTarget.filterPosition.coerceIn(
+                            -RemixCopilotManifold100T.MAX_ROUTINE_AI_HPF,
+                            RemixCopilotManifold100T.MAX_ROUTINE_AI_HPF
+                        )
+                    )
                     when (chosenStyle) {
                         AiDjStyle.TENSION_BUILD_DROP -> {
-                            val stylePlan = manifold.buildStylePresetPlan(chosenStyle, snap.deckA, snap.deckB, leadDeck, 0.0f)
-                            activeEngine.applyDeckRemixSettings(MixerDeckId.DECK_A, stylePlan.deckATarget, applyStems = true, applyEqAndFilter = true)
-                            activeEngine.applyDeckRemixSettings(MixerDeckId.DECK_B, stylePlan.deckBTarget, applyStems = true, applyEqAndFilter = true)
+                            activeEngine.applyDeckRemixSettings(MixerDeckId.DECK_A, safeEntryA, applyStems = true, applyEqAndFilter = true)
+                            activeEngine.applyDeckRemixSettings(MixerDeckId.DECK_B, safeEntryB, applyStems = true, applyEqAndFilter = true)
                             val looped = engageTimedAiLoop(leadDeck, 4, nowMs)
                             thinkingLine = if (looped) {
-                                "MASHUP • Tension Build: D${leadDeck.shortLabel} 4B timed loop + HPF → Drop in 4s"
+                                "MASHUP • Tension Build: D${leadDeck.shortLabel} 4B timed loop + gentle HPF → Drop in 4s"
                             } else {
-                                "MASHUP • Tension Build: D${leadDeck.shortLabel} HPF sweep (loop cooldown) → Drop in 4s"
+                                "MASHUP • Tension Build: D${leadDeck.shortLabel} buildup (loop cooldown) → Drop in 4s"
                             }
                         }
 
                         AiDjStyle.HOT_CUE_PHRASE_JUMP -> {
-                            val stylePlan = manifold.buildStylePresetPlan(chosenStyle, snap.deckA, snap.deckB, leadDeck, 0.0f)
-                            activeEngine.applyDeckRemixSettings(MixerDeckId.DECK_A, stylePlan.deckATarget, applyStems = true, applyEqAndFilter = true)
-                            activeEngine.applyDeckRemixSettings(MixerDeckId.DECK_B, stylePlan.deckBTarget, applyStems = true, applyEqAndFilter = true)
+                            activeEngine.applyDeckRemixSettings(MixerDeckId.DECK_A, safeEntryA, applyStems = true, applyEqAndFilter = true)
+                            activeEngine.applyDeckRemixSettings(MixerDeckId.DECK_B, safeEntryB, applyStems = true, applyEqAndFilter = true)
                             val cueSlot = if (aiDjPhaseCycleCount % 2 == 0) 1 else 3 // C2 Verse or C4 Drop
                             val cueLabel = if (cueSlot == 1) "C2" else "C4"
                             activeEngine.jumpToHotCueIfSet(incomingDeck, cueSlot)
@@ -2029,9 +2040,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                         }
 
                         else -> {
-                            val stylePlan = manifold.buildStylePresetPlan(chosenStyle, snap.deckA, snap.deckB, leadDeck, 0.0f)
-                            activeEngine.applyDeckRemixSettings(MixerDeckId.DECK_A, stylePlan.deckATarget, applyStems = true, applyEqAndFilter = true)
-                            activeEngine.applyDeckRemixSettings(MixerDeckId.DECK_B, stylePlan.deckBTarget, applyStems = true, applyEqAndFilter = true)
+                            activeEngine.applyDeckRemixSettings(MixerDeckId.DECK_A, safeEntryA, applyStems = true, applyEqAndFilter = true)
+                            activeEngine.applyDeckRemixSettings(MixerDeckId.DECK_B, safeEntryB, applyStems = true, applyEqAndFilter = true)
                             thinkingLine = "MASHUP • ${chosenStyle.label} (D${leadDeck.shortLabel} + D${incomingDeck.shortLabel})"
                         }
                     }
@@ -2053,7 +2063,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                             }
 
                             elapsedMs >= 1_800L && aiDjTensionSubStage == 0 -> {
-                                // Short 2B buildup roll (max 3s) + rising HPF (capped <= +34%)
+                                // Short 2-second buildup roll before drop + rising HPF (capped <= +34%)
                                 val sweepHpf = (0.28f * manifold.critic.hpfDepthWeight)
                                     .coerceIn(0.20f, RemixCopilotManifold100T.MAX_RISER_AI_HPF)
                                 engageTimedAiLoop(leadDeck, 2, nowMs, allowTightenExisting = true)
@@ -2092,7 +2102,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
                             ears.vocalClashScore >= 0.45f && bothLoaded -> {
                                 val incomingTarget = if (incomingDeck == MixerDeckId.DECK_A) plan.deckATarget else plan.deckBTarget
-                                val leadVocActive = !leadState.vocalsMuted && leadState.vocalsGain >= 0.35f
+                                val leadVocActive = !leadState.vocalsMuted && leadState.vocalsGain > 0.02f
                                 activeEngine.applyDeckRemixSettings(
                                     deck = incomingDeck,
                                     settings = incomingTarget.copy(
@@ -2644,7 +2654,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         val leadSnapshot = aiDjLeadDeck
         val styleSnapshot = aiDjStyle
         val client = testCloudAiClientOverride ?: cloudAiHttpClient
-        val allowRiser = clean.lowercase(Locale.US).contains("build")
+        val allowRiser = false
 
         cloudAiChatJob?.cancel()
         cloudAiChatJob = viewModelScope.launch {
@@ -2688,6 +2698,26 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    private fun normalizeCloudAiRemixJson(rawText: String): String {
+        val trimmed = rawText.trim()
+        val start = trimmed.indexOf('{')
+        val end = trimmed.lastIndexOf('}')
+        if (start < 0 || end <= start) return rawText
+        return runCatching {
+            val obj = JSONObject(trimmed.substring(start, end + 1))
+            if (!obj.has("deckATarget") && obj.has("deckA")) {
+                obj.put("deckATarget", obj.get("deckA"))
+            }
+            if (!obj.has("deckBTarget") && obj.has("deckB")) {
+                obj.put("deckBTarget", obj.get("deckB"))
+            }
+            if (!obj.has("crossfaderTarget") && obj.has("crossfader")) {
+                obj.put("crossfaderTarget", obj.get("crossfader"))
+            }
+            obj.toString()
+        }.getOrDefault(rawText)
+    }
+
     private fun requestCloudAiRemixReply(
         client: OkHttpClient,
         manifold: RemixCopilotManifold100T,
@@ -2700,12 +2730,27 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         allowRiserHpf: Boolean
     ): Result<RemixCopilotManifold100T.RemixChatResolution> = runCatching {
         val systemPrompt = "You are a pro Studio AI DJ assistant. Respond ONLY with a compact JSON object " +
-            "matching {\"replyText\":string,\"archetypeLabel\":string,\"crossfaderTarget\":float(-1..1)|null," +
-            "\"releaseLoops\":bool,\"deckATarget\":{\"vocalsGain\":float,\"drumsGain\":float,\"harmonicsGain\":float," +
-            "\"vocalsMuted\":bool,\"drumsMuted\":bool,\"harmonicsMuted\":bool,\"eqLowGain\":float,\"eqMidGain\":float," +
-            "\"eqHighGain\":float,\"filterPosition\":float},\"deckBTarget\":{...}}. " +
-            "Never create walkie-talkie sound: keep eqLowGain>=0.70 and filterPosition<=0.14 unless explicit buildup, " +
+            "matching {\"replyText\":string,\"archetypeLabel\":string,\"crossfader\":float(-1..1)|null," +
+            "\"releaseLoops\":bool,\"deckA\":{\"vocalsGain\":float(0..1.5),\"drumsGain\":float(0..1.5),\"harmonicsGain\":float(0..1.5)," +
+            "\"vocalsMuted\":bool,\"drumsMuted\":bool,\"harmonicsMuted\":bool,\"eqLowGain\":float(0.7..1.5),\"eqMidGain\":float(0.45..1.5)," +
+            "\"eqHighGain\":float(0.55..1.5),\"filterPosition\":float(-0.14..0.14)},\"deckB\":{...}}. " +
+            "Never create walkie-talkie sound: keep eqLowGain>=0.70 and filterPosition in [-0.14, 0.14], " +
             "and enforce the 1-Vocal Rule (never play vocals on both decks simultaneously)."
+
+        fun deckStateToJson(d: DeckUiState): JSONObject = JSONObject().apply {
+            put("title", d.trackTitle.take(60))
+            put("bpm", d.effectiveBpm.toDouble())
+            put("vocalsGain", d.vocalsGain.toDouble())
+            put("drumsGain", d.drumsGain.toDouble())
+            put("harmonicsGain", d.harmonicsGain.toDouble())
+            put("vocalsMuted", d.vocalsMuted)
+            put("drumsMuted", d.drumsMuted)
+            put("harmonicsMuted", d.harmonicsMuted)
+            put("eqLowGain", d.eqLowGain.toDouble())
+            put("eqMidGain", d.eqMidGain.toDouble())
+            put("eqHighGain", d.eqHighGain.toDouble())
+            put("filterPosition", d.filterPosition.toDouble())
+        }
 
         val userStateContext = JSONObject().apply {
             put("prompt", prompt.take(360))
@@ -2716,6 +2761,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             put("deckBTitle", snap.deckB.trackTitle.take(60))
             put("deckABpm", snap.deckA.effectiveBpm.toDouble())
             put("deckBBpm", snap.deckB.effectiveBpm.toDouble())
+            put("deckA", deckStateToJson(snap.deckA))
+            put("deckB", deckStateToJson(snap.deckB))
             put("bassClash", ears.bassClashScore.toDouble())
             put("vocalClash", ears.vocalClashScore.toDouble())
             put("mudScore", ears.mudScore.toDouble())
@@ -2816,7 +2863,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 }
             }
             manifold.parseAndClampCloudAiRemixJson(
-                rawJson = modelText,
+                rawJson = normalizeCloudAiRemixJson(modelText),
                 deckA = snap.deckA,
                 deckB = snap.deckB,
                 crossfader = snap.crossfader,

@@ -387,7 +387,10 @@ data class MixerAiCopilotState(
     val byokEndpointUrl: String = "",
     val isCloudReplyLoading: Boolean = false,
     val cloudReplyError: String? = null
-)
+) {
+    val customAiModel: String get() = byokModelName
+    val apiButtonLabel: String get() = if (hasByokKey) "Cloud AI" else "API"
+}
 
 @Immutable
 data class SongMixerBetaState(
