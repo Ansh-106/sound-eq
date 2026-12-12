@@ -1,10 +1,12 @@
 package com.example.dsp
 
 import com.example.model.DeckUiState
+import com.example.model.MixerAudioEarsTelemetry
 import com.example.model.MixerDeckId
 import com.example.model.RemixDeckSettings
 import com.example.model.RemixQuickAction
 import com.example.model.RemixSuggestionPlan
+import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.File
@@ -54,6 +56,150 @@ class RemixCopilotManifold100T(
     val isReady: Boolean
         get() = reader != null
 
+    /**
+     * Compact on-device mixing critic that listens to Master output 1-2s after AI adjustments via
+     * [MixerAudioEarsTelemetry], scores acoustic quality (clash reduction, vocal clarity, punch,
+     * headroom / zero clipping), and updates bounded `[0.75f..1.30f]` mixing weights persisted to
+     * `filesDir/dsp_banks/remix_ai_training_weights.json` (`< 8 KB`).
+     */
+    class RemixMixCritic(private val weightsFile: File) {
+        @Volatile var bassCarveWeight: Float = 1.0f
+            private set
+        @Volatile var vocalDuckWeight: Float = 1.0f
+            private set
+        @Volatile var midPocketWeight: Float = 1.0f
+            private set
+        @Volatile var hpfDepthWeight: Float = 1.0f
+            private set
+        @Volatile var lpfWarmthWeight: Float = 1.0f
+            private set
+        @Volatile var crossfadeSmoothWeight: Float = 1.0f
+            private set
+        @Volatile var trainingEpisodes: Int = 0
+            private set
+        @Volatile var lastQualityScore: Float = 0.0f
+            private set
+
+        fun weightsFile(): File = weightsFile
+
+        @Synchronized
+        fun loadFromDisk() {
+            if (!weightsFile.exists() || !weightsFile.isFile || weightsFile.length() > MAX_WEIGHTS_FILE_BYTES) {
+                return
+            }
+            runCatching {
+                val obj = JSONObject(weightsFile.readText(Charsets.UTF_8))
+                bassCarveWeight = clampWeight(obj.optDouble("bassCarveWeight", 1.0).toFloat())
+                vocalDuckWeight = clampWeight(obj.optDouble("vocalDuckWeight", 1.0).toFloat())
+                midPocketWeight = clampWeight(obj.optDouble("midPocketWeight", 1.0).toFloat())
+                hpfDepthWeight = clampWeight(obj.optDouble("hpfDepthWeight", 1.0).toFloat())
+                lpfWarmthWeight = clampWeight(obj.optDouble("lpfWarmthWeight", 1.0).toFloat())
+                crossfadeSmoothWeight = clampWeight(obj.optDouble("crossfadeSmoothWeight", 1.0).toFloat())
+                trainingEpisodes = obj.optInt("trainingEpisodes", 0).coerceIn(0, 1_000_000)
+                lastQualityScore = obj.optDouble("lastQualityScore", 0.0).toFloat().coerceIn(0f, 1f)
+            }
+        }
+
+        @Synchronized
+        fun saveToDisk(): Boolean {
+            return runCatching {
+                weightsFile.parentFile?.mkdirs()
+                val json = JSONObject().apply {
+                    put("version", 1)
+                    put("bassCarveWeight", bassCarveWeight.toDouble())
+                    put("vocalDuckWeight", vocalDuckWeight.toDouble())
+                    put("midPocketWeight", midPocketWeight.toDouble())
+                    put("hpfDepthWeight", hpfDepthWeight.toDouble())
+                    put("lpfWarmthWeight", lpfWarmthWeight.toDouble())
+                    put("crossfadeSmoothWeight", crossfadeSmoothWeight.toDouble())
+                    put("trainingEpisodes", trainingEpisodes)
+                    put("lastQualityScore", lastQualityScore.toDouble())
+                }.toString()
+                if (json.toByteArray(Charsets.UTF_8).size <= MAX_WEIGHTS_FILE_BYTES) {
+                    weightsFile.writeText(json, Charsets.UTF_8)
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+        }
+
+        @Synchronized
+        fun evaluateAndTrain(
+            before: MixerAudioEarsTelemetry,
+            after: MixerAudioEarsTelemetry
+        ): Float {
+            val bassDelta = (before.bassClashScore - after.bassClashScore).coerceIn(-1f, 1f)
+            val vocalDelta = (before.vocalClashScore - after.vocalClashScore).coerceIn(-1f, 1f)
+            val mudDelta = (before.mudScore - after.mudScore).coerceIn(-1f, 1f)
+
+            val clashCleanliness = 1.0f - (
+                after.bassClashScore * 0.42f +
+                    after.vocalClashScore * 0.36f +
+                    after.mudScore * 0.22f
+                ).coerceIn(0f, 1f)
+            val headroomCleanliness = (1.0f - after.clipRiskScore).coerceIn(0f, 1f)
+            val vocalClarity = (1.0f - after.vocalClashScore * 0.7f) *
+                (0.55f + 0.45f * (after.masterVocalRms / (after.masterVocalRms + 0.04f)))
+            val punchRetention = (0.50f + 0.50f * (after.masterBassRms / (after.masterBassRms + 0.05f))) *
+                (0.70f + 0.30f * after.beatOnsetEnergy.coerceIn(0f, 1f))
+            val improvementBonus = ((bassDelta + vocalDelta + mudDelta) * 0.12f).coerceIn(-0.15f, 0.18f)
+
+            val quality = (
+                clashCleanliness * 0.42f +
+                    headroomCleanliness * 0.24f +
+                    vocalClarity * 0.18f +
+                    punchRetention * 0.16f +
+                    improvementBonus
+                ).coerceIn(0f, 1f)
+
+            val lr = 0.04f
+            if (after.bassClashScore > 0.35f) {
+                bassCarveWeight = clampWeight(bassCarveWeight - lr * after.bassClashScore)
+                hpfDepthWeight = clampWeight(hpfDepthWeight + lr * after.bassClashScore)
+            } else if (after.bassClashScore < 0.12f && after.masterBassRms < 0.04f) {
+                bassCarveWeight = clampWeight(bassCarveWeight + lr * 0.5f)
+                hpfDepthWeight = clampWeight(hpfDepthWeight - lr * 0.5f)
+            }
+
+            if (after.vocalClashScore > 0.35f) {
+                vocalDuckWeight = clampWeight(vocalDuckWeight - lr * after.vocalClashScore)
+                midPocketWeight = clampWeight(midPocketWeight - lr * after.vocalClashScore * 0.8f)
+            } else if (after.vocalClashScore < 0.12f && vocalDelta >= 0f) {
+                midPocketWeight = clampWeight(midPocketWeight + lr * 0.3f)
+            }
+
+            if (after.mudScore > 0.38f) {
+                midPocketWeight = clampWeight(midPocketWeight - lr * 0.6f)
+                lpfWarmthWeight = clampWeight(lpfWarmthWeight - lr * 0.4f)
+            }
+            if (after.clipRiskScore > 0.25f) {
+                crossfadeSmoothWeight = clampWeight(crossfadeSmoothWeight + lr * 0.6f)
+            }
+
+            trainingEpisodes++
+            lastQualityScore = quality
+            return quality
+        }
+
+        @Synchronized
+        fun resetRamState() {
+            bassCarveWeight = 1.0f
+            vocalDuckWeight = 1.0f
+            midPocketWeight = 1.0f
+            hpfDepthWeight = 1.0f
+            lpfWarmthWeight = 1.0f
+            crossfadeSmoothWeight = 1.0f
+            trainingEpisodes = 0
+            lastQualityScore = 0.0f
+        }
+
+        private fun clampWeight(v: Float): Float =
+            if (v.isFinite()) v.coerceIn(MIN_CRITIC_WEIGHT, MAX_CRITIC_WEIGHT) else 1.0f
+    }
+
+    val critic: RemixMixCritic = RemixMixCritic(File(bankDir, TRAINING_WEIGHTS_FILE_NAME))
+
     fun bankFile(): File = File(bankDir, BANK_FILE_NAME)
 
     fun allocatedBankBytes(): Long {
@@ -84,6 +230,7 @@ class RemixCopilotManifold100T(
             )
             reader = opened
             mappedBytes = opened.capacity
+            critic.loadFromDisk()
             return true
         }
     }
@@ -251,7 +398,8 @@ class RemixCopilotManifold100T(
         deckB: DeckUiState,
         crossfader: Float,
         changedDeck: MixerDeckId? = null,
-        changedSlot: SongMixerBetaEngine.StemSlot? = null
+        changedSlot: SongMixerBetaEngine.StemSlot? = null,
+        ears: MixerAudioEarsTelemetry? = null
     ): RemixSuggestionPlan {
         val safeXf = sanitize(crossfader, 0f).coerceIn(-1f, 1f)
         val effVocA = effectiveStem(deckA.vocalsGain, deckA.vocalsMuted, deckA.vocalsSolo, anySolo(deckA))
@@ -315,33 +463,41 @@ class RemixCopilotManifold100T(
             .coerceIn(0L, MANIFOLD_STATE_COUNT - 1L)
 
         // Read mapped basis scalars (or exact analytic fallback if bank not yet mapped on IO)
-        val bassCarveScalar: Float
-        val vocalDuckScalar: Float
-        val midPocketScalar: Float
-        val highMatchScalar: Float
-        val hpfProtectScalar: Float
-        val lpfWarmScalar: Float
-
         val bank = reader
+        val rawBassCarve: Float
+        val rawVocalDuck: Float
+        val rawMidPocket: Float
+        val highMatchScalar: Float
+        val rawHpfProtect: Float
+        val rawLpfWarm: Float
+
         if (bank != null) {
             val offA = HEADER_BYTES + globalRow * ROW_STRIDE_BYTES
             val offB = HEADER_BYTES + nextRow * ROW_STRIDE_BYTES
-            bassCarveScalar = lerpGain(bank, offA + 14, offB + 14, alpha).coerceIn(0.32f, 0.80f)
-            vocalDuckScalar = lerpGain(bank, offA + 15, offB + 15, alpha).coerceIn(0.0f, 0.35f)
-            midPocketScalar = lerpGain(bank, offA + 16, offB + 16, alpha).coerceIn(0.50f, 0.92f)
+            rawBassCarve = lerpGain(bank, offA + 14, offB + 14, alpha).coerceIn(0.32f, 0.80f)
+            rawVocalDuck = lerpGain(bank, offA + 15, offB + 15, alpha).coerceIn(0.0f, 0.35f)
+            rawMidPocket = lerpGain(bank, offA + 16, offB + 16, alpha).coerceIn(0.50f, 0.92f)
             highMatchScalar = lerpGain(bank, offA + 17, offB + 17, alpha).coerceIn(0.78f, 1.15f)
-            hpfProtectScalar = lerpFilter(bank, offA + 18, offB + 18, alpha).coerceIn(0.14f, 0.42f)
-            lpfWarmScalar = lerpFilter(bank, offA + 19, offB + 19, alpha).coerceIn(-0.34f, -0.08f)
+            rawHpfProtect = lerpFilter(bank, offA + 18, offB + 18, alpha).coerceIn(0.14f, 0.42f)
+            rawLpfWarm = lerpFilter(bank, offA + 19, offB + 19, alpha).coerceIn(-0.34f, -0.08f)
         } else {
-            bassCarveScalar = (0.62f - drmClash * 0.07f).coerceIn(0.38f, 0.78f)
-            vocalDuckScalar = (0.18f - vocClash * 0.03f).coerceIn(0.0f, 0.30f)
-            midPocketScalar = (0.84f - vocClash * 0.08f).coerceIn(0.54f, 0.90f)
+            rawBassCarve = (0.62f - drmClash * 0.07f).coerceIn(0.38f, 0.78f)
+            rawVocalDuck = (0.18f - vocClash * 0.03f).coerceIn(0.0f, 0.30f)
+            rawMidPocket = (0.84f - vocClash * 0.08f).coerceIn(0.54f, 0.90f)
             highMatchScalar = 1.00f
-            hpfProtectScalar = (0.16f + drmClash * 0.06f).coerceIn(0.14f, 0.36f)
-            lpfWarmScalar = -(0.12f + vocClash * 0.04f).coerceIn(0.10f, 0.28f)
+            rawHpfProtect = (0.16f + drmClash * 0.06f).coerceIn(0.14f, 0.36f)
+            rawLpfWarm = -(0.12f + vocClash * 0.04f).coerceIn(0.10f, 0.28f)
         }
 
-        // Start from current stems, then compute complementary EQ + LPF/HPF + clash-free stem targets
+        // Apply learned self-training critic weights cleanly inside safe studio bounds
+        val bassCarveScalar = (rawBassCarve * critic.bassCarveWeight).coerceIn(0.34f, 0.78f)
+        val vocalDuckScalar = (rawVocalDuck * critic.vocalDuckWeight).coerceIn(0.0f, 0.34f)
+        val midPocketScalar = (rawMidPocket * critic.midPocketWeight).coerceIn(0.52f, 0.90f)
+        val hpfProtectScalar = (rawHpfProtect * critic.hpfDepthWeight).coerceIn(0.14f, 0.38f)
+        val lpfWarmScalar = (rawLpfWarm * critic.lpfWarmthWeight).coerceIn(-0.30f, -0.06f)
+
+        // Start from current stems, then compute complementary EQ + LPF/HPF + clash-free stem targets.
+        // Unused LPF/HPF defaults strictly to 0.0f so muting a stem never leaves a thin/walkie-talkie filter stuck.
         var aVoc = effVocA
         var aDrm = effDrmA
         var aHrm = effHrmA
@@ -360,8 +516,11 @@ class RemixCopilotManifold100T(
         var bFlt = 0.00f
 
         val activeIsA = leadDeck == MixerDeckId.DECK_A
-        val hasBassClash = effDrmA >= 0.45f && effDrmB >= 0.45f
-        val hasVocalClash = effVocA >= 0.45f && effVocB >= 0.45f
+        val acousticBassClash = (ears?.bassClashScore ?: 0f) >= 0.42f
+        val acousticVocalClash = (ears?.vocalClashScore ?: 0f) >= 0.42f
+        val acousticMud = (ears?.mudScore ?: 0f) >= 0.42f
+        val hasBassClash = (effDrmA >= 0.45f && effDrmB >= 0.45f) || acousticBassClash
+        val hasVocalClash = (effVocA >= 0.45f && effVocB >= 0.45f) || acousticVocalClash
         val hasHarmClash = effHrmA >= 0.65f && effHrmB >= 0.65f
 
         when (changedSlot) {
@@ -369,26 +528,39 @@ class RemixCopilotManifold100T(
                 if (activeIsA) {
                     if (effDrmA >= 0.45f) {
                         aLow = (1.00f + (effDrmA - 1.0f).coerceAtLeast(0f) * 0.25f).coerceIn(0.95f, 1.15f)
-                        bLow = bassCarveScalar.coerceAtMost(0.68f)
-                        bFlt = max(hpfProtectScalar, 0.18f)
-                        if (hasBassClash) bDrm = min(effDrmB, 0.55f)
+                        aFlt = 0.0f
+                        if (effDrmB >= 0.45f || acousticBassClash) {
+                            bLow = bassCarveScalar.coerceAtMost(0.68f)
+                            bFlt = max(hpfProtectScalar, 0.18f)
+                            if (hasBassClash) bDrm = min(effDrmB, 0.55f)
+                        } else {
+                            // Deck 2 drums already muted -> keep Deck 2 full natural bandwidth (filter 0.0)
+                            bLow = 0.94f
+                            bFlt = 0.0f
+                        }
                     } else {
-                        // Deck 1 drums cut -> give sub-bass foundation cleanly to Deck 2
-                        aLow = bassCarveScalar.coerceAtMost(0.68f)
-                        aFlt = max(hpfProtectScalar, 0.16f)
-                        bLow = 1.08f
+                        // Deck 1 drums muted/cut -> keep Deck 1 filter neutral (0.0) so vocals/harmonics stay warm & natural
+                        aLow = 0.88f
+                        aFlt = 0.0f
+                        bLow = 1.06f
                         bFlt = 0.0f
                     }
                 } else {
                     if (effDrmB >= 0.45f) {
                         bLow = (1.00f + (effDrmB - 1.0f).coerceAtLeast(0f) * 0.25f).coerceIn(0.95f, 1.15f)
-                        aLow = bassCarveScalar.coerceAtMost(0.68f)
-                        aFlt = max(hpfProtectScalar, 0.18f)
-                        if (hasBassClash) aDrm = min(effDrmA, 0.55f)
+                        bFlt = 0.0f
+                        if (effDrmA >= 0.45f || acousticBassClash) {
+                            aLow = bassCarveScalar.coerceAtMost(0.68f)
+                            aFlt = max(hpfProtectScalar, 0.18f)
+                            if (hasBassClash) aDrm = min(effDrmA, 0.55f)
+                        } else {
+                            aLow = 0.94f
+                            aFlt = 0.0f
+                        }
                     } else {
-                        bLow = bassCarveScalar.coerceAtMost(0.68f)
-                        bFlt = max(hpfProtectScalar, 0.16f)
-                        aLow = 1.08f
+                        bLow = 0.88f
+                        bFlt = 0.0f
+                        aLow = 1.06f
                         aFlt = 0.0f
                     }
                 }
@@ -399,29 +571,36 @@ class RemixCopilotManifold100T(
                     if (effVocA >= 0.45f) {
                         aMid = 1.06f
                         aHigh = highMatchScalar.coerceIn(1.00f, 1.12f)
-                        bMid = midPocketScalar.coerceAtMost(0.76f)
-                        bHigh = (highMatchScalar - 0.10f).coerceIn(0.80f, 0.96f)
-                        bFlt = if (hasBassClash) max(hpfProtectScalar * 0.85f, 0.14f) else lpfWarmScalar
+                        aFlt = 0.0f
+                        bMid = midPocketScalar.coerceAtMost(0.78f)
+                        bHigh = (highMatchScalar - 0.08f).coerceIn(0.84f, 0.98f)
+                        // Only apply HPF if both decks truly clash in sub-bass; otherwise keep LPF/HPF neutral (0.0)
+                        bFlt = if (hasBassClash) max(hpfProtectScalar * 0.85f, 0.14f) else 0.0f
                         if (hasVocalClash) bVoc = vocalDuckScalar
                     } else {
-                        aMid = 0.84f
-                        aFlt = lpfWarmScalar
-                        bMid = 1.06f
-                        bHigh = highMatchScalar.coerceIn(1.00f, 1.12f)
+                        // Deck 1 VOC muted -> reset both filters to 0.0 so Deck 1 DRM/HRM stay warm and full-range!
+                        aMid = 0.96f
+                        aFlt = 0.0f
+                        bMid = 1.04f
+                        bHigh = highMatchScalar.coerceIn(1.00f, 1.10f)
+                        bFlt = 0.0f
                     }
                 } else {
                     if (effVocB >= 0.45f) {
                         bMid = 1.06f
                         bHigh = highMatchScalar.coerceIn(1.00f, 1.12f)
-                        aMid = midPocketScalar.coerceAtMost(0.76f)
-                        aHigh = (highMatchScalar - 0.10f).coerceIn(0.80f, 0.96f)
-                        aFlt = if (hasBassClash) max(hpfProtectScalar * 0.85f, 0.14f) else lpfWarmScalar
+                        bFlt = 0.0f
+                        aMid = midPocketScalar.coerceAtMost(0.78f)
+                        aHigh = (highMatchScalar - 0.08f).coerceIn(0.84f, 0.98f)
+                        aFlt = if (hasBassClash) max(hpfProtectScalar * 0.85f, 0.14f) else 0.0f
                         if (hasVocalClash) aVoc = vocalDuckScalar
                     } else {
-                        bMid = 0.84f
-                        bFlt = lpfWarmScalar
-                        aMid = 1.06f
-                        aHigh = highMatchScalar.coerceIn(1.00f, 1.12f)
+                        // Deck 2 VOC muted -> reset both filters to 0.0 so Deck 2 DRM/HRM stay warm and full-range!
+                        bMid = 0.96f
+                        bFlt = 0.0f
+                        aMid = 1.04f
+                        aHigh = highMatchScalar.coerceIn(1.00f, 1.10f)
+                        aFlt = 0.0f
                     }
                 }
             }
@@ -430,32 +609,39 @@ class RemixCopilotManifold100T(
                 if (activeIsA) {
                     if (effHrmA >= 0.55f) {
                         aHigh = highMatchScalar.coerceIn(1.00f, 1.12f)
-                        bMid = min(midPocketScalar + 0.04f, 0.84f)
-                        bHigh = 0.84f
-                        bFlt = lpfWarmScalar
+                        aFlt = 0.0f
+                        bMid = min(midPocketScalar + 0.04f, 0.86f)
+                        bHigh = 0.88f
+                        bFlt = if (hasHarmClash && acousticMud) lpfWarmScalar else 0.0f
                         if (hasHarmClash) bHrm = min(effHrmB, 0.72f)
                     } else {
-                        aHigh = 0.88f
-                        bHigh = highMatchScalar.coerceIn(1.02f, 1.14f)
+                        // Deck 1 HRM muted -> auto-reset filters cleanly to 0.0
+                        aHigh = 0.94f
+                        aFlt = 0.0f
+                        bHigh = highMatchScalar.coerceIn(1.02f, 1.12f)
                         bMid = 1.04f
+                        bFlt = 0.0f
                     }
                 } else {
                     if (effHrmB >= 0.55f) {
                         bHigh = highMatchScalar.coerceIn(1.00f, 1.12f)
-                        aMid = min(midPocketScalar + 0.04f, 0.84f)
-                        aHigh = 0.84f
-                        aFlt = lpfWarmScalar
+                        bFlt = 0.0f
+                        aMid = min(midPocketScalar + 0.04f, 0.86f)
+                        aHigh = 0.88f
+                        aFlt = if (hasHarmClash && acousticMud) lpfWarmScalar else 0.0f
                         if (hasHarmClash) aHrm = min(effHrmA, 0.72f)
                     } else {
-                        bHigh = 0.88f
-                        aHigh = highMatchScalar.coerceIn(1.02f, 1.14f)
+                        bHigh = 0.94f
+                        bFlt = 0.0f
+                        aHigh = highMatchScalar.coerceIn(1.02f, 1.12f)
                         aMid = 1.04f
+                        aFlt = 0.0f
                     }
                 }
             }
 
             null -> {
-                // Full dual-deck clash audit (simultaneous bass + vocal + brightness protection)
+                // Full dual-deck clash audit (simultaneous bass + vocal + mud protection)
                 if (hasBassClash) {
                     if (activeIsA) {
                         aLow = 1.04f
@@ -474,21 +660,26 @@ class RemixCopilotManifold100T(
                         aMid = 1.05f
                         bMid = midPocketScalar.coerceAtMost(0.76f)
                         bVoc = vocalDuckScalar
-                        if (!hasBassClash) bFlt = lpfWarmScalar
                     } else {
                         bMid = 1.05f
                         aMid = midPocketScalar.coerceAtMost(0.76f)
                         aVoc = vocalDuckScalar
-                        if (!hasBassClash) aFlt = lpfWarmScalar
+                    }
+                }
+                if (acousticMud) {
+                    if (activeIsA) {
+                        bMid = min(bMid, 0.78f)
+                    } else {
+                        aMid = min(aMid, 0.78f)
                     }
                 }
                 if (hasHarmClash) {
                     if (activeIsA) {
                         aHigh = highMatchScalar.coerceIn(1.00f, 1.10f)
-                        bHigh = 0.86f
+                        bHigh = 0.88f
                     } else {
                         bHigh = highMatchScalar.coerceIn(1.00f, 1.10f)
-                        aHigh = 0.86f
+                        aHigh = 0.88f
                     }
                 }
             }
@@ -1182,11 +1373,16 @@ class RemixCopilotManifold100T(
         val existing = reader
         reader = null
         mappedBytes = 0
+        critic.resetRamState()
         runCatching { existing?.close() }
     }
 
     companion object {
         const val BANK_FILE_NAME = "remix_copilot_100t.bin"
+        const val TRAINING_WEIGHTS_FILE_NAME = "remix_ai_training_weights.json"
+        const val MAX_WEIGHTS_FILE_BYTES = 8 * 1024 // < 8 KB compact persisted weights
+        const val MIN_CRITIC_WEIGHT = 0.75f
+        const val MAX_CRITIC_WEIGHT = 1.30f
         const val EXPECTED_MAGIC = "RMC1"
         const val BANK_VERSION = 1
         const val HEADER_BYTES = 16

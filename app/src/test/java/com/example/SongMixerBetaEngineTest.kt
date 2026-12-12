@@ -3338,6 +3338,384 @@ class SongMixerBetaViewModelLifecycleTest {
         }
     }
 
+    @Test
+    fun audioEarsTelemetry_detectsBassAndVocalClash_andAllocatesZeroBytesOnHotPath() {
+        val engine = SongMixerBetaEngine()
+        try {
+            // 1. Sub-bass clash test: 80 Hz on both Deck 1 and Deck 2 playing simultaneously
+            engine.loadTestPcm(MixerDeckId.DECK_A, synthSimpleToneStereo(80f, 3.0f, 0.55f), "Sub Bass A", bpm = 124f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, synthSimpleToneStereo(80f, 3.0f, 0.55f), "Sub Bass B", bpm = 124f)
+            engine.setCrossfader(0.0f)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+            engine.setPlayingForTest(MixerDeckId.DECK_B, true)
+
+            val out = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+            repeat(12) { engine.mixBlockZeroAlloc(out) } // > 2400 frames (~50ms ears window)
+            val bassEars = engine.snapshotAudioEarsTelemetry()
+            assertTrue("AudioEarsAnalyzer must publish snapshots (updateCounter=${bassEars.updateCounter})", bassEars.updateCounter > 0L)
+            assertTrue("Deck 1 80 Hz bass RMS must be detected (measured=${bassEars.deckABassRms})", bassEars.deckABassRms > 0.08f)
+            assertTrue("Deck 2 80 Hz bass RMS must be detected (measured=${bassEars.deckBBassRms})", bassEars.deckBBassRms > 0.08f)
+            assertTrue("Dual 80 Hz sub-bass must trigger high bassClashScore (measured=${bassEars.bassClashScore})", bassEars.bassClashScore > 0.50f)
+
+            // 2. Vocal-band clash test: 1000 Hz on both Deck 1 and Deck 2
+            engine.loadTestPcm(MixerDeckId.DECK_A, synthSimpleToneStereo(1000f, 3.0f, 0.50f), "Vocal Lead A", bpm = 124f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, synthSimpleToneStereo(1000f, 3.0f, 0.50f), "Vocal Lead B", bpm = 124f)
+            engine.setCrossfader(0.0f)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+            engine.setPlayingForTest(MixerDeckId.DECK_B, true)
+            repeat(12) { engine.mixBlockZeroAlloc(out) }
+            val vocalEars = engine.snapshotAudioEarsTelemetry()
+            assertTrue("Dual 1 kHz vocals must trigger high vocalClashScore (measured=${vocalEars.vocalClashScore})", vocalEars.vocalClashScore > 0.50f)
+            assertTrue("Master peak must be finite and > 0 (measured=${vocalEars.masterPeak})", vocalEars.masterPeak.isFinite() && vocalEars.masterPeak > 0.05f)
+
+            // 3. Strictly 0-byte heap allocation inside mixBlockZeroAlloc (with AudioEarsAnalyzer active)
+            val threadBean = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+            val tid = Thread.currentThread().id
+            // Bounded JIT warmup
+            repeat(200) { engine.mixBlockZeroAlloc(out) }
+            val bytesBefore = threadBean.getThreadAllocatedBytes(tid)
+            repeat(400) { engine.mixBlockZeroAlloc(out) }
+            val bytesAfter = threadBean.getThreadAllocatedBytes(tid)
+            val deltaBytes = bytesAfter - bytesBefore
+            assertEquals(
+                "mixBlockZeroAlloc + AudioEarsAnalyzer must allocate strictly 0 bytes on hot path (measured=$deltaBytes bytes over 400 blocks)",
+                0L,
+                deltaBytes
+            )
+        } finally {
+            engine.releaseAndWipeAllMemory()
+        }
+    }
+
+    @Test
+    fun lr4Crossover_vocalBleedSuppressor_andMutedStemFilterReset_preserveWarmNaturalAudio() {
+        val sampleRate = 48_000
+        val count = 16_384
+        val instL = FloatArray(count)
+        val instR = FloatArray(count)
+        val twoPi = (2.0 * Math.PI)
+        // 160 Hz tone right at crossover frequency to expose any resonant peak
+        for (i in 0 until count) {
+            val s = (0.45 * kotlin.math.sin(twoPi * 160.0 * i / sampleRate)).toFloat()
+            instL[i] = s
+            instR[i] = s
+        }
+
+        // 1. Causal LR4 processFrame must have flat magnitude at 160 Hz (no +3.5 dB resonant peak)
+        val splitter = NeuralStemSeparator.InstrumentalSplitter(sampleRate)
+        val sumFrame = FloatArray(count)
+        for (i in 0 until count) {
+            splitter.processFrame(instL[i], instR[i])
+            val sumL = splitter.lastDrmL + splitter.lastHrmL
+            assertTrue("LR4 causal sample must be finite", sumL.isFinite())
+            sumFrame[i] = sumL
+        }
+        val steadyStart = 4_096
+        val steadyLen = 8_192
+        fun rmsRange(arr: FloatArray, start: Int, len: Int): Double {
+            var acc = 0.0
+            for (i in start until start + len) acc += arr[i].toDouble() * arr[i].toDouble()
+            return kotlin.math.sqrt(acc / len)
+        }
+        val inRms = rmsRange(instL, steadyStart, steadyLen)
+        val causalRms = rmsRange(sumFrame, steadyStart, steadyLen)
+        val causalDiffDb = 20.0 * kotlin.math.log10((causalRms + 1e-12) / (inRms + 1e-12))
+        assertTrue(
+            "LR4 causal crossover must reconstruct 160 Hz with flat magnitude within +-0.5 dB (measured=${causalDiffDb} dB)",
+            kotlin.math.abs(causalDiffDb) <= 0.5
+        )
+
+        // 2. Zero-phase LR4 splitChunk must reconstruct exactly drm + hrm == inst with zero ringing/NaN
+        val outDrmL = FloatArray(count)
+        val outDrmR = FloatArray(count)
+        val outHrmL = FloatArray(count)
+        val outHrmR = FloatArray(count)
+        splitter.splitChunk(instL, instR, count, outDrmL, outDrmR, outHrmL, outHrmR)
+        var maxReconErr = 0f
+        for (i in 0 until count) {
+            assertTrue(outDrmL[i].isFinite() && outHrmL[i].isFinite())
+            val err = kotlin.math.abs((outDrmL[i] + outHrmL[i]) - instL[i])
+            if (err > maxReconErr) maxReconErr = err
+        }
+        assertTrue("Zero-phase LR4 splitChunk must conserve drm + hrm == inst (maxErr=$maxReconErr)", maxReconErr < 1e-5f)
+
+        // 3. Band-limited 250 Hz - 4.5 kHz Wiener vocal bleed suppressor reduces 1 kHz bleed while keeping 80 Hz bass warm
+        val vocL = FloatArray(count)
+        val vocR = FloatArray(count)
+        val bleedInstL = FloatArray(count)
+        val bleedInstR = FloatArray(count)
+        for (i in 0 until count) {
+            val voc1k = (0.50 * kotlin.math.sin(twoPi * 1000.0 * i / sampleRate)).toFloat()
+            val bass80 = (0.40 * kotlin.math.sin(twoPi * 80.0 * i / sampleRate)).toFloat()
+            vocL[i] = voc1k
+            vocR[i] = voc1k
+            // Instrumental contains 80 Hz bass + 15% leaked 1 kHz vocal
+            bleedInstL[i] = bass80 + 0.15f * voc1k
+            bleedInstR[i] = bass80 + 0.15f * voc1k
+        }
+        fun dftAmp(arr: FloatArray, start: Int, len: Int, freqHz: Double): Double {
+            var re = 0.0
+            var im = 0.0
+            val w = 2.0 * Math.PI * freqHz / sampleRate
+            for (i in 0 until len) {
+                val x = arr[start + i].toDouble()
+                val a = w * i
+                re += x * kotlin.math.cos(a)
+                im -= x * kotlin.math.sin(a)
+            }
+            return 2.0 * kotlin.math.hypot(re, im) / len
+        }
+        val bleed1kBefore = dftAmp(bleedInstL, steadyStart, steadyLen, 1000.0)
+        val bass80Before = dftAmp(bleedInstL, steadyStart, steadyLen, 80.0)
+
+        NeuralStemSeparator.suppressVocalBleedInInstrumentalBand(vocL, vocR, bleedInstL, bleedInstR, count, sampleRate)
+        for (i in 0 until count) {
+            assertTrue("Bleed-suppressed sample must be finite", bleedInstL[i].isFinite() && bleedInstR[i].isFinite())
+        }
+        val bleed1kAfter = dftAmp(bleedInstL, steadyStart, steadyLen, 1000.0)
+        val bass80After = dftAmp(bleedInstL, steadyStart, steadyLen, 80.0)
+        assertTrue(
+            "Wiener suppressor must cut 1 kHz vocal bleed in HRM (before=$bleed1kBefore, after=$bleed1kAfter)",
+            bleed1kAfter < bleed1kBefore * 0.55
+        )
+        assertTrue(
+            "Wiener suppressor must preserve 80 Hz bass untouched (before=$bass80Before, after=$bass80After)",
+            kotlin.math.abs(bass80After - bass80Before) < 0.02
+        )
+
+        // 4. RemixCopilotManifold100T auto-resets unused HPF/LPF to 0.0f when a stem is muted without active dual-deck bass clash
+        val app = RuntimeEnvironment.getApplication()
+        val testDir = File(app.filesDir, "dsp_banks_test_filter_reset").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val manifold = com.example.dsp.RemixCopilotManifold100T(testDir)
+        try {
+            assertTrue(manifold.ensureInitialized())
+            val deckAMutedVoc = com.example.model.DeckUiState(
+                deckId = MixerDeckId.DECK_A,
+                trackTitle = "Instrumental Bed",
+                isLoaded = true,
+                isPlaying = true,
+                detectedBpm = 124f,
+                vocalsMuted = true,
+                drumsGain = 1.0f,
+                harmonicsGain = 1.0f,
+                filterPosition = 0.28f // previously stuck HPF
+            )
+            val deckBNoDrums = com.example.model.DeckUiState(
+                deckId = MixerDeckId.DECK_B,
+                trackTitle = "Acapella Lead",
+                isLoaded = true,
+                isPlaying = true,
+                detectedBpm = 124f,
+                vocalsGain = 1.0f,
+                drumsMuted = true,
+                harmonicsGain = 0.9f
+            )
+            val plan = manifold.solveRemixPlan(
+                deckA = deckAMutedVoc,
+                deckB = deckBNoDrums,
+                crossfader = 0.0f,
+                changedDeck = MixerDeckId.DECK_A,
+                changedSlot = SongMixerBetaEngine.StemSlot.VOCALS
+            )
+            assertEquals(
+                "Muting VOC without dual-deck bass clash must reset Deck 1 filter cleanly to 0.0f (actual=${plan.deckATarget.filterPosition})",
+                0.0f,
+                plan.deckATarget.filterPosition,
+                1e-4f
+            )
+        } finally {
+            manifold.close()
+            testDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun remixMixCritic_scoresMixQuality_boundsWeights_persistsUnder8Kb_andResetsOnClose() {
+        val app = RuntimeEnvironment.getApplication()
+        val testDir = File(app.filesDir, "dsp_banks_test_critic").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val manifold = com.example.dsp.RemixCopilotManifold100T(testDir)
+        try {
+            assertTrue(manifold.ensureInitialized())
+            val critic = manifold.critic
+            val heavyClash = com.example.model.MixerAudioEarsTelemetry(
+                deckABassRms = 0.35f,
+                deckBBassRms = 0.34f,
+                deckAVocalRms = 0.28f,
+                deckBVocalRms = 0.27f,
+                masterBassRms = 0.42f,
+                masterVocalRms = 0.30f,
+                masterPeak = 0.99f,
+                bassClashScore = 0.92f,
+                vocalClashScore = 0.88f,
+                mudScore = 0.78f,
+                clipRiskScore = 0.95f,
+                updateCounter = 5L
+            )
+            val cleanAfter = com.example.model.MixerAudioEarsTelemetry(
+                deckABassRms = 0.28f,
+                deckBBassRms = 0.04f,
+                deckAVocalRms = 0.03f,
+                deckBVocalRms = 0.24f,
+                masterBassRms = 0.26f,
+                masterVocalRms = 0.22f,
+                masterPeak = 0.68f,
+                beatOnsetEnergy = 0.60f,
+                bassClashScore = 0.08f,
+                vocalClashScore = 0.09f,
+                mudScore = 0.14f,
+                clipRiskScore = 0.0f,
+                updateCounter = 12L
+            )
+
+            val qClean = critic.evaluateAndTrain(heavyClash, cleanAfter)
+            assertTrue("Clean post-adjustment mix must score high (measured=$qClean)", qClean in 0.65f..1.0f)
+
+            // Hammer critic with extreme clashes to verify strict weight clamping in [0.75f..1.30f]
+            repeat(50) {
+                val qBad = critic.evaluateAndTrain(cleanAfter, heavyClash)
+                assertTrue("Quality score must remain in 0..1 (measured=$qBad)", qBad in 0f..1f)
+            }
+            val bounds = com.example.dsp.RemixCopilotManifold100T.MIN_CRITIC_WEIGHT..com.example.dsp.RemixCopilotManifold100T.MAX_CRITIC_WEIGHT
+            assertTrue(critic.bassCarveWeight in bounds)
+            assertTrue(critic.vocalDuckWeight in bounds)
+            assertTrue(critic.midPocketWeight in bounds)
+            assertTrue(critic.hpfDepthWeight in bounds)
+            assertTrue(critic.lpfWarmthWeight in bounds)
+            assertTrue(critic.crossfadeSmoothWeight in bounds)
+            assertEquals(51, critic.trainingEpisodes)
+
+            assertTrue("Critic weights JSON must persist to disk", critic.saveToDisk())
+            val weightsFile = critic.weightsFile()
+            assertTrue("Persisted weights file must exist", weightsFile.exists())
+            assertTrue(
+                "Persisted weights file must stay strictly < 8 KB (actual=${weightsFile.length()} bytes)",
+                weightsFile.length() in 10L until 8_192L
+            )
+
+            val savedBassWeight = critic.bassCarveWeight
+            val savedHpfWeight = critic.hpfDepthWeight
+
+            // Close manifold -> RAM weights reset cleanly
+            manifold.close()
+            assertEquals(0, critic.trainingEpisodes)
+            assertEquals(1.0f, critic.bassCarveWeight, 1e-5f)
+            assertEquals(1.0f, critic.hpfDepthWeight, 1e-5f)
+
+            // Re-open -> persisted weights reload seamlessly
+            val reloaded = com.example.dsp.RemixCopilotManifold100T(testDir)
+            try {
+                assertTrue(reloaded.ensureInitialized())
+                assertEquals(51, reloaded.critic.trainingEpisodes)
+                assertEquals(savedBassWeight, reloaded.critic.bassCarveWeight, 1e-4f)
+                assertEquals(savedHpfWeight, reloaded.critic.hpfDepthWeight, 1e-4f)
+            } finally {
+                reloaded.close()
+            }
+        } finally {
+            manifold.close()
+            testDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun autonomousAiDj100T_triggersHotCuesAndLoops_stopsImmediatelyOnOff_andWipesRamOnExit() {
+        val app = RuntimeEnvironment.getApplication()
+        val vm = com.example.viewmodel.SongMixerBetaViewModel(app)
+        try {
+            vm.onMixerOpened()
+            val engine = vm.getEngineForTest()!!
+            waitUntil(timeoutMs = 5_000L) { vm.state.value.aiCopilot.isManifoldReady }
+
+            engine.loadTestPcm(MixerDeckId.DECK_A, synthSimpleToneStereo(90f, 12.0f, 0.50f), "Peak Anthem", bpm = 126f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, synthSimpleToneStereo(110f, 12.0f, 0.50f), "Club Drop", bpm = 128f)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+            engine.setPlayingForTest(MixerDeckId.DECK_B, true)
+
+            // Feed audio blocks so AudioEarsAnalyzer has live telemetry
+            val out = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+            repeat(12) { engine.mixBlockZeroAlloc(out) }
+
+            // 1. Turning AI DJ ON enables Master AI Access and populates smart C1-C4 cues on both decks
+            vm.setAiDjAutonomousEnabled(true)
+            assertTrue("AI DJ toggle must be ON", vm.state.value.aiCopilot.aiDjAutonomousEnabled)
+            assertTrue("Turning AI DJ ON must automatically enable Master AI Access", vm.state.value.aiCopilot.aiFullAccessEnabled)
+            assertTrue(
+                "Deck 1 smart hot cues C1-C4 must be populated",
+                vm.state.value.deckA.hotCuesMs.all { it != null }
+            )
+            assertTrue(
+                "Deck 2 smart hot cues C1-C4 must be populated",
+                vm.state.value.deckB.hotCuesMs.all { it != null }
+            )
+
+            // 2. Step through ticks 0..13 (buildup 4B -> 2B -> 1B loops, then C4 drop + 0% filter reset + critic training)
+            var saw4BeatLoop = false
+            var saw2BeatLoop = false
+            var saw1BeatLoop = false
+            var sawDropReset = false
+            for (step in 0..13) {
+                repeat(4) { engine.mixBlockZeroAlloc(out) }
+                vm.stepAutonomousAiDjTick(forceCriticEval = (step >= 2))
+                val s = vm.state.value
+                assertTrue("AI Thinking readout must stay live", s.aiCopilot.aiThinkingLine.isNotBlank())
+                if (s.deckA.activeLoopBeats == 4 || s.deckB.activeLoopBeats == 4) saw4BeatLoop = true
+                if (s.deckA.activeLoopBeats == 2 || s.deckB.activeLoopBeats == 2) saw2BeatLoop = true
+                if (s.deckA.activeLoopBeats == 1 || s.deckB.activeLoopBeats == 1) saw1BeatLoop = true
+                if (step == 12 &&
+                    s.deckA.activeLoopBeats == null &&
+                    s.deckB.activeLoopBeats == null &&
+                    kotlin.math.abs(s.deckA.filterPosition) < 1e-4f &&
+                    kotlin.math.abs(s.deckB.filterPosition) < 1e-4f
+                ) {
+                    sawDropReset = true
+                }
+            }
+            assertTrue("Autonomous AI DJ must engage 4B loop during buildup", saw4BeatLoop)
+            assertTrue("Autonomous AI DJ must tighten to 2B loop during buildup", saw2BeatLoop)
+            assertTrue("Autonomous AI DJ must tighten to 1B loop roll before drop", saw1BeatLoop)
+            assertTrue("Autonomous AI DJ must disengage loops and reset HPF/LPF to 0.0f on drop", sawDropReset)
+            assertTrue(
+                "On-device RemixMixCritic must train and increment episodes during autonomous session (actual=${vm.state.value.aiCopilot.trainingEpisodes})",
+                vm.state.value.aiCopilot.trainingEpisodes > 0
+            )
+
+            // 3. Turning AI DJ OFF immediately stops touching controls
+            vm.setAiDjAutonomousEnabled(false)
+            assertFalse(vm.state.value.aiCopilot.aiDjAutonomousEnabled)
+            val snapAfterOff = vm.state.value
+            vm.stepAutonomousAiDjTick(forceCriticEval = true)
+            val snapAfterTick = vm.state.value
+            assertEquals(snapAfterOff.crossfader, snapAfterTick.crossfader, 1e-5f)
+            assertEquals(snapAfterOff.deckA.eqLowGain, snapAfterTick.deckA.eqLowGain, 1e-5f)
+            assertEquals(snapAfterOff.deckB.eqLowGain, snapAfterTick.deckB.eqLowGain, 1e-5f)
+            assertEquals(snapAfterOff.deckA.filterPosition, snapAfterTick.deckA.filterPosition, 1e-5f)
+            assertEquals(snapAfterOff.deckB.activeLoopBeats, snapAfterTick.deckB.activeLoopBeats)
+
+            // 4. Turning Master AI Access OFF also immediately turns AI DJ OFF
+            vm.setAiDjAutonomousEnabled(true)
+            assertTrue(vm.state.value.aiCopilot.aiDjAutonomousEnabled)
+            vm.setAiFullAccessEnabled(false)
+            assertFalse("Turning Master AI Access OFF must immediately turn AI DJ OFF", vm.state.value.aiCopilot.aiDjAutonomousEnabled)
+
+            // 5. Full RAM wipe on exit resets AI DJ, manifold, ears, critic RAM state, and thinking line
+            vm.exitAndEraseAllRam()
+            assertFalse(vm.state.value.aiCopilot.aiDjAutonomousEnabled)
+            assertFalse(vm.state.value.aiCopilot.aiFullAccessEnabled)
+            assertEquals(null, vm.getRemixCopilotManifoldForTest())
+            assertEquals(0L, vm.state.value.aiCopilot.earsTelemetry.updateCounter)
+            assertEquals(0, vm.state.value.aiCopilot.trainingEpisodes)
+            assertEquals("", vm.state.value.aiCopilot.aiThinkingLine)
+        } finally {
+            vm.exitAndEraseAllRam()
+        }
+    }
+
     private fun waitUntil(timeoutMs: Long, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {

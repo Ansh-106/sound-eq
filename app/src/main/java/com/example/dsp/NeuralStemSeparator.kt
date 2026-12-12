@@ -1133,6 +1133,14 @@ class NeuralStemSeparator(private val context: Context) {
                                             }
                                         }
 
+                                        // Gentle vocal-band (250 Hz - 4.5 kHz) Wiener soft-mask refinement:
+                                        // suppresses residual lead vocal bleed out of `inst = mix - voc`
+                                        // when vocals dominate the bin, while keeping full natural bandwidth.
+                                        if (k in VOCAL_WIENER_MIN_BIN..VOCAL_WIENER_MAX_BIN) {
+                                            mL = refineVocalBandWienerMask(mL)
+                                            mR = refineVocalBandWienerMask(mR)
+                                        }
+
                                         if (k >= anchorStart) {
                                             anchorL += mL
                                             anchorR += mR
@@ -1394,6 +1402,10 @@ class NeuralStemSeparator(private val context: Context) {
                                                 }
                                             }
                                         }
+                                        if (k in VOCAL_WIENER_MIN_BIN..VOCAL_WIENER_MAX_BIN) {
+                                            mL = refineVocalBandWienerMask(mL)
+                                            mR = refineVocalBandWienerMask(mR)
+                                        }
                                         val iLRe = rawLRe * (1.0f - mL)
                                         val iLIm = rawLIm * (1.0f - mL)
                                         val iRRe = rawRRe * (1.0f - mR)
@@ -1627,6 +1639,10 @@ class NeuralStemSeparator(private val context: Context) {
                                                     if (mVocR < 0.58f) mVocR *= gate
                                                 }
                                             }
+                                        }
+                                        if (k in VOCAL_WIENER_MIN_BIN..VOCAL_WIENER_MAX_BIN) {
+                                            mVocL = refineVocalBandWienerMask(mVocL)
+                                            mVocR = refineVocalBandWienerMask(mVocR)
                                         }
                                         if (k >= anchorStart) {
                                             anchorL += mVocL
@@ -2696,11 +2712,15 @@ class NeuralStemSeparator(private val context: Context) {
     }
 
     /**
-     * Fast vectorized Linkwitz-Riley 4th-order (`160 Hz`) crossover + transient envelope splitter
+     * Phase-coherent Linkwitz-Riley 4th-order (`160 Hz`) crossover + transient envelope splitter
      * for the vocal-free instrumental signal (`inst = mix - vocals`).
      *
-     * Routes `< 160 Hz` sub/kick energy + sharp broadband percussive transients to `DRM` and the
-     * complementary residual cleanly to `HRM` so `drm + hrm = inst` with >90% speedup over STFT.
+     * - In [splitChunk]: uses zero-phase forward-backward 2nd-order Butterworth (`filtfilt`), which is
+     *   mathematically an exact zero-phase 4th-order Linkwitz-Riley crossover (`|H_LP| + |H_HP| = 1.0`,
+     *   0.00 dB flat magnitude with zero `+3.5 dB` resonant bandpass peak AND exact sample-level
+     *   reconstruction `drm + hrm == inst`).
+     * - In [processFrame]: uses true complementary causal LR4 (`lpStage2(lpStage1)` + `hpStage2(hpStage1)`),
+     *   whose all-pass sum `LP4 + HP4` has flat unity magnitude (`0.00 dB` ripple) at every frequency.
      */
     internal class InstrumentalSplitter(private val sampleRate: Int = SongMixerBetaEngine.OUTPUT_SAMPLE_RATE) {
         private val lpStage1 = SongMixerBetaEngine.StereoBiquad().apply {
@@ -2708,6 +2728,12 @@ class NeuralStemSeparator(private val context: Context) {
         }
         private val lpStage2 = SongMixerBetaEngine.StereoBiquad().apply {
             setLowPass(160f, 0.70710678f, sampleRate)
+        }
+        private val hpStage1 = SongMixerBetaEngine.StereoBiquad().apply {
+            setHighPass(160f, 0.70710678f, sampleRate)
+        }
+        private val hpStage2 = SongMixerBetaEngine.StereoBiquad().apply {
+            setHighPass(160f, 0.70710678f, sampleRate)
         }
         private val transientHp = SongMixerBetaEngine.StereoBiquad().apply {
             setHighPass(1200f, 0.70710678f, sampleRate)
@@ -2735,6 +2761,8 @@ class NeuralStemSeparator(private val context: Context) {
         fun reset() {
             lpStage1.resetState()
             lpStage2.resetState()
+            hpStage1.resetState()
+            hpStage2.resetState()
             transientHp.resetState()
             fastEnv = 0f
             slowEnv = 0f
@@ -2746,7 +2774,8 @@ class NeuralStemSeparator(private val context: Context) {
         }
 
         /**
-         * Zero-allocation single-frame streaming split for fused disk serialization (0 MB intermediate buffers).
+         * Zero-allocation single-frame streaming split using true complementary causal Linkwitz-Riley
+         * 4th-order low-pass + high-pass (`|LP4 + HP4| == 1.0`, 0 dB ripple, zero resonant peak).
          */
         fun processFrame(instL: Float, instR: Float) {
             val xL = sanitizeFinite(instL)
@@ -2754,11 +2783,11 @@ class NeuralStemSeparator(private val context: Context) {
 
             val lowL = lpStage2.processLeft(lpStage1.processLeft(xL))
             val lowR = lpStage2.processRight(lpStage1.processRight(xR))
-            val restL = xL - lowL
-            val restR = xR - lowR
+            val highL = hpStage2.processLeft(hpStage1.processLeft(xL))
+            val highR = hpStage2.processRight(hpStage1.processRight(xR))
 
-            val hpL = transientHp.processLeft(restL)
-            val hpR = transientHp.processRight(restR)
+            val hpL = transientHp.processLeft(highL)
+            val hpR = transientHp.processRight(highR)
             val energy = 0.5f * (abs(hpL) + abs(hpR))
 
             val fCoeff = if (energy > fastEnv) fastAttack else fastRelease
@@ -2773,17 +2802,21 @@ class NeuralStemSeparator(private val context: Context) {
             val gCoeff = if (targetGate > transGate) gateAttack else gateRelease
             transGate += (targetGate - transGate) * gCoeff
 
-            val dL = (lowL + restL * transGate).coerceIn(-1.2f, 1.2f)
-            val dR = (lowR + restR * transGate).coerceIn(-1.2f, 1.2f)
+            val dL = (lowL + highL * transGate).coerceIn(-1.5f, 1.5f)
+            val dR = (lowR + highR * transGate).coerceIn(-1.5f, 1.5f)
+            val hL = (highL * (1.0f - transGate)).coerceIn(-1.5f, 1.5f)
+            val hR = (highR * (1.0f - transGate)).coerceIn(-1.5f, 1.5f)
             lastDrmL = dL
             lastDrmR = dR
-            lastHrmL = (xL - dL).coerceIn(-1.5f, 1.5f)
-            lastHrmR = (xR - dR).coerceIn(-1.5f, 1.5f)
+            lastHrmL = hL
+            lastHrmR = hR
         }
 
         /**
          * Splits [instL]/[instR] (vocal-free instrumental) into [outDrmL]/[outDrmR] and [outHrmL]/[outHrmR]
-         * using 4th-order Linkwitz-Riley lowpass + fast/slow transient gating with exact energy conservation.
+         * using exact zero-phase forward-backward 4th-order Linkwitz-Riley (`160 Hz`) crossover +
+         * transient gating: flat `0.00 dB` magnitude response (zero resonant peak), exact `drm + hrm == inst`
+         * reconstruction, and safe in-place reuse when `outHrmL === instL`.
          */
         fun splitChunk(
             instL: FloatArray,
@@ -2798,13 +2831,64 @@ class NeuralStemSeparator(private val context: Context) {
             reset()
             val start = offset.coerceIn(0, instL.size)
             val end = (start + frameCount).coerceIn(start, instL.size)
+            if (start >= end) return
+
+            // Pass 1 (Forward 2nd-order Butterworth 160 Hz) -> stored temporarily in outDrmL/R
             var i = start
             while (i < end) {
-                processFrame(instL[i], instR[i])
-                outDrmL[i] = lastDrmL
-                outDrmR[i] = lastDrmR
-                outHrmL[i] = lastHrmL
-                outHrmR[i] = lastHrmR
+                outDrmL[i] = lpStage1.processLeft(sanitizeFinite(instL[i]))
+                outDrmR[i] = lpStage1.processRight(sanitizeFinite(instR[i]))
+                i++
+            }
+
+            // Pass 2 (Backward 2nd-order Butterworth 160 Hz) -> exact zero-phase LR4 low-pass in outDrmL/R
+            lpStage2.resetState()
+            i = end - 1
+            while (i >= start) {
+                outDrmL[i] = lpStage2.processLeft(outDrmL[i])
+                outDrmR[i] = lpStage2.processRight(outDrmR[i])
+                i--
+            }
+
+            // Pass 3 (Complementary zero-phase LR4 high = inst - low + transient drum routing)
+            // Safe even when outHrmL === instL because instL[i] is read before outHrmL[i] is written.
+            i = start
+            while (i < end) {
+                val xL = sanitizeFinite(instL[i])
+                val xR = sanitizeFinite(instR[i])
+                val lowL = sanitizeFinite(outDrmL[i])
+                val lowR = sanitizeFinite(outDrmR[i])
+                val highL = xL - lowL
+                val highR = xR - lowR
+
+                val hpL = transientHp.processLeft(highL)
+                val hpR = transientHp.processRight(highR)
+                val energy = 0.5f * (abs(hpL) + abs(hpR))
+
+                val fCoeff = if (energy > fastEnv) fastAttack else fastRelease
+                fastEnv += (energy - fastEnv) * fCoeff
+                slowEnv += (energy - slowEnv) * slowAlpha
+
+                val targetGate = if (fastEnv > slowEnv * 1.40f && fastEnv > 0.012f) {
+                    ((fastEnv / (slowEnv + 1e-5f) - 1.25f) * 0.90f).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+                val gCoeff = if (targetGate > transGate) gateAttack else gateRelease
+                transGate += (targetGate - transGate) * gCoeff
+
+                val dL = (lowL + highL * transGate).coerceIn(-1.5f, 1.5f)
+                val dR = (lowR + highR * transGate).coerceIn(-1.5f, 1.5f)
+                val hL = (xL - dL).coerceIn(-1.5f, 1.5f)
+                val hR = (xR - dR).coerceIn(-1.5f, 1.5f)
+                outDrmL[i] = dL
+                outDrmR[i] = dR
+                outHrmL[i] = hL
+                outHrmR[i] = hR
+                lastDrmL = dL
+                lastDrmR = dR
+                lastHrmL = hL
+                lastHrmR = hR
                 i++
             }
         }
@@ -2838,8 +2922,11 @@ class NeuralStemSeparator(private val context: Context) {
         const val SPLEETER_CHUNK_SAMPLES = SPLEETER_DIM_T * SPLEETER_HOP_SIZE // 524,288
         const val SPLEETER_STEP_SAMPLES = SPLEETER_CHUNK_SAMPLES - 2 * SPLEETER_MARGIN_SAMPLES // 516,096 (~10.75s)
 
-        // Leak-proof vocal sub-bass cut (0..105 Hz) & 2D STFT HPSS geometry
+        // Leak-proof vocal sub-bass cut (0..105 Hz), vocal-band Wiener bleed suppressor (250 Hz..4.5 kHz)
+        // & 2D STFT HPSS geometry
         private const val VOCAL_LOW_CUT_BINS = 10 // 0..105 Hz at 11.72 Hz/bin
+        internal const val VOCAL_WIENER_MIN_BIN = 21  // ~246 Hz at 48 kHz / 4096 FFT
+        internal const val VOCAL_WIENER_MAX_BIN = 384 // ~4.50 kHz at 48 kHz / 4096 FFT
         private const val HPSS_H_RADIUS = 4
         private const val HPSS_H_WINDOW = 2 * HPSS_H_RADIUS + 1 // 9 frames (~192 ms)
         private const val HPSS_FULL_RES_BINS = 512              // 0..6 kHz at 1:1 (11.72 Hz/bin)
@@ -2875,6 +2962,74 @@ class NeuralStemSeparator(private val context: Context) {
         private const val INV_SHORT_MAX = 1.0f / 32768.0f
 
         private fun sanitizeFinite(v: Float): Float = if (v.isFinite()) v else 0f
+
+        /**
+         * Gentle vocal-band (`250 Hz – 4.5 kHz`) Wiener soft-mask bleed suppressor:
+         * computes `w = |voc|^2 / (|voc|^2 + |inst|^2 + eps)` and smoothly blends vocal-dominant bins
+         * (`m > 0.50`) upward so residual lead vocals do not leak into `inst` / `HRM` when `VOC` is muted,
+         * while keeping non-vocal frequencies (`m <= 0.50`) completely untouched (zero comb-filtering).
+         */
+        internal fun refineVocalBandWienerMask(rawMask: Float): Float {
+            val m = sanitizeFinite(rawMask).coerceIn(0f, 1f)
+            if (m <= 0.50f) return m
+            val v2 = m * m
+            val i2 = (1.0f - m) * (1.0f - m)
+            val wiener = v2 / (v2 + i2 + 1e-12f)
+            return (m + (wiener - m) * 0.55f).coerceIn(0f, 1f)
+        }
+
+        /**
+         * Time-domain vocal-band (`250 Hz – 4.5 kHz`) gentle Wiener bleed suppressor on `inst = mix - voc`.
+         * Attenuates ONLY residual vocal-band energy in [instL]/[instR] where `|voc|^2 / (|voc|^2 + |inst|^2 + eps)`
+         * is high, preserving `< 250 Hz` bass and `> 4.5 kHz` air with zero NaN or ringing.
+         */
+        internal fun suppressVocalBleedInInstrumentalBand(
+            vocL: FloatArray,
+            vocR: FloatArray,
+            instL: FloatArray,
+            instR: FloatArray,
+            count: Int,
+            sampleRate: Int = SongMixerBetaEngine.OUTPUT_SAMPLE_RATE
+        ) {
+            val n = min(count, min(vocL.size, instL.size)).coerceAtLeast(0)
+            if (n == 0) return
+            val vocHp1 = SongMixerBetaEngine.StereoBiquad().apply { setHighPass(250f, 0.70710678f, sampleRate) }
+            val vocHp2 = SongMixerBetaEngine.StereoBiquad().apply { setHighPass(250f, 0.70710678f, sampleRate) }
+            val vocLp = SongMixerBetaEngine.StereoBiquad().apply { setLowPass(4500f, 0.70710678f, sampleRate) }
+            val instHp1 = SongMixerBetaEngine.StereoBiquad().apply { setHighPass(250f, 0.70710678f, sampleRate) }
+            val instHp2 = SongMixerBetaEngine.StereoBiquad().apply { setHighPass(250f, 0.70710678f, sampleRate) }
+            val instLp = SongMixerBetaEngine.StereoBiquad().apply { setLowPass(4500f, 0.70710678f, sampleRate) }
+            val envAlpha = (1.0 - exp(-1.0 / (0.012 * sampleRate.coerceAtLeast(8000)))).toFloat()
+            var vocBandE = 0f
+            var instBandE = 0f
+            var i = 0
+            while (i < n) {
+                val vL = sanitizeFinite(vocL[i])
+                val vR = sanitizeFinite(vocR[i])
+                val xL = sanitizeFinite(instL[i])
+                val xR = sanitizeFinite(instR[i])
+
+                val vbL = vocLp.processLeft(vocHp2.processLeft(vocHp1.processLeft(vL)))
+                val vbR = vocLp.processRight(vocHp2.processRight(vocHp1.processRight(vR)))
+                val ibL = instLp.processLeft(instHp2.processLeft(instHp1.processLeft(xL)))
+                val ibR = instLp.processRight(instHp2.processRight(instHp1.processRight(xR)))
+
+                val vSq = 0.5f * (vbL * vbL + vbR * vbR)
+                val iSq = 0.5f * (ibL * ibL + ibR * ibR)
+                vocBandE += (vSq - vocBandE) * envAlpha
+                instBandE += (iSq - instBandE) * envAlpha
+
+                val bleedFrac = vocBandE / (vocBandE + instBandE + 1e-8f)
+                val suppress = if (bleedFrac > 0.35f) {
+                    ((bleedFrac - 0.35f) / 0.65f).coerceIn(0f, 1f) * 0.72f
+                } else {
+                    0f
+                }
+                instL[i] = sanitizeFinite(xL - ibL * suppress).coerceIn(-1.5f, 1.5f)
+                instR[i] = sanitizeFinite(xR - ibR * suppress).coerceIn(-1.5f, 1.5f)
+                i++
+            }
+        }
 
         /**
          * 3-frame temporal vocal mask refinement:

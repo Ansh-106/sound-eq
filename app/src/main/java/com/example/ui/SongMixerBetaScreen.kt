@@ -154,6 +154,7 @@ fun SongMixerBetaScreen(
     onTogglePreviewYouTubeTrack: ((YouTubeAudioTrack) -> Unit)? = null,
     onToggleYouTubePreviewPlayPause: (() -> Unit)? = null,
     onToggleAiFullAccess: ((Boolean) -> Unit)? = null,
+    onToggleAiDj: ((Boolean) -> Unit)? = null,
     onSetCopilotExpanded: ((Boolean) -> Unit)? = null,
     onToggleCopilotChat: (() -> Unit)? = null,
     onApplyCopilotQuickAction: ((RemixQuickAction) -> Unit)? = null,
@@ -343,6 +344,14 @@ fun SongMixerBetaScreen(
                     SongMixerBetaViewModel.activeInstance?.toggleCopilotFloatingBoxExpanded()
                 }
             }
+            val handleToggleAiDj: (Boolean) -> Unit = { enabled ->
+                val djCb = onToggleAiDj
+                if (djCb != null) {
+                    djCb(enabled)
+                } else {
+                    SongMixerBetaViewModel.activeInstance?.setAiDjAutonomousEnabled(enabled)
+                }
+            }
             SlimConsoleTopStrip(
                 state = staticState,
                 isCompactWidth = isCompactWidth,
@@ -351,6 +360,7 @@ fun SongMixerBetaScreen(
                 onToggleNeuralStems = handleToggleNeuralStems,
                 onClearNeuralAiModel = onClearNeuralAiModel,
                 onToggleCopilot = handleToggleCopilot,
+                onToggleAiDj = { handleToggleAiDj(!latestState.aiCopilot.aiDjAutonomousEnabled) },
                 onOpenYouTubeSearch = handleOpenYouTubeOverlay,
                 onBackToStudio = onBackToStudio
             )
@@ -480,10 +490,15 @@ fun SongMixerBetaScreen(
             }
         }
 
-        // Draggable, Collapsible Matte 100T AI Remix Copilot Overlay
+        // Full-Screen Free-Draggable, Collapsible Matte 100T AI Remix Copilot Overlay
+        // Sits inside the top-most full-screen Box above all decks & padding so it drags freely
+        // anywhere on screen and never clips off bottom/edges.
         if (staticState.mode == HybridMixerMode.DUAL_DECK) {
             val handleMasterAccess: (Boolean) -> Unit = onToggleAiFullAccess ?: { enabled ->
                 SongMixerBetaViewModel.activeInstance?.setAiFullAccessEnabled(enabled)
+            }
+            val handleAiDj: (Boolean) -> Unit = onToggleAiDj ?: { enabled ->
+                SongMixerBetaViewModel.activeInstance?.setAiDjAutonomousEnabled(enabled)
             }
             val handleSetExpanded: (Boolean) -> Unit = onSetCopilotExpanded ?: { expanded ->
                 SongMixerBetaViewModel.activeInstance?.setCopilotFloatingBoxExpanded(expanded)
@@ -501,20 +516,23 @@ fun SongMixerBetaScreen(
                 SongMixerBetaViewModel.activeInstance?.sendCopilotChatMessage(prompt)
             }
 
-            MixerAiCopilotOverlay(
-                copilotState = staticState.aiCopilot,
-                maxContainerWidth = maxWidth,
-                maxContainerHeight = maxHeight,
-                onToggleMasterAiAccess = handleMasterAccess,
-                onSetExpanded = handleSetExpanded,
-                onToggleChatOpen = handleToggleChat,
-                onApplyQuickAction = handleApplyQuick,
-                onApplyPlan = handleApplyPlan,
-                onSendChatMessage = handleSendChat,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 46.dp, end = 8.dp)
-            )
+            val screenMaxWidth = maxWidth
+            val screenMaxHeight = maxHeight
+            Box(modifier = Modifier.fillMaxSize()) {
+                MixerAiCopilotOverlay(
+                    copilotState = staticState.aiCopilot,
+                    maxContainerWidth = screenMaxWidth,
+                    maxContainerHeight = screenMaxHeight,
+                    onToggleMasterAiAccess = handleMasterAccess,
+                    onToggleAiDj = handleAiDj,
+                    onSetExpanded = handleSetExpanded,
+                    onToggleChatOpen = handleToggleChat,
+                    onApplyQuickAction = handleApplyQuick,
+                    onApplyPlan = handleApplyPlan,
+                    onSendChatMessage = handleSendChat,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
     }
 
@@ -578,6 +596,7 @@ private fun SlimConsoleTopStrip(
     onToggleNeuralStems: () -> Unit,
     onClearNeuralAiModel: () -> Unit,
     onToggleCopilot: () -> Unit,
+    onToggleAiDj: () -> Unit,
     onOpenYouTubeSearch: () -> Unit,
     onBackToStudio: () -> Unit
 ) {
@@ -721,6 +740,34 @@ private fun SlimConsoleTopStrip(
                             fontWeight = FontWeight.Bold
                         ),
                         color = if (copilotExpanded || copilotAccessOn) copilotAccent else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1
+                    )
+                }
+            }
+            // Dedicated Autonomous 100T AI DJ toggle chip in top bar
+            val aiDjOn = state.aiCopilot.aiDjAutonomousEnabled
+            Surface(
+                color = if (aiDjOn) studioColors.bypassAmber.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(0.8.dp, if (aiDjOn) studioColors.bypassAmber else studioColors.cardBorder),
+                modifier = Modifier
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onToggleAiDj)
+                    .testTag("ai_dj_top_toggle")
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (aiDjOn) "AI DJ ON" else "AI DJ",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = if (aiDjOn) studioColors.bypassAmber else MaterialTheme.colorScheme.onSurface,
                         maxLines = 1
                     )
                 }

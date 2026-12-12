@@ -30,11 +30,14 @@ import com.example.model.LiveStemFocus
 import com.example.model.MediaTrackInfo
 import com.example.model.MixerAiChatMessage
 import com.example.model.MixerAiCopilotState
+import com.example.model.MixerAudioEarsTelemetry
 import com.example.model.MixerDeckId
 import com.example.model.RemixQuickAction
 import com.example.model.RemixSuggestionPlan
 import com.example.model.SongMixerBetaState
 import com.example.model.YouTubeSearchTab
+import java.util.Locale
+import kotlin.math.abs
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
@@ -104,6 +107,10 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     @Volatile private var remixCopilotManifold: RemixCopilotManifold100T? = null
     @Volatile private var aiCopilotState: MixerAiCopilotState = MixerAiCopilotState()
     private var aiChatMsgCounter: Int = 0
+    @Volatile private var aiDjTickCounter: Int = 0
+    @Volatile private var aiDjLeadDeck: MixerDeckId = MixerDeckId.DECK_A
+    @Volatile private var pendingCriticBeforeEars: MixerAudioEarsTelemetry? = null
+    @Volatile private var pendingCriticDueAtMs: Long = 0L
 
     private val _state = MutableStateFlow(SongMixerBetaState())
     val state: StateFlow<SongMixerBetaState> = _state.asStateFlow()
@@ -124,6 +131,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     private var modelDownloadJob: Job? = null
     private var prewarmJob: Job? = null
     private var copilotInitJob: Job? = null
+    private var aiDjLoopJob: Job? = null
 
     private val audioManager: AudioManager? by lazy {
         application.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -265,6 +273,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                         aiCopilotState = aiCopilotState.copy(
                             isManifoldReady = ready,
                             manifoldMappedBytes = manifold.mappedBytes,
+                            trainingEpisodes = manifold.critic.trainingEpisodes,
+                            lastMixQualityScore = manifold.critic.lastQualityScore,
                             activeSuggestion = aiCopilotState.activeSuggestion ?: initialPlan
                         )
                         syncSnapshot()
@@ -1558,14 +1568,327 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 )
             } else {
                 activeEngine.setStatusMessage("AI Access OFF — suggestions only (manual control)")
-                aiCopilotState = aiCopilotState.copy(activeSuggestion = plan)
+                aiCopilotState = aiCopilotState.copy(
+                    aiDjAutonomousEnabled = false,
+                    aiThinkingLine = "",
+                    activeSuggestion = plan
+                )
             }
+        }
+        if (!enabled) {
+            stopAutonomousAiDjLoopInternal()
+            aiCopilotState = aiCopilotState.copy(
+                aiFullAccessEnabled = false,
+                aiDjAutonomousEnabled = false,
+                aiThinkingLine = ""
+            )
         }
         syncSnapshot()
     }
 
     fun toggleAiFullAccessEnabled() {
         setAiFullAccessEnabled(!aiCopilotState.aiFullAccessEnabled)
+    }
+
+    /**
+     * Dedicated Autonomous 100T AI DJ toggle:
+     * - Turning ON requires/enables Master `AI Access: ON`, populates smart musical `C1`–`C4` cues
+     *   if empty, and starts a ~4 Hz beat-aware autonomous loop combining the 100T Remix Manifold,
+     *   real-time Audio Ears telemetry, `RemixMixCritic` self-training, `C1`–`C4` hot cues, and
+     *   `1B`–`8B` beat loops.
+     * - Turning OFF (or turning `AI Access` OFF) immediately stops touching all mixer controls.
+     */
+    fun setAiDjAutonomousEnabled(enabled: Boolean) {
+        if (isExitingAndWiping) return
+        if (!enabled) {
+            stopAutonomousAiDjLoopInternal()
+            aiCopilotState = aiCopilotState.copy(
+                aiDjAutonomousEnabled = false,
+                aiThinkingLine = ""
+            )
+            engine?.setStatusMessage("Autonomous AI DJ stopped — manual control")
+            syncSnapshot()
+            return
+        }
+        val activeEngine = engine
+        if (activeEngine != null) {
+            if (activeEngine.snapshotState().deckA.isLoaded) {
+                activeEngine.populateSmartHotCuesIfEmpty(MixerDeckId.DECK_A)
+            }
+            if (activeEngine.snapshotState().deckB.isLoaded) {
+                activeEngine.populateSmartHotCuesIfEmpty(MixerDeckId.DECK_B)
+            }
+            val snap = activeEngine.snapshotState()
+            aiDjLeadDeck = if (snap.crossfader > 0.15f && snap.deckB.isLoaded) {
+                MixerDeckId.DECK_B
+            } else {
+                MixerDeckId.DECK_A
+            }
+            activeEngine.setStatusMessage("100T AI DJ Autonomous ON — listening via Audio Ears")
+        }
+        aiDjTickCounter = 0
+        pendingCriticBeforeEars = null
+        pendingCriticDueAtMs = 0L
+        aiCopilotState = aiCopilotState.copy(
+            aiFullAccessEnabled = true,
+            aiDjAutonomousEnabled = true,
+            aiThinkingLine = "AI DJ Active • Listening via Audio Ears & mapping C1–C4 cues..."
+        )
+        syncSnapshot()
+
+        if (aiDjLoopJob?.isActive != true) {
+            aiDjLoopJob = viewModelScope.launch {
+                while (isActive &&
+                    !isExitingAndWiping &&
+                    aiCopilotState.aiDjAutonomousEnabled &&
+                    aiCopilotState.aiFullAccessEnabled
+                ) {
+                    stepAutonomousAiDjTick(forceCriticEval = false)
+                    delay(AI_DJ_TICK_INTERVAL_MS)
+                }
+            }
+        }
+    }
+
+    fun toggleAiDjAutonomousEnabled() {
+        setAiDjAutonomousEnabled(!aiCopilotState.aiDjAutonomousEnabled)
+    }
+
+    private fun stopAutonomousAiDjLoopInternal() {
+        aiDjLoopJob?.cancel()
+        aiDjLoopJob = null
+        pendingCriticBeforeEars = null
+        pendingCriticDueAtMs = 0L
+    }
+
+    /**
+     * Executes one beat-aware autonomous 100T AI DJ thinking cycle (~4 Hz).
+     * Also callable directly in unit tests for deterministic verification without sleeps.
+     */
+    internal fun stepAutonomousAiDjTick(forceCriticEval: Boolean = false) {
+        if (isExitingAndWiping) return
+        if (!aiCopilotState.aiDjAutonomousEnabled || !aiCopilotState.aiFullAccessEnabled) return
+        val activeEngine = engine ?: return
+        val manifold = remixCopilotManifold ?: return
+
+        val snap = activeEngine.snapshotState()
+        val ears = activeEngine.snapshotAudioEarsTelemetry()
+        val nowMs = System.currentTimeMillis()
+
+        // 1. Self-training RemixMixCritic evaluation 1-2s after previous AI mix action
+        val beforeEars = pendingCriticBeforeEars
+        if (beforeEars != null && (forceCriticEval || nowMs >= pendingCriticDueAtMs)) {
+            manifold.critic.evaluateAndTrain(beforeEars, ears)
+            pendingCriticBeforeEars = null
+            viewModelScope.launch(Dispatchers.IO) {
+                manifold.critic.saveToDisk()
+            }
+        }
+
+        // 2. Auto-populate musical C1-C4 hot cues if any loaded deck has empty cue slots
+        if (snap.deckA.isLoaded && snap.deckA.hotCuesMs.any { it == null }) {
+            activeEngine.populateSmartHotCuesIfEmpty(MixerDeckId.DECK_A)
+        }
+        if (snap.deckB.isLoaded && snap.deckB.hotCuesMs.any { it == null }) {
+            activeEngine.populateSmartHotCuesIfEmpty(MixerDeckId.DECK_B)
+        }
+
+        val leadDeck = aiDjLeadDeck
+        val incomingDeck = leadDeck.opposite()
+        val bothLoaded = snap.deckA.isLoaded && snap.deckB.isLoaded
+
+        // 3. Beat-sync tempo if loaded decks diverge
+        if (bothLoaded && abs(snap.deckA.effectiveBpm - snap.deckB.effectiveBpm) >= 1.2f) {
+            activeEngine.syncDeckBpm(incomingDeck)
+        }
+
+        // 4. Solve live 100T plan informed by real-time Audio Ears & learned critic weights
+        val plan = manifold.solveRemixPlan(
+            deckA = snap.deckA,
+            deckB = snap.deckB,
+            crossfader = snap.crossfader,
+            ears = ears
+        )
+
+        val tick = aiDjTickCounter++
+        val phase = tick % 16
+        var thinkingLine: String
+        var didMutateMix = false
+
+        when {
+            phase == 4 && (snap.deckA.isLoaded || snap.deckB.isLoaded) -> {
+                // Engage 4B instrumental loop on lead deck to layer vocals/harmonics smoothly
+                activeEngine.setAutoLoopBeats(leadDeck, 4)
+                activeEngine.applyDeckEqAndFilter(
+                    deck = leadDeck,
+                    eqLowGain = 1.0f,
+                    eqMidGain = 1.0f,
+                    eqHighGain = 1.0f,
+                    filterPosition = 0.0f
+                )
+                if (ears.bassClashScore >= 0.45f && bothLoaded) {
+                    val targetLow = (0.58f * manifold.critic.bassCarveWeight).coerceIn(0.38f, 0.68f)
+                    val targetHpf = (0.20f * manifold.critic.hpfDepthWeight).coerceIn(0.14f, 0.34f)
+                    activeEngine.applyDeckEqAndFilter(
+                        deck = incomingDeck,
+                        eqLowGain = targetLow,
+                        eqMidGain = if (incomingDeck == MixerDeckId.DECK_A) plan.deckATarget.eqMidGain else plan.deckBTarget.eqMidGain,
+                        eqHighGain = if (incomingDeck == MixerDeckId.DECK_A) plan.deckATarget.eqHighGain else plan.deckBTarget.eqHighGain,
+                        filterPosition = targetHpf
+                    )
+                }
+                thinkingLine = "Phrase loop • D${leadDeck.shortLabel} 4B Loop ON → Prepping D${incomingDeck.shortLabel} C2/C4"
+                didMutateMix = true
+            }
+
+            phase == 8 && (snap.deckA.isLoaded || snap.deckB.isLoaded) -> {
+                // Tension buildup roll: 4B -> 2B + rising HPF sweep on outgoing lead deck
+                val sweepHpf = (0.20f * manifold.critic.hpfDepthWeight).coerceIn(0.14f, 0.30f)
+                activeEngine.setAutoLoopBeats(leadDeck, 2)
+                activeEngine.applyDeckEqAndFilter(
+                    deck = leadDeck,
+                    eqLowGain = 0.78f,
+                    eqMidGain = 1.02f,
+                    eqHighGain = 1.05f,
+                    filterPosition = sweepHpf
+                )
+                thinkingLine = "Tension buildup • D${leadDeck.shortLabel} 2B Loop + HPF +${(sweepHpf * 100f).toInt()}% → Cueing D${incomingDeck.shortLabel} C4"
+                didMutateMix = true
+            }
+
+            phase == 10 && (snap.deckA.isLoaded || snap.deckB.isLoaded) -> {
+                // Tight 1B roll right before drop
+                val peakHpf = (0.30f * manifold.critic.hpfDepthWeight).coerceIn(0.22f, 0.40f)
+                activeEngine.setAutoLoopBeats(leadDeck, 1)
+                activeEngine.applyDeckEqAndFilter(
+                    deck = leadDeck,
+                    eqLowGain = 0.65f,
+                    eqMidGain = 1.04f,
+                    eqHighGain = 1.08f,
+                    filterPosition = peakHpf
+                )
+                thinkingLine = "Drop roll • D${leadDeck.shortLabel} 1B Loop + HPF +${(peakHpf * 100f).toInt()}% → Dropping D${incomingDeck.shortLabel} C4"
+                didMutateMix = true
+            }
+
+            phase == 12 && (snap.deckA.isLoaded || snap.deckB.isLoaded) -> {
+                // Release loop, auto-reset filters cleanly to 0.0 (zero stuck walkie-talkie filter!), drop into C4!
+                activeEngine.setAutoLoopBeats(leadDeck, 0)
+                activeEngine.applyDeckEqAndFilter(leadDeck, 1.0f, 1.0f, 1.0f, 0.0f)
+                if (bothLoaded) {
+                    activeEngine.setAutoLoopBeats(incomingDeck, 0)
+                    activeEngine.applyDeckEqAndFilter(incomingDeck, 1.04f, 1.02f, 1.02f, 0.0f)
+                    val jumped = activeEngine.jumpToHotCueIfSet(incomingDeck, 3) ||
+                        activeEngine.jumpToHotCueIfSet(incomingDeck, 1)
+                    val nextCf = if (incomingDeck == MixerDeckId.DECK_B) 0.45f else -0.45f
+                    activeEngine.setCrossfader(nextCf)
+                    aiDjLeadDeck = incomingDeck
+                    thinkingLine = if (jumped) {
+                        "Drop released • D${leadDeck.shortLabel} Loop OFF + FLT 0% → Dropped D${incomingDeck.shortLabel} C4"
+                    } else {
+                        "Drop released • D${leadDeck.shortLabel} Loop OFF → Gliding to D${incomingDeck.shortLabel}"
+                    }
+                } else {
+                    activeEngine.jumpToHotCueIfSet(leadDeck, 3)
+                    thinkingLine = "Drop released • D${leadDeck.shortLabel} Loop OFF + FLT 0% → C4 Drop"
+                }
+                didMutateMix = true
+            }
+
+            ears.bassClashScore >= 0.45f -> {
+                // Heard strong sub-bass clash: carve incoming deck LOW + gentle HPF
+                val targetLow = (0.58f * manifold.critic.bassCarveWeight).coerceIn(0.38f, 0.68f)
+                val targetHpf = (0.20f * manifold.critic.hpfDepthWeight).coerceIn(0.14f, 0.34f)
+                activeEngine.applyDeckEqAndFilter(
+                    deck = incomingDeck,
+                    eqLowGain = targetLow,
+                    eqMidGain = if (incomingDeck == MixerDeckId.DECK_A) plan.deckATarget.eqMidGain else plan.deckBTarget.eqMidGain,
+                    eqHighGain = if (incomingDeck == MixerDeckId.DECK_A) plan.deckATarget.eqHighGain else plan.deckBTarget.eqHighGain,
+                    filterPosition = targetHpf
+                )
+                thinkingLine = String.format(
+                    Locale.US,
+                    "Heard bass clash (%.2f) • Carving D%s LOW + HPF → Protecting sub",
+                    ears.bassClashScore,
+                    incomingDeck.shortLabel
+                )
+                didMutateMix = true
+            }
+
+            ears.vocalClashScore >= 0.45f -> {
+                // Heard competing vocals: duck incoming VOC & carve MID pocket, keeping filters neutral (0.0)
+                val incomingTarget = if (incomingDeck == MixerDeckId.DECK_A) plan.deckATarget else plan.deckBTarget
+                activeEngine.applyDeckRemixSettings(
+                    deck = incomingDeck,
+                    settings = incomingTarget.copy(
+                        vocalsGain = (0.18f * manifold.critic.vocalDuckWeight).coerceIn(0.0f, 0.30f),
+                        eqMidGain = (0.74f * manifold.critic.midPocketWeight).coerceIn(0.55f, 0.84f),
+                        filterPosition = 0.0f
+                    ),
+                    applyStems = true,
+                    applyEqAndFilter = true
+                )
+                thinkingLine = String.format(
+                    Locale.US,
+                    "Heard vocal clash (%.2f) • Ducking D%s VOC + MID pocket",
+                    ears.vocalClashScore,
+                    incomingDeck.shortLabel
+                )
+                didMutateMix = true
+            }
+
+            else -> {
+                // Smooth crossfader glide & headroom guard between phrase cues
+                if (ears.clipRiskScore >= 0.55f) {
+                    activeEngine.applyDeckEqAndFilter(
+                        deck = incomingDeck,
+                        eqLowGain = 0.86f,
+                        eqMidGain = 0.90f,
+                        eqHighGain = 0.94f,
+                        filterPosition = 0.0f
+                    )
+                    didMutateMix = true
+                    thinkingLine = String.format(
+                        Locale.US,
+                        "Headroom guard (pk %.2f) • Trimming D%s for zero clipping",
+                        ears.masterPeak,
+                        incomingDeck.shortLabel
+                    )
+                } else {
+                    val targetCf = if (bothLoaded) {
+                        if (aiDjLeadDeck == MixerDeckId.DECK_A) -0.15f else 0.15f
+                    } else {
+                        snap.crossfader
+                    }
+                    val step = (targetCf - snap.crossfader) * (0.20f / manifold.critic.crossfadeSmoothWeight).coerceIn(0.10f, 0.30f)
+                    if (abs(step) > 0.01f) {
+                        activeEngine.setCrossfader((snap.crossfader + step).coerceIn(-1f, 1f))
+                    }
+                    thinkingLine = String.format(
+                        Locale.US,
+                        "Ears Live • Bass %.2f Voc %.2f Mud %.2f • Next: D%s C4",
+                        ears.bassClashScore,
+                        ears.vocalClashScore,
+                        ears.mudScore,
+                        incomingDeck.shortLabel
+                    )
+                }
+            }
+        }
+
+        if (didMutateMix && pendingCriticBeforeEars == null) {
+            pendingCriticBeforeEars = ears
+            pendingCriticDueAtMs = nowMs + 1_500L
+        }
+
+        aiCopilotState = aiCopilotState.copy(
+            earsTelemetry = ears,
+            aiThinkingLine = thinkingLine,
+            activeSuggestion = plan,
+            trainingEpisodes = manifold.critic.trainingEpisodes,
+            lastMixQualityScore = manifold.critic.lastQualityScore
+        )
+        syncSnapshot()
     }
 
     fun setCopilotFloatingBoxExpanded(expanded: Boolean) {
@@ -1755,12 +2078,14 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         val manifold = remixCopilotManifold ?: return
         if (isExitingAndWiping) return
         val snap = activeEngine.snapshotState()
+        val ears = activeEngine.snapshotAudioEarsTelemetry()
         val plan = manifold.solveRemixPlan(
             deckA = snap.deckA,
             deckB = snap.deckB,
             crossfader = snap.crossfader,
             changedDeck = deck,
-            changedSlot = slot
+            changedSlot = slot,
+            ears = ears
         )
         if (aiCopilotState.aiFullAccessEnabled) {
             activeEngine.applyDeckEqAndFilter(
@@ -1778,12 +2103,16 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 filterPosition = plan.deckBTarget.filterPosition
             )
             aiCopilotState = aiCopilotState.copy(
+                earsTelemetry = ears,
                 activeSuggestion = plan,
                 lastAppliedSummary = "Live EQ/Filter Sync: ${plan.summary}"
             )
         } else {
             // Master AI Access is OFF: NEVER mutate either deck's EQ or LPF/HPF automatically.
-            aiCopilotState = aiCopilotState.copy(activeSuggestion = plan)
+            aiCopilotState = aiCopilotState.copy(
+                earsTelemetry = ears,
+                activeSuggestion = plan
+            )
         }
     }
 
@@ -1916,6 +2245,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             prewarmJob = null
             copilotInitJob?.cancel()
             copilotInitJob = null
+            stopAutonomousAiDjLoopInternal()
             cancelAllSeparationJobs()
             uiTickerJob?.cancel()
             uiTickerJob = null
@@ -1940,6 +2270,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             neuralModelDownloadProgress = 0f
             deckASepState = DeckSeparationProgress()
             deckBSepState = DeckSeparationProgress()
+            aiDjTickCounter = 0
+            aiDjLeadDeck = MixerDeckId.DECK_A
             aiCopilotState = MixerAiCopilotState()
             resumeDeckAOnFocusGain = false
             resumeDeckBOnFocusGain = false
@@ -2128,7 +2460,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             isNeuralModelDownloaded = isNeuralModelDownloaded,
             isDownloadingNeuralModel = isDownloadingNeuralModel,
             neuralModelDownloadProgress = neuralModelDownloadProgress,
-            aiCopilot = aiCopilotState
+            aiCopilot = aiCopilotState.copy(
+                earsTelemetry = activeEngine.snapshotAudioEarsTelemetry()
+            )
         )
     }
 
@@ -2343,6 +2677,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         private const val MAX_LOCAL_TRACK_HISTORY = 50
         private const val MAX_CACHED_PLAYLISTS = 16
         private const val MAX_AI_CHAT_MESSAGES = 24
+        private const val AI_DJ_TICK_INTERVAL_MS = 250L // ~4 Hz beat-aware autonomous AI DJ loop
         private const val SAVED_TRACKS_FILE_NAME = "youtube_saved_tracks.json"
         private const val RECENT_TRACKS_FILE_NAME = "youtube_recent_tracks.json"
 

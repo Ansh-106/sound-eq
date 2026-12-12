@@ -324,13 +324,39 @@ data class MixerAiChatMessage(
 )
 
 @Immutable
+data class MixerAudioEarsTelemetry(
+    val deckABassRms: Float = 0.0f,
+    val deckAVocalRms: Float = 0.0f,
+    val deckAHighRms: Float = 0.0f,
+    val deckBBassRms: Float = 0.0f,
+    val deckBVocalRms: Float = 0.0f,
+    val deckBHighRms: Float = 0.0f,
+    val masterBassRms: Float = 0.0f,
+    val masterVocalRms: Float = 0.0f,
+    val masterHighRms: Float = 0.0f,
+    val masterPeak: Float = 0.0f,
+    val masterHeadroomDb: Float = 18.0f,
+    val beatOnsetEnergy: Float = 0.0f,
+    val bassClashScore: Float = 0.0f,
+    val vocalClashScore: Float = 0.0f,
+    val mudScore: Float = 0.0f,
+    val clipRiskScore: Float = 0.0f,
+    val updateCounter: Long = 0L
+)
+
+@Immutable
 data class MixerAiCopilotState(
     val aiFullAccessEnabled: Boolean = false,
+    val aiDjAutonomousEnabled: Boolean = false,
     val isFloatingBoxExpanded: Boolean = true,
     val isChatOpen: Boolean = false,
     val isManifoldReady: Boolean = false,
     val manifoldMappedBytes: Int = 0,
     val lastAppliedSummary: String? = null,
+    val aiThinkingLine: String = "",
+    val earsTelemetry: MixerAudioEarsTelemetry = MixerAudioEarsTelemetry(),
+    val trainingEpisodes: Int = 0,
+    val lastMixQualityScore: Float = 0.0f,
     val activeSuggestion: RemixSuggestionPlan? = null,
     val chatHistory: List<MixerAiChatMessage> = emptyList()
 )

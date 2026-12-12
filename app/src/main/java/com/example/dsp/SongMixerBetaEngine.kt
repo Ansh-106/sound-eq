@@ -13,6 +13,7 @@ import com.example.data.YouTubeAudioSearchClient
 import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
 import com.example.model.DeckUiState
+import com.example.model.MixerAudioEarsTelemetry
 import com.example.model.MixerDeckId
 import com.example.model.RemixDeckSettings
 import com.example.model.SongMixerBetaState
@@ -648,8 +649,14 @@ class SongMixerBetaEngine(
                 maskHrmArr[k] = maskH
                 maskVocArr[k] = maskV
 
-                // Mid-channel vocal suppression in HRM inside 220 Hz - 5.5 kHz when VOC is muted
-                val hrmMidScale = if (vocHardMuted && binHz in 220f..5500f) 0.0f else 1.0f
+                // Gentle Wiener vocal-dominance suppression on HRM Mid-channel inside 250 Hz - 4.5 kHz
+                // when VOC is muted: suppresses center lead vocal while preserving natural warmth on non-vocal bins.
+                val vocDom = (maskV * maskV) / (maskV * maskV + maskH * maskH + 1e-6f)
+                val hrmMidScale = if (vocHardMuted && binHz in 250f..4500f) {
+                    (1.0f - vocDom).coerceIn(0.05f, 1.0f)
+                } else {
+                    1.0f
+                }
 
                 val gMidRaw = maskD * gD + maskH * gH * hrmMidScale + maskV * gV
                 val gSideRaw = maskD * gD + maskH * gH + maskV * gV
@@ -1599,6 +1606,239 @@ class SongMixerBetaEngine(
     private var smoothCfLowGainB: Float = 0.7071f
     private var smoothMasterDuck: Float = 1.0f
 
+    /**
+     * Zero-allocation real-time acoustic listener ("AI Ears") running directly inside
+     * [mixBlockZeroAlloc]. Uses primitive 1-pole band filters and updates `@Volatile` RMS &
+     * clash scores every ~50 ms (2400 frames at 48 kHz) with strictly 0 heap bytes allocated.
+     */
+    private class AudioEarsAnalyzer(sampleRate: Int = OUTPUT_SAMPLE_RATE) {
+        private val sr = sampleRate.coerceAtLeast(8000).toDouble()
+        private val alpha160 = (1.0 - exp(-2.0 * PI * 160.0 / sr)).toFloat()
+        private val alpha200 = (1.0 - exp(-2.0 * PI * 200.0 / sr)).toFloat()
+        private val alpha300 = (1.0 - exp(-2.0 * PI * 300.0 / sr)).toFloat()
+        private val alpha500 = (1.0 - exp(-2.0 * PI * 500.0 / sr)).toFloat()
+        private val alpha3500 = (1.0 - exp(-2.0 * PI * 3500.0 / sr)).toFloat()
+        private val alpha6000 = (1.0 - exp(-2.0 * PI * 6000.0 / sr)).toFloat()
+        private val fastEnvAlpha = (1.0 - exp(-1.0 / (0.008 * sr))).toFloat()
+        private val slowEnvAlpha = (1.0 - exp(-1.0 / (0.120 * sr))).toFloat()
+
+        // Deck A 1-pole filter states
+        private var aLp160 = 0f
+        private var aLp300 = 0f
+        private var aLp3500 = 0f
+        private var aLp6000 = 0f
+
+        // Deck B 1-pole filter states
+        private var bLp160 = 0f
+        private var bLp300 = 0f
+        private var bLp3500 = 0f
+        private var bLp6000 = 0f
+
+        // Master 1-pole filter states
+        private var mLp160 = 0f
+        private var mLp200 = 0f
+        private var mLp300 = 0f
+        private var mLp500 = 0f
+        private var mLp3500 = 0f
+        private var mLp6000 = 0f
+        private var mFastEnv = 0f
+        private var mSlowEnv = 0f
+
+        // Window accumulators (reset every EARS_WINDOW_FRAMES = 2400 samples)
+        private var accCount = 0
+        private var accABassSq = 0f
+        private var accAVocSq = 0f
+        private var accAHighSq = 0f
+        private var accBBassSq = 0f
+        private var accBVocSq = 0f
+        private var accBHighSq = 0f
+        private var accMBassSq = 0f
+        private var accMMudSq = 0f
+        private var accMVocSq = 0f
+        private var accMHighSq = 0f
+        private var accMTotalSq = 0f
+        private var accMPeak = 0f
+        private var accOnsetPeak = 0f
+
+        // Published lock-free telemetry primitives (read off-thread via snapshot())
+        @Volatile var deckABassRms: Float = 0f
+        @Volatile var deckAVocalRms: Float = 0f
+        @Volatile var deckAHighRms: Float = 0f
+        @Volatile var deckBBassRms: Float = 0f
+        @Volatile var deckBVocalRms: Float = 0f
+        @Volatile var deckBHighRms: Float = 0f
+        @Volatile var masterBassRms: Float = 0f
+        @Volatile var masterVocalRms: Float = 0f
+        @Volatile var masterHighRms: Float = 0f
+        @Volatile var masterPeak: Float = 0f
+        @Volatile var masterHeadroomDb: Float = 18f
+        @Volatile var beatOnsetEnergy: Float = 0f
+        @Volatile var bassClashScore: Float = 0f
+        @Volatile var vocalClashScore: Float = 0f
+        @Volatile var mudScore: Float = 0f
+        @Volatile var clipRiskScore: Float = 0f
+        @Volatile var updateCounter: Long = 0L
+
+        fun reset() {
+            aLp160 = 0f; aLp300 = 0f; aLp3500 = 0f; aLp6000 = 0f
+            bLp160 = 0f; bLp300 = 0f; bLp3500 = 0f; bLp6000 = 0f
+            mLp160 = 0f; mLp200 = 0f; mLp300 = 0f; mLp500 = 0f; mLp3500 = 0f; mLp6000 = 0f
+            mFastEnv = 0f; mSlowEnv = 0f
+            accCount = 0
+            accABassSq = 0f; accAVocSq = 0f; accAHighSq = 0f
+            accBBassSq = 0f; accBVocSq = 0f; accBHighSq = 0f
+            accMBassSq = 0f; accMMudSq = 0f; accMVocSq = 0f; accMHighSq = 0f; accMTotalSq = 0f
+            accMPeak = 0f; accOnsetPeak = 0f
+            deckABassRms = 0f; deckAVocalRms = 0f; deckAHighRms = 0f
+            deckBBassRms = 0f; deckBVocalRms = 0f; deckBHighRms = 0f
+            masterBassRms = 0f; masterVocalRms = 0f; masterHighRms = 0f
+            masterPeak = 0f; masterHeadroomDb = 18f; beatOnsetEnergy = 0f
+            bassClashScore = 0f; vocalClashScore = 0f; mudScore = 0f; clipRiskScore = 0f
+            updateCounter = 0L
+        }
+
+        fun pushFrameZeroAlloc(deckAMono: Float, deckBMono: Float, masterMono: Float, masterAbsPeak: Float) {
+            val a = if (deckAMono.isFinite()) deckAMono else 0f
+            val b = if (deckBMono.isFinite()) deckBMono else 0f
+            val m = if (masterMono.isFinite()) masterMono else 0f
+
+            aLp160 += (a - aLp160) * alpha160
+            aLp300 += (a - aLp300) * alpha300
+            aLp3500 += (a - aLp3500) * alpha3500
+            aLp6000 += (a - aLp6000) * alpha6000
+            val aVoc = aLp3500 - aLp300
+            val aHigh = a - aLp6000
+            accABassSq += aLp160 * aLp160
+            accAVocSq += aVoc * aVoc
+            accAHighSq += aHigh * aHigh
+
+            bLp160 += (b - bLp160) * alpha160
+            bLp300 += (b - bLp300) * alpha300
+            bLp3500 += (b - bLp3500) * alpha3500
+            bLp6000 += (b - bLp6000) * alpha6000
+            val bVoc = bLp3500 - bLp300
+            val bHigh = b - bLp6000
+            accBBassSq += bLp160 * bLp160
+            accBVocSq += bVoc * bVoc
+            accBHighSq += bHigh * bHigh
+
+            mLp160 += (m - mLp160) * alpha160
+            mLp200 += (m - mLp200) * alpha200
+            mLp300 += (m - mLp300) * alpha300
+            mLp500 += (m - mLp500) * alpha500
+            mLp3500 += (m - mLp3500) * alpha3500
+            mLp6000 += (m - mLp6000) * alpha6000
+            val mMud = mLp500 - mLp200
+            val mVoc = mLp3500 - mLp300
+            val mHigh = m - mLp6000
+            accMBassSq += mLp160 * mLp160
+            accMMudSq += mMud * mMud
+            accMVocSq += mVoc * mVoc
+            accMHighSq += mHigh * mHigh
+            accMTotalSq += m * m
+
+            val absM = abs(m)
+            mFastEnv += (absM - mFastEnv) * fastEnvAlpha
+            mSlowEnv += (absM - mSlowEnv) * slowEnvAlpha
+            val onset = (mFastEnv - mSlowEnv).coerceAtLeast(0f)
+            if (onset > accOnsetPeak) accOnsetPeak = onset
+            if (masterAbsPeak > accMPeak) accMPeak = masterAbsPeak
+
+            accCount++
+            if (accCount >= EARS_WINDOW_FRAMES) {
+                val inv = 1.0f / accCount.toFloat()
+                val aB = sqrt((accABassSq * inv).coerceAtLeast(0f))
+                val aV = sqrt((accAVocSq * inv).coerceAtLeast(0f))
+                val aH = sqrt((accAHighSq * inv).coerceAtLeast(0f))
+                val bB = sqrt((accBBassSq * inv).coerceAtLeast(0f))
+                val bV = sqrt((accBVocSq * inv).coerceAtLeast(0f))
+                val bH = sqrt((accBHighSq * inv).coerceAtLeast(0f))
+                val mB = sqrt((accMBassSq * inv).coerceAtLeast(0f))
+                val mMudRms = sqrt((accMMudSq * inv).coerceAtLeast(0f))
+                val mV = sqrt((accMVocSq * inv).coerceAtLeast(0f))
+                val mH = sqrt((accMHighSq * inv).coerceAtLeast(0f))
+                val mTot = sqrt((accMTotalSq * inv).coerceAtLeast(0f))
+                val pk = accMPeak.coerceIn(0f, 1.5f)
+                val headroomDb = if (pk > 1e-4f) {
+                    (-20.0 * ln(pk.toDouble()) / ln(10.0)).toFloat().coerceIn(-3f, 48f)
+                } else {
+                    48f
+                }
+
+                // Bass clash: both decks carrying strong < 160 Hz energy simultaneously
+                val minBass = min(aB, bB)
+                val maxBass = max(aB, bB)
+                val bassBalance = if (maxBass > 1e-4f) (minBass / maxBass).coerceIn(0f, 1f) else 0f
+                val bassEnergyGate = (minBass / 0.055f).coerceIn(0f, 1f)
+                val bassClash = (bassBalance * bassEnergyGate).coerceIn(0f, 1f)
+
+                // Vocal clash: both decks carrying active 300 Hz - 3.5 kHz vocal-band energy simultaneously
+                val minVoc = min(aV, bV)
+                val maxVoc = max(aV, bV)
+                val vocBalance = if (maxVoc > 1e-4f) (minVoc / maxVoc).coerceIn(0f, 1f) else 0f
+                val vocEnergyGate = (minVoc / 0.045f).coerceIn(0f, 1f)
+                val vocalClash = (vocBalance * vocEnergyGate).coerceIn(0f, 1f)
+
+                // Mud score: excessive 200 - 500 Hz buildup on Master bus
+                val mudRatio = if (mTot > 1e-4f) (mMudRms / mTot) else 0f
+                val mudGate = (mMudRms / 0.05f).coerceIn(0f, 1f)
+                val mud = (((mudRatio - 0.30f) / 0.45f).coerceIn(0f, 1f) * mudGate).coerceIn(0f, 1f)
+
+                // Clip risk: approaching limiter knee (> 0.80 peak)
+                val clipRisk = ((pk - 0.80f) / 0.18f).coerceIn(0f, 1f)
+
+                deckABassRms = aB
+                deckAVocalRms = aV
+                deckAHighRms = aH
+                deckBBassRms = bB
+                deckBVocalRms = bV
+                deckBHighRms = bH
+                masterBassRms = mB
+                masterVocalRms = mV
+                masterHighRms = mH
+                masterPeak = pk
+                masterHeadroomDb = headroomDb
+                beatOnsetEnergy = (accOnsetPeak * 4.0f).coerceIn(0f, 1f)
+                bassClashScore = bassClash
+                vocalClashScore = vocalClash
+                mudScore = mud
+                clipRiskScore = clipRisk
+                updateCounter++
+
+                // Reset window accumulators (keep IIR filter states continuous across windows!)
+                accCount = 0
+                accABassSq = 0f; accAVocSq = 0f; accAHighSq = 0f
+                accBBassSq = 0f; accBVocSq = 0f; accBHighSq = 0f
+                accMBassSq = 0f; accMMudSq = 0f; accMVocSq = 0f; accMHighSq = 0f; accMTotalSq = 0f
+                accMPeak = 0f; accOnsetPeak = 0f
+            }
+        }
+
+        fun snapshot(): MixerAudioEarsTelemetry = MixerAudioEarsTelemetry(
+            deckABassRms = deckABassRms,
+            deckAVocalRms = deckAVocalRms,
+            deckAHighRms = deckAHighRms,
+            deckBBassRms = deckBBassRms,
+            deckBVocalRms = deckBVocalRms,
+            deckBHighRms = deckBHighRms,
+            masterBassRms = masterBassRms,
+            masterVocalRms = masterVocalRms,
+            masterHighRms = masterHighRms,
+            masterPeak = masterPeak,
+            masterHeadroomDb = masterHeadroomDb,
+            beatOnsetEnergy = beatOnsetEnergy,
+            bassClashScore = bassClashScore,
+            vocalClashScore = vocalClashScore,
+            mudScore = mudScore,
+            clipRiskScore = clipRiskScore,
+            updateCounter = updateCounter
+        )
+    }
+
+    private val audioEars = AudioEarsAnalyzer(OUTPUT_SAMPLE_RATE)
+
+    fun snapshotAudioEarsTelemetry(): MixerAudioEarsTelemetry = audioEars.snapshot()
+
     private val isThreadRunning = AtomicBoolean(false)
     @Volatile private var isReleased = false
     private var audioThread: Thread? = null
@@ -2321,6 +2561,65 @@ class SongMixerBetaEngine(
         }
     }
 
+    /**
+     * Jumps directly to Hot Cue [slotIndex] (`0..3`) if it is populated, returning `true` on jump.
+     */
+    fun jumpToHotCueIfSet(deck: MixerDeckId, slotIndex: Int): Boolean {
+        if (slotIndex !in 0..3) return false
+        val ch = channelFor(deck)
+        if (!ch.isLoaded) return false
+        val posMs = ch.hotCuesMs[slotIndex]
+        if (posMs < 0L) return false
+        seekToMs(deck, posMs)
+        return true
+    }
+
+    /**
+     * Analyzes [deck]'s duration, first audible beat, and waveform preview energy to auto-populate
+     * any empty Hot Cue slots (`C1` Intro/First Beat, `C2` Verse/Vocal Entry, `C3` Buildup, `C4` Drop/Chorus).
+     * Never overwrites user-defined cues that are already set.
+     */
+    fun populateSmartHotCuesIfEmpty(deck: MixerDeckId): Boolean {
+        val ch = channelFor(deck)
+        if (!ch.isLoaded || ch.totalFrames <= 0) return false
+        val durMs = ch.durationMs().coerceAtLeast(1_000L)
+        val wf = ch.waveformPreview
+        val firstBeatMs = ((ch.firstAudibleFrame.toLong() * 1000L) / OUTPUT_SAMPLE_RATE.toLong())
+            .coerceIn(0L, (durMs - 500L).coerceAtLeast(0L))
+
+        fun pickPeakMs(startFrac: Float, endFrac: Float, fallbackFrac: Float): Long {
+            if (wf.size < 8) return (durMs * fallbackFrac).toLong().coerceIn(0L, durMs)
+            val lo = (wf.size * startFrac).toInt().coerceIn(0, wf.size - 1)
+            val hi = (wf.size * endFrac).toInt().coerceIn(lo, wf.size - 1)
+            var bestIdx = lo
+            var bestVal = -1f
+            for (idx in lo..hi) {
+                val v = sanitizeFinite(wf[idx], 0f)
+                if (v > bestVal) {
+                    bestVal = v
+                    bestIdx = idx
+                }
+            }
+            val frac = (bestIdx.toFloat() / wf.size.toFloat()).coerceIn(0.05f, 0.90f)
+            return (durMs * frac).toLong().coerceIn(0L, durMs)
+        }
+
+        val candidates = longArrayOf(
+            firstBeatMs,
+            pickPeakMs(0.14f, 0.30f, 0.20f),
+            pickPeakMs(0.36f, 0.52f, 0.44f),
+            pickPeakMs(0.54f, 0.82f, 0.62f)
+        )
+        var populatedAny = false
+        for (slot in 0..3) {
+            if (ch.hotCuesMs[slot] < 0L) {
+                ch.hotCuesMs[slot] = candidates[slot]
+                populatedAny = true
+            }
+        }
+        return populatedAny
+    }
+
     fun clearHotCue(deck: MixerDeckId, slotIndex: Int) {
         if (slotIndex !in 0..3) return
         channelFor(deck).hotCuesMs[slotIndex] = -1L
@@ -2338,6 +2637,22 @@ class SongMixerBetaEngine(
             ch.loopEndFrame = 0.0
             return
         }
+        setAutoLoopBeats(deck, beats)
+    }
+
+    /**
+     * Deterministic loop setter for Autonomous AI DJ (`0` disables active loop; `1/2/4/8` engages beat-locked loop).
+     */
+    fun setAutoLoopBeats(deck: MixerDeckId, beats: Int) {
+        val ch = channelFor(deck)
+        if (!ch.isLoaded) return
+        if (beats <= 0) {
+            ch.activeLoopBeats = 0
+            ch.loopStartFrame = 0.0
+            ch.loopEndFrame = 0.0
+            return
+        }
+        if (beats !in intArrayOf(1, 2, 4, 8)) return
         val framesPerBeat = (OUTPUT_SAMPLE_RATE.toDouble() * 60.0) / ch.detectedBpm.toDouble().coerceIn(65.0, 185.0)
         val loopLenFrames = framesPerBeat * beats.toDouble()
         val start = ch.playheadFrame.coerceIn(0.0, (ch.totalFrames - 1).coerceAtLeast(0).toDouble())
@@ -2519,6 +2834,7 @@ class SongMixerBetaEngine(
         val bRestL = deckB.blockRestL
         val bRestR = deckB.blockRestR
 
+        val ears = audioEars
         var peak = 0f
         var outIdx = 0
         for (i in 0 until frames) {
@@ -2528,15 +2844,27 @@ class SongMixerBetaEngine(
             smLowGainB += (targetLowGainB - smLowGainB) * GAIN_SMOOTH_COEFF
             smDuck += (targetMasterDuck - smDuck) * GAIN_SMOOTH_COEFF
 
-            val rawL = (aLowL[i] * smLowGainA + aRestL[i] * smGainA + bLowL[i] * smLowGainB + bRestL[i] * smGainB) * smDuck
-            val rawR = (aLowR[i] * smLowGainA + aRestR[i] * smGainA + bLowR[i] * smLowGainB + bRestR[i] * smGainB) * smDuck
+            val deckAL = aLowL[i] * smLowGainA + aRestL[i] * smGainA
+            val deckAR = aLowR[i] * smLowGainA + aRestR[i] * smGainA
+            val deckBL = bLowL[i] * smLowGainB + bRestL[i] * smGainB
+            val deckBR = bLowR[i] * smLowGainB + bRestR[i] * smGainB
+
+            val rawL = (deckAL + deckBL) * smDuck
+            val rawR = (deckAR + deckBR) * smDuck
 
             val limL = softClipSample(rawL)
             val limR = softClipSample(rawR)
             val absL = abs(limL)
             val absR = abs(limR)
-            if (absL > peak) peak = absL
-            if (absR > peak) peak = absR
+            val framePeak = if (absL > absR) absL else absR
+            if (framePeak > peak) peak = framePeak
+
+            ears.pushFrameZeroAlloc(
+                deckAMono = 0.5f * (deckAL + deckAR),
+                deckBMono = 0.5f * (deckBL + deckBR),
+                masterMono = 0.5f * (limL + limR),
+                masterAbsPeak = framePeak
+            )
 
             outInterleavedPcm[outIdx++] = (limL * 32767.0f).toInt().coerceIn(-32768, 32767).toShort()
             outInterleavedPcm[outIdx++] = (limR * 32767.0f).toInt().coerceIn(-32768, 32767).toShort()
@@ -3229,6 +3557,7 @@ class SongMixerBetaEngine(
         masterPeakLevel = 0.0f
         duckGain = 1.0f
         statusMessage = null
+        audioEars.reset()
         stopAudioPlaybackLoop()
         deckA.releaseBacking(deleteFile = true)
         deckB.releaseBacking(deleteFile = true)
@@ -3245,6 +3574,7 @@ class SongMixerBetaEngine(
     companion object {
         const val OUTPUT_SAMPLE_RATE = 48_000
         const val BLOCK_FRAMES = 512
+        const val EARS_WINDOW_FRAMES = 2_400 // 50 ms acoustic analysis window at 48 kHz
         const val MAX_TRACK_SECONDS = 480 // 8-minute cap per deck to respect Android 17 App Memory Limits
         const val MAX_STEM_GAIN = 1.5f
         const val MAX_TEMPO_PERCENT = 16.0f
