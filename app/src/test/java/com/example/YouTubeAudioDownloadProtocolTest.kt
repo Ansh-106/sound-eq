@@ -1101,4 +1101,101 @@ class YouTubeAudioDownloadProtocolTest {
             finalized[0].thumbnailUrl
         )
     }
+
+    @Test
+    fun validateSafeHttpsUrl_blocksHexOctalIntegerAndShorthandIpv4Literals() {
+        assertNull(
+            "Hex integer loopback literal must be blocked",
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://0x7f000001/test")
+        )
+        assertNull(
+            "Decimal integer loopback literal must be blocked",
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://2130706433/test")
+        )
+        assertNull(
+            "Octal dotted loopback literal must be blocked",
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://0177.0.0.1/test")
+        )
+        assertNull(
+            "Octal integer loopback literal must be blocked",
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://017700000001/test")
+        )
+        assertNull(
+            "Mixed hex dotted loopback literal must be blocked",
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://0x7f.0.0.1/test")
+        )
+        assertNull(
+            "Full hex dotted loopback literal must be blocked",
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://0x7f.0x00.0x00.0x01/test")
+        )
+        assertNull(
+            "Shorthand IPv4 loopback literal must be blocked",
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://127.1/test")
+        )
+        assertNull(
+            "Leading-zero dotted loopback literal must be blocked",
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://127.000.000.001/test")
+        )
+        assertNull(
+            "IPv4-mapped IPv6 loopback hex literal must be blocked",
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://[::ffff:7f00:1]/test")
+        )
+        assertNull(
+            "Single-label internal host without public TLD must be blocked",
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://metadata/computeMetadata/v1/")
+        )
+
+        // Legitimate YouTube HTTPS domains remain allowed
+        org.junit.Assert.assertNotNull(
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        )
+        org.junit.Assert.assertNotNull(
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+        )
+        org.junit.Assert.assertNotNull(
+            YouTubeAudioSearchClient.validateSafeHttpsUrl("https://rr3---sn-4g5e6nze.googlevideo.com/videoplayback")
+        )
+    }
+
+    @Test
+    fun exitAndEraseAllRam_clearsRecommendationCacheAndThumbnailCache() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        val vm = com.example.viewmodel.SongMixerBetaViewModel(app)
+        val bmp = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.RGB_565)
+        try {
+            vm.onMixerOpened()
+            val sampleTrack = YouTubeAudioTrack(
+                id = "recTrack001",
+                title = "Studio Reference",
+                artist = "Audio Lab",
+                durationSec = 210,
+                thumbnailUrl = "https://i.ytimg.com/vi/recTrack001/hqdefault.jpg",
+                videoUrl = "https://www.youtube.com/watch?v=recTrack001"
+            )
+            YouTubeAudioSearchClient.putThumbnailForTest(sampleTrack.thumbnailUrl!!, bmp)
+            YouTubeAudioSearchClient.putRecommendationCacheForTest(
+                com.example.model.YouTubeSearchTab.FOR_YOU,
+                listOf(sampleTrack)
+            )
+            assertTrue(YouTubeAudioSearchClient.getThumbnailCacheSizeBytes() > 0)
+            assertTrue(YouTubeAudioSearchClient.getRecommendationCacheSizeForTest() > 0)
+
+            vm.exitAndEraseAllRam()
+
+            assertEquals(
+                "Thumbnail cache must be completely evicted on mixer exit",
+                0,
+                YouTubeAudioSearchClient.getThumbnailCacheSizeBytes()
+            )
+            assertEquals(
+                "Recommendation cache must be completely cleared on mixer exit",
+                0,
+                YouTubeAudioSearchClient.getRecommendationCacheSizeForTest()
+            )
+        } finally {
+            YouTubeAudioSearchClient.clearMemoryCaches()
+            vm.exitAndEraseAllRam()
+            bmp.recycle()
+        }
+    }
 }

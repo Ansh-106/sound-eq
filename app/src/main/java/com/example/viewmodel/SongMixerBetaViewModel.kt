@@ -2580,7 +2580,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             }
             val app = getApplication<Application>()
             stopAndReleaseYouTubePreview(sync = false)
-            YouTubeAudioSearchClient.evictThumbnailCache()
+            YouTubeAudioSearchClient.clearMemoryCaches()
             youtubeSearchJob?.cancel()
             youtubeSearchJob = null
             youtubeLoadJob?.cancel()

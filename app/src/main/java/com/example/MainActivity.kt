@@ -512,6 +512,7 @@ fun StudioEqAppShell(
                     onTogglePreviewYouTubeTrack = activeMixerViewModel::togglePreviewYouTubeTrack,
                     onToggleYouTubePreviewPlayPause = activeMixerViewModel::toggleYouTubePreviewPlayPause,
                     onToggleAiFullAccess = activeMixerViewModel::setAiFullAccessEnabled,
+                    onToggleAiDj = activeMixerViewModel::setAiDjAutonomousEnabled,
                     onSetCopilotExpanded = activeMixerViewModel::setCopilotFloatingBoxExpanded,
                     onToggleCopilotChat = activeMixerViewModel::toggleCopilotChatOpen,
                     onApplyCopilotQuickAction = activeMixerViewModel::applyCopilotQuickAction,

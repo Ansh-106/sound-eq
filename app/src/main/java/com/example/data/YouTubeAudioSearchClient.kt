@@ -367,10 +367,58 @@ object YouTubeAudioSearchClient {
 
     private fun isPrivateOrLocalLiteralIp(host: String): Boolean {
         val cleaned = host.removePrefix("[").removeSuffix("]")
-        val looksLikeIp = cleaned.all { it.isDigit() || it == '.' } || cleaned.contains(':')
-        if (!looksLikeIp) return false
-        val addr = runCatching { InetAddress.getByName(cleaned) }.getOrNull() ?: return true
-        return isPrivateOrLocalInetAddress(addr)
+        if (cleaned.isEmpty()) return true
+
+        // IPv6 literal (e.g. ::1, ::ffff:127.0.0.1, fc00::1)
+        if (cleaned.contains(':')) {
+            val addr = runCatching { InetAddress.getByName(cleaned) }.getOrNull() ?: return true
+            return isPrivateOrLocalInetAddress(addr)
+        }
+
+        // Single-label hosts have no public TLD (catches integer/hex/octal IPs such as
+        // 0x7f000001, 2130706433, 017700000001, as well as bare internal hostnames).
+        if (!cleaned.contains('.')) {
+            return true
+        }
+
+        val labels = cleaned.split('.')
+        if (labels.any { it.isEmpty() }) return true
+
+        // Check if every dot-separated label is a hex (0x...), octal (0...), or decimal integer token.
+        val allNumericIpTokens = labels.all { isNumericIpToken(it) }
+        if (allNumericIpTokens) {
+            // Reject shorthand (< 4 parts like 127.1), hex (0x7f.0.0.1), or octal/leading-zero
+            // literals (0177.0.0.1, 127.000.000.001) unconditionally so POSIX vs JVM parsers
+            // can never disagree on loopback/private addresses.
+            if (labels.size != 4) return true
+            for (label in labels) {
+                if (label.startsWith("0x")) return true
+                if (label.length > 1 && label.startsWith('0')) return true
+                val octet = label.toIntOrNull() ?: return true
+                if (octet !in 0..255) return true
+            }
+            val addr = runCatching { InetAddress.getByName(cleaned) }.getOrNull() ?: return true
+            return isPrivateOrLocalInetAddress(addr)
+        }
+
+        // Standard public FQDNs must end in an alphabetic (or punycode xn--) TLD.
+        // Reject hosts starting with 0x or ending with a non-alphabetic/numeric TLD.
+        val tld = labels.last()
+        val hasValidPublicTld = (tld.length >= 2 && tld.all { it in 'a'..'z' }) ||
+            (tld.startsWith("xn--") && tld.length > 4)
+        if (!hasValidPublicTld) {
+            return true
+        }
+        return false
+    }
+
+    private fun isNumericIpToken(label: String): Boolean {
+        if (label.isEmpty()) return false
+        if (label.startsWith("0x")) {
+            val hex = label.substring(2)
+            return hex.isNotEmpty() && hex.all { it in '0'..'9' || it in 'a'..'f' }
+        }
+        return label.all { it in '0'..'9' }
     }
 
     /**
@@ -1262,11 +1310,18 @@ object YouTubeAudioSearchClient {
 
     /**
      * Evicts the entire 4 MB thumbnail [LruCache] and clears session recommendation caches
-     * so exiting Song Mixer (Beta) leaves 0 bytes of YouTube UI caches in RAM.
+     * so exiting Song Mixer (Beta) leaves 0 bytes of YouTube UI/search caches in RAM.
      */
-    fun evictThumbnailCache() {
+    fun clearMemoryCaches() {
         thumbnailCache.evictAll()
         recommendationCache.clear()
+    }
+
+    /**
+     * Compatibility alias for [clearMemoryCaches].
+     */
+    fun evictThumbnailCache() {
+        clearMemoryCaches()
     }
 
     internal fun putThumbnailForTest(url: String, bitmap: Bitmap) {
@@ -1275,6 +1330,12 @@ object YouTubeAudioSearchClient {
     }
 
     internal fun getThumbnailCacheSizeBytes(): Int = thumbnailCache.size()
+
+    internal fun putRecommendationCacheForTest(tab: YouTubeSearchTab, tracks: List<YouTubeAudioTrack>) {
+        recommendationCache[tab] = tracks
+    }
+
+    internal fun getRecommendationCacheSizeForTest(): Int = recommendationCache.size
 
     private fun searchViaNewPipe(trimmedQuery: String): List<YouTubeAudioTrack> {
         ensureInitialized()
