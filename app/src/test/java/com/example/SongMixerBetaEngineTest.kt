@@ -2848,86 +2848,193 @@ class SongMixerBetaViewModelLifecycleTest {
     }
 
     @Test
-    fun aiRemixCoach_liveEqFilterSync_quickApply_chat_andRamWipe() {
+    fun remixCopilotManifold100T_initializesUnder1Mb_preventsBassAndVocalClash_andParsesChatOffline() {
+        val app = RuntimeEnvironment.getApplication()
+        val testDir = File(app.filesDir, "dsp_banks_test_100t").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val manifold = com.example.dsp.RemixCopilotManifold100T(testDir)
+        try {
+            assertEquals(100_000_000_000_000L, com.example.dsp.RemixCopilotManifold100T.MANIFOLD_STATE_COUNT)
+            assertTrue("100T manifold bank must initialize cleanly", manifold.ensureInitialized())
+            assertTrue(manifold.isReady)
+            assertTrue(
+                "Mapped bank must stay strictly < 1 MB (actual=${manifold.mappedBytes} bytes)",
+                manifold.mappedBytes in 100_000 until 1_048_576
+            )
+            assertEquals(manifold.mappedBytes.toLong(), manifold.allocatedBankBytes())
+
+            val deckA = com.example.model.DeckUiState(
+                deckId = MixerDeckId.DECK_A,
+                trackTitle = "Club Vocal Anthem",
+                isLoaded = true,
+                isPlaying = true,
+                detectedBpm = 126f,
+                vocalsGain = 1.15f,
+                drumsGain = 1.10f,
+                harmonicsGain = 1.00f
+            )
+            val deckB = com.example.model.DeckUiState(
+                deckId = MixerDeckId.DECK_B,
+                trackTitle = "Deep House Groove",
+                isLoaded = true,
+                isPlaying = true,
+                detectedBpm = 124f,
+                vocalsGain = 1.00f,
+                drumsGain = 1.05f,
+                harmonicsGain = 0.95f
+            )
+
+            // Deterministic 100T lookup + bass & vocal clash guard when both decks are active
+            val plan1 = manifold.solveRemixPlan(deckA, deckB, crossfader = 0.0f)
+            val plan2 = manifold.solveRemixPlan(deckA, deckB, crossfader = 0.0f)
+            assertEquals("100T preset ID must be deterministic", plan1.presetId100T, plan2.presetId100T)
+            assertTrue(plan1.presetId100T in 0L until com.example.dsp.RemixCopilotManifold100T.MANIFOLD_STATE_COUNT)
+            assertTrue(
+                "Simultaneous active DRMs must carve Deck 2 LOW EQ to prevent sub-bass phase clash (actual=${plan1.deckBTarget.eqLowGain})",
+                plan1.deckBTarget.eqLowGain <= 0.70f
+            )
+            assertTrue(
+                "Simultaneous active DRMs must engage gentle HPF on Deck 2 (actual=${plan1.deckBTarget.filterPosition})",
+                plan1.deckBTarget.filterPosition >= 0.14f
+            )
+            assertTrue(
+                "Simultaneous active VOCs must duck Deck 2 vocal / carve MID pocket (voc=${plan1.deckBTarget.vocalsGain}, mid=${plan1.deckBTarget.eqMidGain})",
+                plan1.deckBTarget.vocalsGain <= 0.35f && plan1.deckBTarget.eqMidGain <= 0.80f
+            )
+            assertTrue("Plan must provide quick-apply chips", plan1.quickActions.size >= 4)
+
+            // Offline natural-language chat parser checks
+            val mashup = manifold.parseRemixChatPrompt("Deck 1 vocals with Deck 2 beat", deckA, deckB, 0f)
+            assertTrue(mashup.plan.deckATarget.vocalsGain >= 1.10f)
+            assertTrue(mashup.plan.deckATarget.drumsMuted)
+            assertTrue(mashup.plan.deckBTarget.vocalsMuted)
+            assertTrue(mashup.plan.deckBTarget.drumsGain >= 1.10f)
+
+            val bassSwap = manifold.parseRemixChatPrompt("smooth bass swap", deckA, deckB, 0f)
+            assertTrue(bassSwap.plan.deckATarget.eqLowGain < 0.55f)
+            assertTrue(bassSwap.plan.deckATarget.filterPosition >= 0.18f)
+            assertTrue(bassSwap.plan.deckBTarget.eqLowGain >= 1.05f)
+
+            val buildUp = manifold.parseRemixChatPrompt("build up tension", deckA, deckB, 0f)
+            assertTrue(buildUp.plan.deckATarget.filterPosition >= 0.30f)
+
+            val reset = manifold.parseRemixChatPrompt("reset everything", deckA, deckB, 0f)
+            assertEquals(1.0f, reset.plan.deckATarget.vocalsGain, 1e-4f)
+            assertEquals(1.0f, reset.plan.deckATarget.eqLowGain, 1e-4f)
+            assertEquals(0.0f, reset.plan.deckATarget.filterPosition, 1e-4f)
+            assertEquals(0.0f, reset.plan.crossfaderTarget ?: -1f, 1e-4f)
+        } finally {
+            manifold.close()
+            assertFalse(manifold.isReady)
+            assertEquals(0, manifold.mappedBytes)
+            testDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aiRemixCopilot100T_masterAccessGate_liveEqFilterSync_chat_andRamWipe() {
         val app = RuntimeEnvironment.getApplication()
         val vm = com.example.viewmodel.SongMixerBetaViewModel(app)
         try {
+            // 0 MB while closed: manifold must remain null until onMixerOpened()
+            assertEquals(null, vm.getRemixCopilotManifoldForTest())
+
             vm.onMixerOpened()
             val engine = vm.getEngineForTest()!!
-            engine.loadTestPcm(MixerDeckId.DECK_A, synthSimpleToneStereo(440f, 3.0f, 0.5f), "Lead Vocal Track", bpm = 124f)
-            engine.loadTestPcm(MixerDeckId.DECK_B, synthSimpleToneStereo(220f, 3.0f, 0.5f), "Club Groove Track", bpm = 124f)
+            val manifold = vm.getRemixCopilotManifoldForTest()
+            assertNotNull("100T manifold must be created lazily on mixer open", manifold)
 
-            // 1. Live EQ + HPF auto-sync when boosting Deck 1 DRUMS
-            vm.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 1.35f)
-            waitUntil(timeoutMs = 2_000L) { vm.state.value.aiRemixCoach.currentSuggestion != null }
-            val afterDrmSync = vm.state.value
+            // Wait for background IO bank initialization (< 1 MB mapped file)
+            waitUntil(timeoutMs = 5_000L) { vm.state.value.aiCopilot.isManifoldReady }
             assertTrue(
-                "Boosting Deck 1 DRM must carve Deck 2 Low EQ (measured=${afterDrmSync.deckB.eqLowGain})",
-                afterDrmSync.deckB.eqLowGain < 0.75f
-            )
-            assertTrue(
-                "Boosting Deck 1 DRM must apply clean HPF on Deck 2 (measured=${afterDrmSync.deckB.filterPosition})",
-                afterDrmSync.deckB.filterPosition > 0.12f
-            )
-            assertTrue(
-                "AI suggestion must contain exact numeric delta lines",
-                afterDrmSync.aiRemixCoach.currentSuggestion!!.deltaLines.size >= 3
+                "Mapped 100T bank must stay strictly < 1 MB",
+                vm.state.value.aiCopilot.manifoldMappedBytes in 100_000 until 1_048_576
             )
 
-            // 2. Live EQ + LPF vocal pocket sync when boosting Deck 1 VOCALS
-            vm.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 1.30f)
-            waitUntil(timeoutMs = 2_000L) {
-                vm.state.value.aiRemixCoach.lastSyncSummary?.contains("vocal", ignoreCase = true) == true
-            }
-            val afterVocSync = vm.state.value
+            engine.loadTestPcm(MixerDeckId.DECK_A, synthSimpleToneStereo(80f, 3.0f, 0.5f), "Lead Vocal Track", bpm = 124f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, synthSimpleToneStereo(80f, 3.0f, 0.5f), "Club Groove Track", bpm = 128f)
+
+            // 1. Master AI Access defaults to OFF: changing VOC/DRM/HRM must generate suggestion WITHOUT mutating Deck B EQ/Filter
+            assertFalse("Master AI Access must default OFF", vm.state.value.aiCopilot.aiFullAccessEnabled)
+            val initialDeckBLow = vm.state.value.deckB.eqLowGain
+            val initialDeckBFilter = vm.state.value.deckB.filterPosition
+
+            vm.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 1.32f)
+            assertEquals("When AI Access OFF, Deck 2 LOW EQ must NOT be mutated", initialDeckBLow, vm.state.value.deckB.eqLowGain, 1e-4f)
+            assertEquals("When AI Access OFF, Deck 2 Filter must NOT be mutated", initialDeckBFilter, vm.state.value.deckB.filterPosition, 1e-4f)
+            assertNotNull("Floating box must still generate an active 100T suggestion", vm.state.value.aiCopilot.activeSuggestion)
+
+            // Chat when AI Access OFF: attaches plan without auto-mutating decks
+            vm.sendCopilotChatMessage("Deck 1 vocals with Deck 2 beat")
+            assertEquals(2, vm.state.value.aiCopilot.chatHistory.size)
+            val replyOff = vm.state.value.aiCopilot.chatHistory.last()
+            assertFalse(replyOff.isFromUser)
+            assertFalse("Chat must NOT auto-apply when AI Access is OFF", replyOff.autoApplied)
+            assertFalse("Deck 1 drums must remain unmuted while AI Access is OFF", vm.state.value.deckA.drumsMuted)
+
+            // Explicit 1-tap quick-apply chip works even when Master AI Access is OFF
+            val chip = vm.state.value.aiCopilot.activeSuggestion!!.quickActions
+                .first { it.id == "vocals_1_beat_2" }
+            vm.applyCopilotQuickAction(chip)
+            assertTrue(vm.state.value.deckA.drumsMuted)
+            assertTrue(vm.state.value.deckB.vocalsMuted)
+            assertTrue(vm.state.value.deckA.filterPosition >= 0.16f)
+
+            // Reset stems back to active on both decks before enabling Master AI Access
+            vm.applyCopilotPlan(
+                com.example.model.RemixSuggestionPlan(
+                    deckATarget = com.example.model.RemixDeckSettings(),
+                    deckBTarget = com.example.model.RemixDeckSettings()
+                )
+            )
+            assertEquals(1.0f, vm.state.value.deckB.eqLowGain, 1e-4f)
+            assertEquals(0.0f, vm.state.value.deckB.filterPosition, 1e-4f)
+
+            // 2. Enable Master AI Access ON: changing DRM/VOC automatically syncs complementary EQ + LPF/HPF
+            vm.setAiFullAccessEnabled(true)
+            assertTrue(vm.state.value.aiCopilot.aiFullAccessEnabled)
+
+            vm.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 1.30f)
             assertTrue(
-                "Boosting Deck 1 VOC must dip Deck 2 Mid EQ (measured=${afterVocSync.deckB.eqMidGain})",
-                afterVocSync.deckB.eqMidGain < 0.85f
+                "AI Access ON + Deck 1 DRM boost must carve Deck 2 LOW EQ (measured=${vm.state.value.deckB.eqLowGain})",
+                vm.state.value.deckB.eqLowGain <= 0.70f
             )
             assertTrue(
-                "Boosting Deck 1 VOC must nudge Deck 2 LPF (measured=${afterVocSync.deckB.filterPosition})",
-                afterVocSync.deckB.filterPosition < -0.05f
+                "AI Access ON + Deck 1 DRM boost must engage Deck 2 HPF (measured=${vm.state.value.deckB.filterPosition})",
+                vm.state.value.deckB.filterPosition >= 0.16f
             )
 
-            // 3. Disabling auto-sync prevents stem changes from modifying opposite deck EQ/Filter
-            vm.setAiEqFilterAutoSyncEnabled(false)
-            val prevDeckBFilter = vm.state.value.deckB.filterPosition
-            vm.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 1.45f)
-            assertEquals(prevDeckBFilter, vm.state.value.deckB.filterPosition, 1e-4f)
+            // Verify Engine applies 3-band EQ smoothly even in STEMS mode (no audio clipping, real low-band attenuation)
+            engine.setPlayingForTest(MixerDeckId.DECK_B, true)
+            engine.setCrossfader(1.0f) // Full Deck B
+            val carvedOut = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+            repeat(6) { engine.mixBlockZeroAlloc(carvedOut) }
+            val carvedRms = computeRms(carvedOut)
+            engine.applyDeckEqAndFilter(MixerDeckId.DECK_B, 1.0f, 1.0f, 1.0f, 0.0f)
+            val flatOut = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+            repeat(8) { engine.mixBlockZeroAlloc(flatOut) }
+            val flatRms = computeRms(flatOut)
+            assertTrue(
+                "Carved LOW EQ + HPF in STEMS mode must measurably attenuate 80 Hz sub-bass (carved=$carvedRms vs flat=$flatRms)",
+                carvedRms < flatRms * 0.78f
+            )
 
-            // 4. Open floating AI Remix Coach & apply Vocal Mashup quick action
-            vm.toggleAiRemixCoachVisible()
-            assertTrue(vm.state.value.aiRemixCoach.isVisible)
-            assertTrue(vm.state.value.aiRemixCoach.requiresFirebaseNotice.contains("Firebase", ignoreCase = true))
-            val vocalMashup = vm.state.value.aiRemixCoach.currentSuggestion!!.quickActions
-                .first { it.id == "vocal_mashup_d1" }
-            vm.applyAiRemixQuickAction(vocalMashup)
-            assertEquals(1.20f, vm.state.value.deckA.vocalsGain, 1e-3f)
-            assertEquals(0.10f, vm.state.value.deckB.vocalsGain, 1e-3f)
-            assertEquals(1.12f, vm.state.value.deckB.drumsGain, 1e-3f)
-            assertEquals(0.16f, vm.state.value.deckA.filterPosition, 1e-3f)
-            assertEquals(-0.14f, vm.state.value.deckB.filterPosition, 1e-3f)
+            // Chat when AI Access ON: auto-applies directly to mixer settings
+            vm.sendCopilotChatMessage("smooth bass swap")
+            val replyOn = vm.state.value.aiCopilot.chatHistory.last()
+            assertTrue("Chat must auto-apply when AI Access is ON", replyOn.autoApplied)
+            assertTrue(vm.state.value.deckA.eqLowGain < 0.55f)
+            assertTrue(vm.state.value.deckB.drumsGain >= 1.15f)
 
-            // 5. Chat with AI -> clearly labeled sample reply with 1-tap Apply action
-            vm.sendAiRemixChatMessage("Fix muddy bass and lock drums on Deck 2")
-            waitUntil(timeoutMs = 2_000L) {
-                vm.state.value.aiRemixCoach.chatMessages.size == 2 && !vm.state.value.aiRemixCoach.isSendingChat
-            }
-            val aiReply = vm.state.value.aiRemixCoach.chatMessages.last()
-            assertFalse(aiReply.isFromUser)
-            assertTrue("Placeholder AI chat reply must be clearly labeled", aiReply.isSamplePlaceholder)
-            assertTrue(aiReply.text.contains("Firebase", ignoreCase = true))
-            assertTrue("AI chat reply must attach an actionable quick-apply mix", aiReply.suggestedAction != null)
-
-            vm.applyAiRemixQuickAction(aiReply.suggestedAction!!)
-            assertEquals(1.18f, vm.state.value.deckB.drumsGain, 1e-3f)
-            assertEquals(0.28f, vm.state.value.deckA.filterPosition, 1e-3f)
-
-            // 6. Mixer exit wipes all AI coach chat & suggestion state from RAM
+            // 3. exitAndEraseAllRam() closes 100T manifold and wipes chat, suggestions, and access state
             vm.exitAndEraseAllRam()
-            assertFalse(vm.state.value.aiRemixCoach.isVisible)
-            assertTrue(vm.state.value.aiRemixCoach.chatMessages.isEmpty())
-            assertEquals(null, vm.state.value.aiRemixCoach.currentSuggestion)
+            assertEquals(null, vm.getRemixCopilotManifoldForTest())
+            assertFalse("Manifold reader must be closed on mixer exit", manifold!!.isReady)
+            assertFalse(vm.state.value.aiCopilot.aiFullAccessEnabled)
+            assertEquals(null, vm.state.value.aiCopilot.activeSuggestion)
+            assertTrue(vm.state.value.aiCopilot.chatHistory.isEmpty())
         } finally {
             vm.exitAndEraseAllRam()
         }

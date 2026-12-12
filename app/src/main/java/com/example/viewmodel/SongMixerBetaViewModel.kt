@@ -21,6 +21,7 @@ import com.example.data.PlaceholderMixerAiRemixRepository
 import com.example.data.YouTubeAudioSearchClient
 import com.example.data.YouTubeAudioTrack
 import com.example.dsp.NeuralStemSeparator
+import com.example.dsp.RemixCopilotManifold100T
 import com.example.dsp.SongMixerBetaEngine
 import com.example.model.AiMixChatMessage
 import com.example.model.AiRemixCoachState
@@ -33,7 +34,11 @@ import com.example.model.HybridMixerMode
 import com.example.model.LiveDjFxState
 import com.example.model.LiveStemFocus
 import com.example.model.MediaTrackInfo
+import com.example.model.MixerAiChatMessage
+import com.example.model.MixerAiCopilotState
 import com.example.model.MixerDeckId
+import com.example.model.RemixQuickAction
+import com.example.model.RemixSuggestionPlan
 import com.example.model.SongMixerBetaState
 import com.example.model.YouTubeSearchTab
 import org.json.JSONArray
@@ -101,6 +106,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     @Volatile internal var aiRemixRepository: MixerAiRemixRepository = PlaceholderMixerAiRemixRepository()
     @Volatile private var aiCoachState: AiRemixCoachState = AiRemixCoachState()
+    @Volatile private var remixCopilotManifold: RemixCopilotManifold100T? = null
+    @Volatile private var aiCopilotState: MixerAiCopilotState = MixerAiCopilotState()
     private var aiChatMsgCounter: Int = 0
 
     private val _state = MutableStateFlow(SongMixerBetaState())
@@ -120,6 +127,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     private var deckBSepJob: Job? = null
     private var modelDownloadJob: Job? = null
     private var prewarmJob: Job? = null
+    private var copilotInitJob: Job? = null
     private var aiSuggestionJob: Job? = null
     private var aiChatJob: Job? = null
 
@@ -208,6 +216,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     internal fun getNeuralSeparatorForTest(): NeuralStemSeparator? = neuralSeparator
 
+    internal fun getRemixCopilotManifoldForTest(): RemixCopilotManifold100T? = remixCopilotManifold
+
     internal fun hasActivePreviewPlayerForTest(): Boolean =
         synchronized(previewPlayerLock) { previewMediaPlayer != null }
 
@@ -226,8 +236,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     /**
-     * Lazily allocates [SongMixerBetaEngine] and [NeuralStemSeparator] only when Song Mixer (Beta)
-     * is actually opened, ensuring 0 MB mixer RAM allocation while closed.
+     * Lazily allocates [SongMixerBetaEngine], [NeuralStemSeparator], and [RemixCopilotManifold100T]
+     * only when Song Mixer (Beta) is actually opened, ensuring 0 MB mixer RAM allocation while closed.
      */
     fun onMixerOpened() {
         if (isExitingAndWiping) return
@@ -243,6 +253,35 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         }
         val sep = neuralSeparator ?: NeuralStemSeparator(app).also { neuralSeparator = it }
         isNeuralModelDownloaded = sep.isModelDownloaded()
+
+        val manifold = remixCopilotManifold ?: RemixCopilotManifold100T(
+            bankDir = File(app.filesDir, "dsp_banks")
+        ).also { remixCopilotManifold = it }
+        if (!manifold.isReady && copilotInitJob?.isActive != true) {
+            copilotInitJob = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val ready = manifold.ensureInitialized()
+                    if (!isExitingAndWiping && remixCopilotManifold === manifold) {
+                        val snap = engine?.snapshotState()
+                        val initialPlan = if (snap != null) {
+                            manifold.solveRemixPlan(snap.deckA, snap.deckB, snap.crossfader)
+                        } else {
+                            null
+                        }
+                        aiCopilotState = aiCopilotState.copy(
+                            isManifoldReady = ready,
+                            manifoldMappedBytes = manifold.mappedBytes,
+                            activeSuggestion = aiCopilotState.activeSuggestion ?: initialPlan
+                        )
+                        syncSnapshot()
+                    }
+                } catch (_: CancellationException) {
+                    // Cancelled cleanly on mixer exit
+                } catch (_: Throwable) {
+                    // Safe analytic fallback remains active
+                }
+            }
+        }
         registerRuntimeCallbacks()
         syncSnapshot()
         updateTickerState()
@@ -1383,79 +1422,305 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     fun setStemGain(deck: MixerDeckId, slot: SongMixerBetaEngine.StemSlot, gain: Float) {
         engine?.setStemGain(deck, slot, gain)
-        onStemAdjustedSyncAndSuggest(deck, slot)
+        onStemAdjustedForCopilot(deck, slot)
         syncSnapshot()
     }
 
     fun toggleStemMute(deck: MixerDeckId, slot: SongMixerBetaEngine.StemSlot) {
         engine?.toggleStemMute(deck, slot)
-        onStemAdjustedSyncAndSuggest(deck, slot)
+        onStemAdjustedForCopilot(deck, slot)
         syncSnapshot()
     }
 
     fun toggleStemSolo(deck: MixerDeckId, slot: SongMixerBetaEngine.StemSlot) {
         engine?.toggleStemSolo(deck, slot)
-        onStemAdjustedSyncAndSuggest(deck, slot)
+        onStemAdjustedForCopilot(deck, slot)
         syncSnapshot()
     }
 
-    // --- Floating AI Remix Coach: EQ/LPF/HPF Auto-Sync, Quick Suggestions & Chat ---
+    // --- 100T AI Remix Copilot: Master Access Toggle, Live EQ+LPF/HPF Sync, Quick Apply & Chat ---
 
-    fun toggleAiRemixCoachVisible() {
+    fun setAiFullAccessEnabled(enabled: Boolean) {
         if (isExitingAndWiping) return
-        val nextVisible = !aiCoachState.isVisible
-        aiCoachState = aiCoachState.copy(
-            isVisible = nextVisible,
-            isExpanded = if (nextVisible) true else aiCoachState.isExpanded
+        aiCopilotState = aiCopilotState.copy(aiFullAccessEnabled = enabled)
+        val activeEngine = engine
+        val manifold = remixCopilotManifold
+        if (activeEngine != null && manifold != null) {
+            val snap = activeEngine.snapshotState()
+            val plan = manifold.solveRemixPlan(snap.deckA, snap.deckB, snap.crossfader)
+            if (enabled) {
+                activeEngine.applyDeckEqAndFilter(
+                    deck = MixerDeckId.DECK_A,
+                    eqLowGain = plan.deckATarget.eqLowGain,
+                    eqMidGain = plan.deckATarget.eqMidGain,
+                    eqHighGain = plan.deckATarget.eqHighGain,
+                    filterPosition = plan.deckATarget.filterPosition
+                )
+                activeEngine.applyDeckEqAndFilter(
+                    deck = MixerDeckId.DECK_B,
+                    eqLowGain = plan.deckBTarget.eqLowGain,
+                    eqMidGain = plan.deckBTarget.eqMidGain,
+                    eqHighGain = plan.deckBTarget.eqHighGain,
+                    filterPosition = plan.deckBTarget.filterPosition
+                )
+                activeEngine.setStatusMessage("AI Access ON — Live 100T EQ & Filter Sync active")
+                aiCopilotState = aiCopilotState.copy(
+                    activeSuggestion = plan,
+                    lastAppliedSummary = "Live Sync: ${plan.summary}"
+                )
+            } else {
+                activeEngine.setStatusMessage("AI Access OFF — suggestions only (manual control)")
+                aiCopilotState = aiCopilotState.copy(activeSuggestion = plan)
+            }
+        }
+        syncSnapshot()
+    }
+
+    fun toggleAiFullAccessEnabled() {
+        setAiFullAccessEnabled(!aiCopilotState.aiFullAccessEnabled)
+    }
+
+    fun setCopilotFloatingBoxExpanded(expanded: Boolean) {
+        if (isExitingAndWiping) return
+        aiCopilotState = aiCopilotState.copy(isFloatingBoxExpanded = expanded)
+        if (expanded && aiCopilotState.activeSuggestion == null) {
+            refreshCopilotSuggestion()
+        }
+        syncSnapshot()
+    }
+
+    fun toggleCopilotFloatingBoxExpanded() {
+        setCopilotFloatingBoxExpanded(!aiCopilotState.isFloatingBoxExpanded)
+    }
+
+    fun setCopilotChatOpen(open: Boolean) {
+        if (isExitingAndWiping) return
+        aiCopilotState = aiCopilotState.copy(
+            isFloatingBoxExpanded = if (open) true else aiCopilotState.isFloatingBoxExpanded,
+            isChatOpen = open
         )
         syncSnapshot()
-        if (nextVisible && aiCoachState.currentSuggestion == null) {
-            refreshAiRemixSuggestion(changedDeck = null, changedSlot = null)
+    }
+
+    fun toggleCopilotChatOpen() {
+        setCopilotChatOpen(!aiCopilotState.isChatOpen)
+    }
+
+    fun refreshCopilotSuggestion(
+        changedDeck: MixerDeckId? = null,
+        changedSlot: SongMixerBetaEngine.StemSlot? = null
+    ) {
+        if (isExitingAndWiping) return
+        val activeEngine = engine ?: return
+        val manifold = remixCopilotManifold ?: return
+        val snap = activeEngine.snapshotState()
+        val plan = manifold.solveRemixPlan(
+            deckA = snap.deckA,
+            deckB = snap.deckB,
+            crossfader = snap.crossfader,
+            changedDeck = changedDeck,
+            changedSlot = changedSlot
+        )
+        aiCopilotState = aiCopilotState.copy(
+            isManifoldReady = manifold.isReady,
+            manifoldMappedBytes = manifold.mappedBytes,
+            activeSuggestion = plan
+        )
+        syncSnapshot()
+    }
+
+    fun applyCopilotQuickAction(action: RemixQuickAction) {
+        val activeEngine = engine ?: return
+        if (isExitingAndWiping) return
+        activeEngine.applyDeckRemixSettings(
+            deck = MixerDeckId.DECK_A,
+            settings = action.deckATarget,
+            applyStems = action.applyStems,
+            applyEqAndFilter = action.applyEqAndFilter
+        )
+        activeEngine.applyDeckRemixSettings(
+            deck = MixerDeckId.DECK_B,
+            settings = action.deckBTarget,
+            applyStems = action.applyStems,
+            applyEqAndFilter = action.applyEqAndFilter
+        )
+        action.crossfaderTarget?.let { xf ->
+            activeEngine.setCrossfader(xf)
+        }
+        action.syncBpmTargetDeck?.let { syncDeck ->
+            val snap = activeEngine.snapshotState()
+            if (snap.deckA.isLoaded && snap.deckB.isLoaded) {
+                activeEngine.syncDeckBpm(syncDeck)
+            }
+        }
+        activeEngine.setStatusMessage("100T Copilot Applied: ${action.label}")
+        val snapAfter = activeEngine.snapshotState()
+        val refreshed = remixCopilotManifold?.solveRemixPlan(
+            snapAfter.deckA,
+            snapAfter.deckB,
+            snapAfter.crossfader
+        )
+        aiCopilotState = aiCopilotState.copy(
+            lastAppliedSummary = "${action.label}: ${action.shortSummary}",
+            activeSuggestion = refreshed ?: aiCopilotState.activeSuggestion
+        )
+        syncSnapshot()
+    }
+
+    fun applyCopilotPlan(plan: RemixSuggestionPlan, applyStems: Boolean = true) {
+        val activeEngine = engine ?: return
+        if (isExitingAndWiping) return
+        activeEngine.applyDeckRemixSettings(
+            deck = MixerDeckId.DECK_A,
+            settings = plan.deckATarget,
+            applyStems = applyStems,
+            applyEqAndFilter = true
+        )
+        activeEngine.applyDeckRemixSettings(
+            deck = MixerDeckId.DECK_B,
+            settings = plan.deckBTarget,
+            applyStems = applyStems,
+            applyEqAndFilter = true
+        )
+        plan.crossfaderTarget?.let { xf ->
+            activeEngine.setCrossfader(xf)
+        }
+        plan.syncBpmTargetDeck?.let { syncDeck ->
+            val snap = activeEngine.snapshotState()
+            if (snap.deckA.isLoaded && snap.deckB.isLoaded) {
+                activeEngine.syncDeckBpm(syncDeck)
+            }
+        }
+        activeEngine.setStatusMessage("100T Copilot Applied: ${plan.archetypeLabel}")
+        aiCopilotState = aiCopilotState.copy(
+            lastAppliedSummary = "Applied ${plan.archetypeLabel}",
+            activeSuggestion = plan
+        )
+        syncSnapshot()
+    }
+
+    fun sendCopilotChatMessage(rawPrompt: String) {
+        val clean = rawPrompt.trim()
+        if (clean.isEmpty() || isExitingAndWiping) return
+        val activeEngine = engine ?: return
+        val manifold = remixCopilotManifold ?: return
+
+        val userMsg = MixerAiChatMessage(
+            id = "u_${++aiChatMsgCounter}",
+            isFromUser = true,
+            text = clean
+        )
+        val snap = activeEngine.snapshotState()
+        val resolution = manifold.parseRemixChatPrompt(
+            rawPrompt = clean,
+            deckA = snap.deckA,
+            deckB = snap.deckB,
+            crossfader = snap.crossfader
+        )
+        val autoApply = aiCopilotState.aiFullAccessEnabled
+        if (autoApply) {
+            activeEngine.applyDeckRemixSettings(
+                deck = MixerDeckId.DECK_A,
+                settings = resolution.plan.deckATarget,
+                applyStems = true,
+                applyEqAndFilter = true
+            )
+            activeEngine.applyDeckRemixSettings(
+                deck = MixerDeckId.DECK_B,
+                settings = resolution.plan.deckBTarget,
+                applyStems = true,
+                applyEqAndFilter = true
+            )
+            resolution.plan.crossfaderTarget?.let { activeEngine.setCrossfader(it) }
+            resolution.plan.syncBpmTargetDeck?.let { syncDeck ->
+                if (snap.deckA.isLoaded && snap.deckB.isLoaded) {
+                    activeEngine.syncDeckBpm(syncDeck)
+                }
+            }
+            activeEngine.setStatusMessage("AI Copilot Auto-Applied: ${resolution.plan.archetypeLabel}")
+        }
+
+        val aiMsg = MixerAiChatMessage(
+            id = "a_${++aiChatMsgCounter}",
+            isFromUser = false,
+            text = resolution.replyText,
+            plan = resolution.plan,
+            autoApplied = autoApply
+        )
+        val updatedHistory = (aiCopilotState.chatHistory + userMsg + aiMsg)
+            .takeLast(MAX_AI_CHAT_MESSAGES)
+        aiCopilotState = aiCopilotState.copy(
+            isFloatingBoxExpanded = true,
+            isChatOpen = true,
+            activeSuggestion = resolution.plan,
+            lastAppliedSummary = if (autoApply) "Auto-Applied: ${resolution.plan.archetypeLabel}" else aiCopilotState.lastAppliedSummary,
+            chatHistory = updatedHistory
+        )
+        syncSnapshot()
+    }
+
+    private fun onStemAdjustedForCopilot(
+        deck: MixerDeckId,
+        slot: SongMixerBetaEngine.StemSlot
+    ) {
+        val activeEngine = engine ?: return
+        val manifold = remixCopilotManifold ?: return
+        if (isExitingAndWiping) return
+        val snap = activeEngine.snapshotState()
+        val plan = manifold.solveRemixPlan(
+            deckA = snap.deckA,
+            deckB = snap.deckB,
+            crossfader = snap.crossfader,
+            changedDeck = deck,
+            changedSlot = slot
+        )
+        if (aiCopilotState.aiFullAccessEnabled) {
+            activeEngine.applyDeckEqAndFilter(
+                deck = MixerDeckId.DECK_A,
+                eqLowGain = plan.deckATarget.eqLowGain,
+                eqMidGain = plan.deckATarget.eqMidGain,
+                eqHighGain = plan.deckATarget.eqHighGain,
+                filterPosition = plan.deckATarget.filterPosition
+            )
+            activeEngine.applyDeckEqAndFilter(
+                deck = MixerDeckId.DECK_B,
+                eqLowGain = plan.deckBTarget.eqLowGain,
+                eqMidGain = plan.deckBTarget.eqMidGain,
+                eqHighGain = plan.deckBTarget.eqHighGain,
+                filterPosition = plan.deckBTarget.filterPosition
+            )
+            aiCopilotState = aiCopilotState.copy(
+                activeSuggestion = plan,
+                lastAppliedSummary = "Live EQ/Filter Sync: ${plan.summary}"
+            )
+        } else {
+            // Master AI Access is OFF: NEVER mutate either deck's EQ or LPF/HPF automatically.
+            aiCopilotState = aiCopilotState.copy(activeSuggestion = plan)
         }
     }
 
+    // Legacy compatibility delegates
+    fun toggleAiRemixCoachVisible() {
+        toggleCopilotFloatingBoxExpanded()
+    }
+
     fun setAiRemixCoachExpanded(expanded: Boolean) {
-        if (isExitingAndWiping) return
-        aiCoachState = aiCoachState.copy(isExpanded = expanded)
-        syncSnapshot()
+        setCopilotFloatingBoxExpanded(expanded)
     }
 
     fun setAiRemixCoachTab(tab: Int) {
-        if (isExitingAndWiping) return
-        aiCoachState = aiCoachState.copy(activeTab = tab.coerceIn(0, 1))
-        syncSnapshot()
+        setCopilotChatOpen(tab == 1)
     }
 
     fun setAiEqFilterAutoSyncEnabled(enabled: Boolean) {
-        if (isExitingAndWiping) return
-        aiCoachState = aiCoachState.copy(autoEqFilterSyncEnabled = enabled)
-        syncSnapshot()
+        setAiFullAccessEnabled(enabled)
     }
 
     fun refreshAiRemixSuggestion(
         changedDeck: MixerDeckId? = null,
         changedSlot: SongMixerBetaEngine.StemSlot? = null
     ) {
-        if (isExitingAndWiping) return
-        val snapshot = buildMergedState()
-        aiSuggestionJob?.cancel()
-        aiCoachState = aiCoachState.copy(isLoadingSuggestion = true)
-        syncSnapshot()
-        aiSuggestionJob = viewModelScope.launch {
-            val suggestion = try {
-                aiRemixRepository.suggestRemixAdjustments(snapshot, changedDeck, changedSlot)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                null
-            }
-            if (isExitingAndWiping) return@launch
-            aiCoachState = aiCoachState.copy(
-                isLoadingSuggestion = false,
-                currentSuggestion = suggestion ?: aiCoachState.currentSuggestion
-            )
-            syncSnapshot()
-        }
+        refreshCopilotSuggestion(changedDeck, changedSlot)
     }
 
     fun applyAiRemixQuickAction(action: AiRemixQuickAction) {
@@ -1465,89 +1730,11 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         applyDeckMixTarget(activeEngine, MixerDeckId.DECK_A, snap.deckA, action.deckATarget)
         applyDeckMixTarget(activeEngine, MixerDeckId.DECK_B, snap.deckB, action.deckBTarget)
         activeEngine.setStatusMessage("AI Applied: ${action.label}")
-        aiCoachState = aiCoachState.copy(
-            lastSyncSummary = "Applied ${action.label}: ${action.deltaSummary}"
-        )
         syncSnapshot()
-        refreshAiRemixSuggestion(changedDeck = null, changedSlot = null)
     }
 
     fun sendAiRemixChatMessage(rawMessage: String) {
-        val clean = rawMessage.trim()
-        if (clean.isEmpty() || isExitingAndWiping) return
-        val userMsg = AiMixChatMessage(
-            id = "u_${++aiChatMsgCounter}",
-            isFromUser = true,
-            text = clean
-        )
-        val historyBefore = aiCoachState.chatMessages
-        val updatedWithUser = (historyBefore + userMsg).takeLast(MAX_AI_CHAT_MESSAGES)
-        aiCoachState = aiCoachState.copy(
-            isVisible = true,
-            isExpanded = true,
-            activeTab = 1,
-            isSendingChat = true,
-            chatMessages = updatedWithUser
-        )
-        syncSnapshot()
-
-        val snapshot = buildMergedState()
-        aiChatJob?.cancel()
-        aiChatJob = viewModelScope.launch {
-            val reply = try {
-                aiRemixRepository.sendChatMessage(clean, snapshot, updatedWithUser)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                com.example.data.AiMixChatReply(
-                    text = "Unable to generate AI mix advice (${t.message?.take(48) ?: "error"}).",
-                    suggestedAction = null,
-                    isSamplePlaceholder = !aiRemixRepository.isCloudGeminiConnected
-                )
-            }
-            if (isExitingAndWiping) return@launch
-            val aiMsg = AiMixChatMessage(
-                id = "a_${++aiChatMsgCounter}",
-                isFromUser = false,
-                text = reply.text,
-                suggestedAction = reply.suggestedAction,
-                isSamplePlaceholder = reply.isSamplePlaceholder
-            )
-            aiCoachState = aiCoachState.copy(
-                isSendingChat = false,
-                chatMessages = (aiCoachState.chatMessages + aiMsg).takeLast(MAX_AI_CHAT_MESSAGES)
-            )
-            syncSnapshot()
-        }
-    }
-
-    private fun onStemAdjustedSyncAndSuggest(
-        deck: MixerDeckId,
-        slot: SongMixerBetaEngine.StemSlot
-    ) {
-        val activeEngine = engine ?: return
-        if (isExitingAndWiping) return
-        if (aiCoachState.autoEqFilterSyncEnabled) {
-            val snap = activeEngine.snapshotState()
-            val sync = aiRemixRepository.computeLiveEqFilterSync(
-                deckA = snap.deckA,
-                deckB = snap.deckB,
-                changedDeck = deck,
-                changedSlot = slot
-            )
-            activeEngine.setClassicEqGain(MixerDeckId.DECK_A, SongMixerBetaEngine.EqSlot.LOW, sync.deckAEqLow)
-            activeEngine.setClassicEqGain(MixerDeckId.DECK_A, SongMixerBetaEngine.EqSlot.MID, sync.deckAEqMid)
-            activeEngine.setClassicEqGain(MixerDeckId.DECK_A, SongMixerBetaEngine.EqSlot.HIGH, sync.deckAEqHigh)
-            activeEngine.setFilterPosition(MixerDeckId.DECK_A, sync.deckAFilter)
-            activeEngine.setClassicEqGain(MixerDeckId.DECK_B, SongMixerBetaEngine.EqSlot.LOW, sync.deckBEqLow)
-            activeEngine.setClassicEqGain(MixerDeckId.DECK_B, SongMixerBetaEngine.EqSlot.MID, sync.deckBEqMid)
-            activeEngine.setClassicEqGain(MixerDeckId.DECK_B, SongMixerBetaEngine.EqSlot.HIGH, sync.deckBEqHigh)
-            activeEngine.setFilterPosition(MixerDeckId.DECK_B, sync.deckBFilter)
-            aiCoachState = aiCoachState.copy(lastSyncSummary = sync.summary)
-        }
-        if (aiCoachState.isVisible || aiCoachState.autoEqFilterSyncEnabled) {
-            refreshAiRemixSuggestion(changedDeck = deck, changedSlot = slot)
-        }
+        sendCopilotChatMessage(rawMessage)
     }
 
     private fun applyDeckMixTarget(
@@ -1702,6 +1889,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             modelDownloadJob = null
             prewarmJob?.cancel()
             prewarmJob = null
+            copilotInitJob?.cancel()
+            copilotInitJob = null
             aiSuggestionJob?.cancel()
             aiSuggestionJob = null
             aiChatJob?.cancel()
@@ -1728,8 +1917,13 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             deckASepState = DeckSeparationProgress()
             deckBSepState = DeckSeparationProgress()
             aiCoachState = AiRemixCoachState()
+            aiCopilotState = MixerAiCopilotState()
             resumeDeckAOnFocusGain = false
             resumeDeckBOnFocusGain = false
+
+            val activeManifold = remixCopilotManifold
+            remixCopilotManifold = null
+            activeManifold?.close()
 
             val activeSep = neuralSeparator
             neuralSeparator = null
@@ -1870,7 +2064,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 isNeuralModelDownloaded = isNeuralModelDownloaded,
                 isDownloadingNeuralModel = isDownloadingNeuralModel,
                 neuralModelDownloadProgress = neuralModelDownloadProgress,
-                aiRemixCoach = aiCoachState
+                aiRemixCoach = aiCoachState,
+                aiCopilot = aiCopilotState
             )
         }
         val base = activeEngine.snapshotState()
@@ -1905,7 +2100,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             isNeuralModelDownloaded = isNeuralModelDownloaded,
             isDownloadingNeuralModel = isDownloadingNeuralModel,
             neuralModelDownloadProgress = neuralModelDownloadProgress,
-            aiRemixCoach = aiCoachState
+            aiRemixCoach = aiCoachState,
+            aiCopilot = aiCopilotState
         )
     }
 

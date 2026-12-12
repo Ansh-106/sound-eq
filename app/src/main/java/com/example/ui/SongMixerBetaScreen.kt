@@ -78,10 +78,12 @@ import com.example.model.HybridMixerMode
 import com.example.model.LiveStemFocus
 import com.example.model.AiRemixQuickAction
 import com.example.model.MixerDeckId
+import com.example.model.RemixQuickAction
+import com.example.model.RemixSuggestionPlan
 import com.example.model.SongMixerBetaState
 import com.example.model.YouTubeSearchTab
 import com.example.ui.components.DeckTurntableDisc
-import com.example.ui.components.FloatingAiRemixCoachBox
+import com.example.ui.components.MixerAiCopilotOverlay
 import com.example.ui.components.YouTubeSearchModalOverlay
 import com.example.ui.theme.LocalStudioColors
 import com.example.viewmodel.SongMixerBetaViewModel
@@ -158,7 +160,13 @@ fun SongMixerBetaScreen(
     onSetAiEqFilterAutoSync: ((Boolean) -> Unit)? = null,
     onRefreshAiRemixSuggestion: (() -> Unit)? = null,
     onApplyAiRemixQuickAction: ((AiRemixQuickAction) -> Unit)? = null,
-    onSendAiRemixChatMessage: ((String) -> Unit)? = null
+    onSendAiRemixChatMessage: ((String) -> Unit)? = null,
+    onToggleAiFullAccess: ((Boolean) -> Unit)? = null,
+    onSetCopilotExpanded: ((Boolean) -> Unit)? = null,
+    onToggleCopilotChat: (() -> Unit)? = null,
+    onApplyCopilotQuickAction: ((RemixQuickAction) -> Unit)? = null,
+    onApplyCopilotPlan: ((RemixSuggestionPlan) -> Unit)? = null,
+    onSendCopilotChatMessage: ((String) -> Unit)? = null
 ) {
     // Preserve hybrid mode, deck mode & curve toggles across configuration changes via rememberSaveable
     var savedHybridModeId by rememberSaveable { mutableStateOf(state.mode.id) }
@@ -475,44 +483,40 @@ fun SongMixerBetaScreen(
             }
         }
 
-        // Draggable Floating AI Remix Coach Box (EQ/LPF-HPF Sync, Quick Apply & Chat)
-        if (staticState.mode == HybridMixerMode.DUAL_DECK && staticState.aiRemixCoach.isVisible) {
-            val handleToggleSync: (Boolean) -> Unit = onSetAiEqFilterAutoSync ?: { enabled ->
-                SongMixerBetaViewModel.activeInstance?.setAiEqFilterAutoSyncEnabled(enabled)
+        // Draggable, Collapsible Matte 100T AI Remix Copilot Overlay
+        if (staticState.mode == HybridMixerMode.DUAL_DECK) {
+            val handleMasterAccess: (Boolean) -> Unit = onToggleAiFullAccess ?: { enabled ->
+                SongMixerBetaViewModel.activeInstance?.setAiFullAccessEnabled(enabled)
             }
-            val handleSetExpanded: (Boolean) -> Unit = onSetAiRemixCoachExpanded ?: { expanded ->
-                SongMixerBetaViewModel.activeInstance?.setAiRemixCoachExpanded(expanded)
+            val handleSetExpanded: (Boolean) -> Unit = onSetCopilotExpanded ?: { expanded ->
+                SongMixerBetaViewModel.activeInstance?.setCopilotFloatingBoxExpanded(expanded)
             }
-            val handleSelectTab: (Int) -> Unit = onSetAiRemixCoachTab ?: { tab ->
-                SongMixerBetaViewModel.activeInstance?.setAiRemixCoachTab(tab)
+            val handleToggleChat: () -> Unit = onToggleCopilotChat ?: {
+                SongMixerBetaViewModel.activeInstance?.toggleCopilotChatOpen()
             }
-            val handleRefresh: () -> Unit = onRefreshAiRemixSuggestion ?: {
-                SongMixerBetaViewModel.activeInstance?.refreshAiRemixSuggestion()
+            val handleApplyQuick: (RemixQuickAction) -> Unit = onApplyCopilotQuickAction ?: { action ->
+                SongMixerBetaViewModel.activeInstance?.applyCopilotQuickAction(action)
             }
-            val handleApplyAction: (AiRemixQuickAction) -> Unit = onApplyAiRemixQuickAction ?: { action ->
-                SongMixerBetaViewModel.activeInstance?.applyAiRemixQuickAction(action)
+            val handleApplyPlan: (RemixSuggestionPlan) -> Unit = onApplyCopilotPlan ?: { plan ->
+                SongMixerBetaViewModel.activeInstance?.applyCopilotPlan(plan)
             }
-            val handleSendChat: (String) -> Unit = onSendAiRemixChatMessage ?: { msg ->
-                SongMixerBetaViewModel.activeInstance?.sendAiRemixChatMessage(msg)
-            }
-            val handleDismissCoach: () -> Unit = onToggleAiRemixCoach ?: {
-                SongMixerBetaViewModel.activeInstance?.toggleAiRemixCoachVisible()
+            val handleSendChat: (String) -> Unit = onSendCopilotChatMessage ?: { prompt ->
+                SongMixerBetaViewModel.activeInstance?.sendCopilotChatMessage(prompt)
             }
 
-            FloatingAiRemixCoachBox(
-                coachState = staticState.aiRemixCoach,
+            MixerAiCopilotOverlay(
+                copilotState = staticState.aiCopilot,
                 maxContainerWidth = maxWidth,
                 maxContainerHeight = maxHeight,
-                onToggleAutoSync = handleToggleSync,
+                onToggleMasterAiAccess = handleMasterAccess,
                 onSetExpanded = handleSetExpanded,
-                onSelectTab = handleSelectTab,
-                onRefreshSuggestion = handleRefresh,
-                onApplyQuickAction = handleApplyAction,
+                onToggleChatOpen = handleToggleChat,
+                onApplyQuickAction = handleApplyQuick,
+                onApplyPlan = handleApplyPlan,
                 onSendChatMessage = handleSendChat,
-                onDismiss = handleDismissCoach,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(top = 48.dp, end = 8.dp)
+                    .padding(top = 46.dp, end = 8.dp)
             )
         }
     }
@@ -687,13 +691,14 @@ private fun SlimConsoleTopStrip(
                     )
                 }
             }
-            // Floating AI Remix Coach button (EQ/LPF-HPF Sync + Suggestions + Chat)
-            val coachOpen = state.aiRemixCoach.isVisible
-            val coachAccent = MaterialTheme.colorScheme.primary
+            // Floating 100T AI Remix Copilot expand/collapse button
+            val copilotExpanded = state.aiCopilot.isFloatingBoxExpanded
+            val copilotAccessOn = state.aiCopilot.aiFullAccessEnabled
+            val copilotAccent = if (copilotAccessOn) studioColors.liveEmerald else MaterialTheme.colorScheme.primary
             Surface(
-                color = if (coachOpen) coachAccent.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceVariant,
+                color = if (copilotExpanded || copilotAccessOn) copilotAccent.copy(alpha = 0.20f) else MaterialTheme.colorScheme.surfaceVariant,
                 shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(0.8.dp, if (coachOpen) coachAccent else studioColors.cardBorder),
+                border = BorderStroke(0.8.dp, if (copilotExpanded || copilotAccessOn) copilotAccent else studioColors.cardBorder),
                 modifier = Modifier
                     .height(32.dp)
                     .clip(RoundedCornerShape(8.dp))
@@ -707,18 +712,18 @@ private fun SlimConsoleTopStrip(
                 ) {
                     Icon(
                         imageVector = Icons.Filled.AutoAwesome,
-                        contentDescription = "Open AI Remix Coach",
-                        tint = if (coachOpen) coachAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        contentDescription = "Toggle 100T AI Remix Copilot",
+                        tint = if (copilotExpanded || copilotAccessOn) copilotAccent else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(12.dp)
                     )
                     Text(
-                        text = "AI MIX",
+                        text = if (copilotAccessOn) "100T ON" else "100T AI",
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold
                         ),
-                        color = if (coachOpen) coachAccent else MaterialTheme.colorScheme.onSurface,
+                        color = if (copilotExpanded || copilotAccessOn) copilotAccent else MaterialTheme.colorScheme.onSurface,
                         maxLines = 1
                     )
                 }

@@ -275,6 +275,67 @@ data class AiRemixCoachState(
 )
 
 @Immutable
+data class RemixDeckSettings(
+    val vocalsGain: Float = 1.0f,
+    val drumsGain: Float = 1.0f,
+    val harmonicsGain: Float = 1.0f,
+    val vocalsMuted: Boolean = false,
+    val drumsMuted: Boolean = false,
+    val harmonicsMuted: Boolean = false,
+    val eqLowGain: Float = 1.0f,
+    val eqMidGain: Float = 1.0f,
+    val eqHighGain: Float = 1.0f,
+    val filterPosition: Float = 0.0f
+)
+
+@Immutable
+data class RemixQuickAction(
+    val id: String,
+    val label: String,
+    val shortSummary: String,
+    val deckATarget: RemixDeckSettings,
+    val deckBTarget: RemixDeckSettings,
+    val crossfaderTarget: Float? = null,
+    val syncBpmTargetDeck: MixerDeckId? = null,
+    val applyStems: Boolean = true,
+    val applyEqAndFilter: Boolean = true
+)
+
+@Immutable
+data class RemixSuggestionPlan(
+    val presetId100T: Long = 0L,
+    val archetypeLabel: String = "100T Studio Blend",
+    val summary: String = "",
+    val deltaLines: List<String> = emptyList(),
+    val deckATarget: RemixDeckSettings = RemixDeckSettings(),
+    val deckBTarget: RemixDeckSettings = RemixDeckSettings(),
+    val crossfaderTarget: Float? = null,
+    val syncBpmTargetDeck: MixerDeckId? = null,
+    val quickActions: List<RemixQuickAction> = emptyList()
+)
+
+@Immutable
+data class MixerAiChatMessage(
+    val id: String,
+    val isFromUser: Boolean,
+    val text: String,
+    val plan: RemixSuggestionPlan? = null,
+    val autoApplied: Boolean = false
+)
+
+@Immutable
+data class MixerAiCopilotState(
+    val aiFullAccessEnabled: Boolean = false,
+    val isFloatingBoxExpanded: Boolean = true,
+    val isChatOpen: Boolean = false,
+    val isManifoldReady: Boolean = false,
+    val manifoldMappedBytes: Int = 0,
+    val lastAppliedSummary: String? = null,
+    val activeSuggestion: RemixSuggestionPlan? = null,
+    val chatHistory: List<MixerAiChatMessage> = emptyList()
+)
+
+@Immutable
 data class SongMixerBetaState(
     val mode: HybridMixerMode = HybridMixerMode.DUAL_DECK,
     val liveDjFx: LiveDjFxState = LiveDjFxState(),
@@ -305,5 +366,6 @@ data class SongMixerBetaState(
     val isNeuralModelDownloaded: Boolean = false,
     val isDownloadingNeuralModel: Boolean = false,
     val neuralModelDownloadProgress: Float = 0.0f,
-    val aiRemixCoach: AiRemixCoachState = AiRemixCoachState()
+    val aiRemixCoach: AiRemixCoachState = AiRemixCoachState(),
+    val aiCopilot: MixerAiCopilotState = MixerAiCopilotState()
 )

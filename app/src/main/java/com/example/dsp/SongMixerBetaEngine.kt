@@ -14,6 +14,7 @@ import com.example.model.CrossfaderCurve
 import com.example.model.DeckControlMode
 import com.example.model.DeckUiState
 import com.example.model.MixerDeckId
+import com.example.model.RemixDeckSettings
 import com.example.model.SongMixerBetaState
 import java.io.BufferedOutputStream
 import java.io.File
@@ -2235,6 +2236,54 @@ class SongMixerBetaEngine(
         channelFor(deck).filterPosition = sanitizeFinite(position, 0f).coerceIn(-1f, 1f)
     }
 
+    /**
+     * Atomically updates 3-band EQ (`LOW`/`MID`/`HIGH`) and resonant `LPF/HPF` filter targets on [deck].
+     * The audio thread ramps toward these targets via its existing per-sample smoothers (0 crackling, 0 allocation).
+     */
+    fun applyDeckEqAndFilter(
+        deck: MixerDeckId,
+        eqLowGain: Float,
+        eqMidGain: Float,
+        eqHighGain: Float,
+        filterPosition: Float
+    ) {
+        val ch = channelFor(deck)
+        ch.eqLowGain = sanitizeFinite(eqLowGain, 1.0f).coerceIn(0f, MAX_STEM_GAIN)
+        ch.eqMidGain = sanitizeFinite(eqMidGain, 1.0f).coerceIn(0f, MAX_STEM_GAIN)
+        ch.eqHighGain = sanitizeFinite(eqHighGain, 1.0f).coerceIn(0f, MAX_STEM_GAIN)
+        ch.filterPosition = sanitizeFinite(filterPosition, 0f).coerceIn(-1f, 1f)
+    }
+
+    /**
+     * Applies a full [RemixDeckSettings] target (`VOC`/`DRM`/`HRM`, mutes, 3-band EQ, `LPF/HPF`)
+     * cleanly using the engine's existing per-sample smoothers.
+     */
+    fun applyDeckRemixSettings(
+        deck: MixerDeckId,
+        settings: RemixDeckSettings,
+        applyStems: Boolean = true,
+        applyEqAndFilter: Boolean = true
+    ) {
+        val ch = channelFor(deck)
+        if (applyStems) {
+            ch.vocalsSolo = false
+            ch.drumsSolo = false
+            ch.harmonicsSolo = false
+            ch.vocalsMuted = settings.vocalsMuted
+            ch.drumsMuted = settings.drumsMuted
+            ch.harmonicsMuted = settings.harmonicsMuted
+            ch.vocalsGain = sanitizeFinite(settings.vocalsGain, 1.0f).coerceIn(0f, MAX_STEM_GAIN)
+            ch.drumsGain = sanitizeFinite(settings.drumsGain, 1.0f).coerceIn(0f, MAX_STEM_GAIN)
+            ch.harmonicsGain = sanitizeFinite(settings.harmonicsGain, 1.0f).coerceIn(0f, MAX_STEM_GAIN)
+        }
+        if (applyEqAndFilter) {
+            ch.eqLowGain = sanitizeFinite(settings.eqLowGain, 1.0f).coerceIn(0f, MAX_STEM_GAIN)
+            ch.eqMidGain = sanitizeFinite(settings.eqMidGain, 1.0f).coerceIn(0f, MAX_STEM_GAIN)
+            ch.eqHighGain = sanitizeFinite(settings.eqHighGain, 1.0f).coerceIn(0f, MAX_STEM_GAIN)
+            ch.filterPosition = sanitizeFinite(settings.filterPosition, 0f).coerceIn(-1f, 1f)
+        }
+    }
+
     fun setTempoPercent(deck: MixerDeckId, percent: Float) {
         val ch = channelFor(deck)
         ch.tempoPercent = sanitizeFinite(percent, 0f).coerceIn(-MAX_TEMPO_PERCENT, MAX_TEMPO_PERCENT)
@@ -2730,10 +2779,21 @@ class SongMixerBetaEngine(
                         swapFadeRem--
                     }
 
-                    outLowL = lowSplit.processLeft(stemOutL)
-                    outLowR = lowSplit.processRight(stemOutR)
-                    outRestL = stemOutL - outLowL
-                    outRestR = stemOutR - outLowR
+                    smEqL += (targetEqLow - smEqL) * GAIN_SMOOTH_COEFF
+                    smEqM += (targetEqMid - smEqM) * GAIN_SMOOTH_COEFF
+                    smEqH += (targetEqHigh - smEqH) * GAIN_SMOOTH_COEFF
+
+                    val lowL = lowSplit.processLeft(stemOutL)
+                    val lowR = lowSplit.processRight(stemOutR)
+                    val highL = highSplit.processLeft(stemOutL)
+                    val highR = highSplit.processRight(stemOutR)
+                    val midL = stemOutL - lowL - highL
+                    val midR = stemOutR - lowR - highR
+
+                    outLowL = lowL * smEqL
+                    outLowR = lowR * smEqL
+                    outRestL = midL * smEqM + highL * smEqH
+                    outRestR = midR * smEqM + highR * smEqH
 
                     if (muteFxOn) {
                         val dropD = (prevD - targetDrums).coerceIn(0f, 0.6f)
@@ -2805,11 +2865,22 @@ class SongMixerBetaEngine(
                         val stemOutL = stft.outSampleL
                         val stemOutR = stft.outSampleR
 
-                        // Split STFT stem mix at 240 Hz for Bass-Swap crossfader compatibility
-                        outLowL = lowSplit.processLeft(stemOutL)
-                        outLowR = lowSplit.processRight(stemOutR)
-                        outRestL = stemOutL - outLowL
-                        outRestR = stemOutR - outLowR
+                        // Split STFT stem mix at 240 Hz / 2.8 kHz for Bass-Swap & live 3-band EQ smoothing (0-alloc)
+                        smEqL += (targetEqLow - smEqL) * GAIN_SMOOTH_COEFF
+                        smEqM += (targetEqMid - smEqM) * GAIN_SMOOTH_COEFF
+                        smEqH += (targetEqHigh - smEqH) * GAIN_SMOOTH_COEFF
+
+                        val lowL = lowSplit.processLeft(stemOutL)
+                        val lowR = lowSplit.processRight(stemOutR)
+                        val highL = highSplit.processLeft(stemOutL)
+                        val highR = highSplit.processRight(stemOutR)
+                        val midL = stemOutL - lowL - highL
+                        val midR = stemOutR - lowR - highR
+
+                        outLowL = lowL * smEqL
+                        outLowR = lowR * smEqL
+                        outRestL = midL * smEqM + highL * smEqH
+                        outRestR = midR * smEqM + highR * smEqH
 
                         if (muteFxOn) {
                             val muteSendL = stft.outEchoSampleL
