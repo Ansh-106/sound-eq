@@ -344,10 +344,30 @@ data class MixerAudioEarsTelemetry(
     val updateCounter: Long = 0L
 )
 
+enum class AiDjPhase(val label: String, val shortTag: String) {
+    LEAD_GROOVE("Lead Groove", "GROOVE"),
+    CREATIVE_MASHUP("Creative Mashup", "MASHUP"),
+    HANDOFF_TRANSITION("Handoff", "HANDOFF"),
+    COMPLETE_AND_SWAP("Complete & Swap", "SWAP")
+}
+
+enum class AiDjStyle(val label: String) {
+    VOCAL_MASHUP("Vocal Mashup"),
+    DRUM_SWAP("Drum & Bass Swap"),
+    HARMONIC_LAYER("Harmonic Layer"),
+    HOT_CUE_PHRASE_JUMP("Hot-Cue Phrase Jump"),
+    TENSION_BUILD_DROP("Tension Build & Drop"),
+    CLUB_DROP("Club Drop"),
+    DEEP_FILTER_GROOVE("Deep Filter Groove"),
+    HARD_CUT_SCRATCH("Hard Cut Scratch")
+}
+
 @Immutable
 data class MixerAiCopilotState(
     val aiFullAccessEnabled: Boolean = false,
     val aiDjAutonomousEnabled: Boolean = false,
+    val aiDjPhase: AiDjPhase = AiDjPhase.LEAD_GROOVE,
+    val aiDjStyle: AiDjStyle = AiDjStyle.VOCAL_MASHUP,
     val isFloatingBoxExpanded: Boolean = true,
     val isChatOpen: Boolean = false,
     val isManifoldReady: Boolean = false,

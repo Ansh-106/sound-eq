@@ -1,5 +1,6 @@
 package com.example.dsp
 
+import com.example.model.AiDjStyle
 import com.example.model.DeckUiState
 import com.example.model.MixerAudioEarsTelemetry
 import com.example.model.MixerDeckId
@@ -42,7 +43,9 @@ class RemixCopilotManifold100T(
 
     data class RemixChatResolution(
         val replyText: String,
-        val plan: RemixSuggestionPlan
+        val plan: RemixSuggestionPlan,
+        val requestedStyle: AiDjStyle? = null,
+        val releaseLoops: Boolean = false
     )
 
     @Volatile
@@ -760,6 +763,189 @@ class RemixCopilotManifold100T(
     }
 
     /**
+     * Rotates deterministically to a DIFFERENT [AiDjStyle] so `"change the vibe"` / `"switch style"`
+     * never repeats the current style (e.g. `VOCAL_MASHUP -> DRUM_SWAP -> CLUB_DROP -> DEEP_FILTER_GROOVE -> HARD_CUT_SCRATCH`).
+     */
+    fun nextRotatedVibeStyle(currentStyle: AiDjStyle?): AiDjStyle {
+        val idx = VIBE_ROTATION_ORDER.indexOf(currentStyle)
+        if (idx >= 0) {
+            return VIBE_ROTATION_ORDER[(idx + 1) % VIBE_ROTATION_ORDER.size]
+        }
+        return when (currentStyle) {
+            AiDjStyle.HARMONIC_LAYER -> AiDjStyle.CLUB_DROP
+            AiDjStyle.HOT_CUE_PHRASE_JUMP -> AiDjStyle.DEEP_FILTER_GROOVE
+            AiDjStyle.TENSION_BUILD_DROP -> AiDjStyle.HARD_CUT_SCRATCH
+            else -> AiDjStyle.DRUM_SWAP
+        }
+    }
+
+    /**
+     * Builds a concrete, clash-free [RemixSuggestionPlan] tailored to [style] with [leadDeck] as lead.
+     */
+    fun buildStylePresetPlan(
+        style: AiDjStyle,
+        deckA: DeckUiState,
+        deckB: DeckUiState,
+        leadDeck: MixerDeckId = MixerDeckId.DECK_A,
+        crossfader: Float = 0.0f
+    ): RemixSuggestionPlan {
+        val basePlan = solveRemixPlan(deckA, deckB, crossfader)
+        val presetId = basePlan.presetId100T
+        val leadIsA = leadDeck == MixerDeckId.DECK_A
+        val leadLabel = if (leadIsA) "Deck 1" else "Deck 2"
+        val otherLabel = if (leadIsA) "Deck 2" else "Deck 1"
+
+        val leadTarget: RemixDeckSettings
+        val otherTarget: RemixDeckSettings
+        val targetCf: Float
+        val deltas: List<String>
+
+        when (style) {
+            AiDjStyle.VOCAL_MASHUP -> {
+                leadTarget = RemixDeckSettings(
+                    vocalsGain = 1.15f, drumsGain = 0.25f, harmonicsGain = 0.50f,
+                    eqLowGain = 0.56f, eqMidGain = 1.06f, eqHighGain = 1.04f, filterPosition = 0.14f
+                )
+                otherTarget = RemixDeckSettings(
+                    vocalsGain = 0.0f, drumsGain = 1.12f, harmonicsGain = 1.06f,
+                    vocalsMuted = true, eqLowGain = 1.08f, eqMidGain = 0.78f, eqHighGain = 0.96f, filterPosition = 0.0f
+                )
+                targetCf = 0.0f
+                deltas = listOf(
+                    "$leadLabel: VOC 115%, DRM 25%, HPF +14%",
+                    "$otherLabel: VOC MUTE, DRM 112%, HRM 106%, MID -2.2 dB"
+                )
+            }
+
+            AiDjStyle.DRUM_SWAP -> {
+                leadTarget = RemixDeckSettings(
+                    vocalsGain = 0.96f, drumsGain = 0.22f, harmonicsGain = 0.94f,
+                    eqLowGain = 0.42f, eqMidGain = 0.98f, eqHighGain = 1.02f, filterPosition = 0.20f
+                )
+                otherTarget = RemixDeckSettings(
+                    vocalsGain = 0.12f, drumsGain = 1.20f, harmonicsGain = 0.84f,
+                    eqLowGain = 1.12f, eqMidGain = 0.84f, eqHighGain = 0.98f, filterPosition = 0.0f
+                )
+                targetCf = 0.0f
+                deltas = listOf(
+                    "$leadLabel: DRM 22%, LOW -7.5 dB, HPF +20%",
+                    "$otherLabel: DRM 120%, LOW +1.0 dB, Filter OFF"
+                )
+            }
+
+            AiDjStyle.HARMONIC_LAYER -> {
+                leadTarget = RemixDeckSettings(
+                    vocalsGain = 0.88f, drumsGain = 0.95f, harmonicsGain = 1.08f,
+                    eqLowGain = 0.96f, eqMidGain = 0.96f, eqHighGain = 1.06f, filterPosition = 0.12f
+                )
+                otherTarget = RemixDeckSettings(
+                    vocalsGain = 0.08f, drumsGain = 0.40f, harmonicsGain = 1.08f,
+                    eqLowGain = 0.62f, eqMidGain = 0.88f, eqHighGain = 0.92f, filterPosition = -0.16f
+                )
+                targetCf = 0.0f
+                deltas = listOf(
+                    "$leadLabel: HRM 108%, HPF +12%",
+                    "$otherLabel: HRM 108%, VOC 8%, LPF -16%"
+                )
+            }
+
+            AiDjStyle.HOT_CUE_PHRASE_JUMP -> {
+                leadTarget = RemixDeckSettings(
+                    vocalsGain = 0.92f, drumsGain = 0.85f, harmonicsGain = 0.92f,
+                    eqLowGain = 0.72f, eqMidGain = 0.96f, eqHighGain = 1.00f, filterPosition = 0.0f
+                )
+                otherTarget = RemixDeckSettings(
+                    vocalsGain = 0.20f, drumsGain = 1.14f, harmonicsGain = 1.04f,
+                    eqLowGain = 1.06f, eqMidGain = 0.88f, eqHighGain = 1.04f, filterPosition = 0.0f
+                )
+                targetCf = if (leadIsA) 0.15f else -0.15f
+                deltas = listOf(
+                    "$otherLabel: On-beat C2/C4 Phrase Jump, DRM 114%, Filter OFF",
+                    "$leadLabel: Clean pocket LOW -2.8 dB"
+                )
+            }
+
+            AiDjStyle.TENSION_BUILD_DROP -> {
+                leadTarget = RemixDeckSettings(
+                    vocalsGain = 1.06f, drumsGain = 0.72f, harmonicsGain = 1.02f,
+                    eqLowGain = 0.55f, eqMidGain = 1.02f, eqHighGain = 1.08f, filterPosition = 0.24f
+                )
+                otherTarget = RemixDeckSettings(
+                    vocalsGain = 0.0f, drumsGain = 1.16f, harmonicsGain = 0.96f,
+                    vocalsMuted = true, eqLowGain = 1.10f, eqMidGain = 0.86f, eqHighGain = 1.04f, filterPosition = 0.0f
+                )
+                targetCf = 0.0f
+                deltas = listOf(
+                    "$leadLabel: Timed 4B->2B tension sweep HPF +24%",
+                    "$otherLabel: Armed for clean Filter-0% Drop"
+                )
+            }
+
+            AiDjStyle.CLUB_DROP -> {
+                leadTarget = RemixDeckSettings(
+                    vocalsGain = 1.10f, drumsGain = 0.0f, harmonicsGain = 0.42f,
+                    drumsMuted = true, eqLowGain = 0.40f, eqMidGain = 1.04f, eqHighGain = 1.08f, filterPosition = 0.18f
+                )
+                otherTarget = RemixDeckSettings(
+                    vocalsGain = 0.0f, drumsGain = 1.28f, harmonicsGain = 1.04f,
+                    vocalsMuted = true, eqLowGain = 1.16f, eqMidGain = 0.88f, eqHighGain = 1.10f, filterPosition = 0.0f
+                )
+                targetCf = if (leadIsA) 0.25f else -0.25f
+                deltas = listOf(
+                    "$otherLabel: Club Drop DRM 128%, LOW +1.3 dB, Filter OFF",
+                    "$leadLabel: VOC 110%, DRM MUTE, HPF +18%"
+                )
+            }
+
+            AiDjStyle.DEEP_FILTER_GROOVE -> {
+                leadTarget = RemixDeckSettings(
+                    vocalsGain = 0.90f, drumsGain = 0.96f, harmonicsGain = 1.06f,
+                    eqLowGain = 1.04f, eqMidGain = 0.94f, eqHighGain = 0.92f, filterPosition = -0.16f
+                )
+                otherTarget = RemixDeckSettings(
+                    vocalsGain = 0.0f, drumsGain = 0.84f, harmonicsGain = 1.04f,
+                    vocalsMuted = true, eqLowGain = 0.68f, eqMidGain = 0.86f, eqHighGain = 0.94f, filterPosition = -0.22f
+                )
+                targetCf = 0.0f
+                deltas = listOf(
+                    "$leadLabel: Warm Deep Groove LPF -16%, HRM 106%",
+                    "$otherLabel: VOC MUTE, LPF -22%, smooth sub trim"
+                )
+            }
+
+            AiDjStyle.HARD_CUT_SCRATCH -> {
+                leadTarget = RemixDeckSettings(
+                    vocalsGain = 0.15f, drumsGain = 0.35f, harmonicsGain = 0.35f,
+                    eqLowGain = 0.45f, eqMidGain = 0.85f, eqHighGain = 0.95f, filterPosition = 0.0f
+                )
+                otherTarget = RemixDeckSettings(
+                    vocalsGain = 1.06f, drumsGain = 1.22f, harmonicsGain = 1.04f,
+                    eqLowGain = 1.12f, eqMidGain = 1.02f, eqHighGain = 1.08f, filterPosition = 0.0f
+                )
+                targetCf = if (leadIsA) 0.72f else -0.72f
+                deltas = listOf(
+                    "$otherLabel: Hard Cut Lead DRM 122%, Full Bandwidth Filter OFF",
+                    "$leadLabel: Snappy cut-out for instant energy switch"
+                )
+            }
+        }
+
+        val aTarget = if (leadIsA) leadTarget else otherTarget
+        val bTarget = if (leadIsA) otherTarget else leadTarget
+        return RemixSuggestionPlan(
+            presetId100T = presetId,
+            archetypeLabel = style.label,
+            summary = buildCompactReadout(aTarget, bTarget),
+            deltaLines = deltas,
+            deckATarget = aTarget,
+            deckBTarget = bTarget,
+            crossfaderTarget = targetCf,
+            syncBpmTargetDeck = if (leadIsA) MixerDeckId.DECK_B else MixerDeckId.DECK_A,
+            quickActions = basePlan.quickActions
+        )
+    }
+
+    /**
      * 100% Local Offline Natural-Language Remix Chat Parser.
      * Translates DJ/remix requests into a concrete [RemixSuggestionPlan] with exact Deck 1 & Deck 2
      * stem gains, 3-band EQ, LPF/HPF filter, crossfader, and BPM sync targets.
@@ -768,7 +954,9 @@ class RemixCopilotManifold100T(
         rawPrompt: String,
         deckA: DeckUiState,
         deckB: DeckUiState,
-        crossfader: Float
+        crossfader: Float,
+        currentStyle: AiDjStyle? = null,
+        leadDeck: MixerDeckId = MixerDeckId.DECK_A
     ): RemixChatResolution {
         val text = rawPrompt.trim().lowercase(Locale.ROOT)
         val basePlan = solveRemixPlan(deckA, deckB, crossfader)
@@ -796,8 +984,56 @@ class RemixCopilotManifold100T(
                     quickActions = basePlan.quickActions
                 )
                 RemixChatResolution(
-                    replyText = "Resetting both decks to neutral unity (VOC/DRM/HRM 100%, EQ 0.0 dB, LPF/HPF off, crossfader centered).",
-                    plan = plan
+                    replyText = "Resetting both decks to neutral unity (VOC/DRM/HRM 100%, EQ 0.0 dB, LPF/HPF off, loops released, crossfader centered).",
+                    plan = plan,
+                    requestedStyle = AiDjStyle.VOCAL_MASHUP,
+                    releaseLoops = true
+                )
+            }
+
+            containsAny(
+                text,
+                "change the vibe", "change vibe", "switch vibe", "new vibe", "different vibe",
+                "switch style", "change style", "try something else", "something else",
+                "switch it up", "mix it up", "next style", "next vibe", "other vibe", "change mood"
+            ) -> {
+                val nextStyle = nextRotatedVibeStyle(currentStyle)
+                val plan = buildStylePresetPlan(nextStyle, deckA, deckB, leadDeck, crossfader)
+                RemixChatResolution(
+                    replyText = "Vibe switched to ${nextStyle.label}: ${plan.summary}. Any active loop released for fresh progression.",
+                    plan = plan,
+                    requestedStyle = nextStyle,
+                    releaseLoops = true
+                )
+            }
+
+            containsAny(text, "more energy", "hype", "pump it", "turn up", "go hard", "rave", "faster") -> {
+                val nextStyle = if (currentStyle == AiDjStyle.CLUB_DROP) {
+                    AiDjStyle.HARD_CUT_SCRATCH
+                } else {
+                    AiDjStyle.CLUB_DROP
+                }
+                val plan = buildStylePresetPlan(nextStyle, deckA, deckB, leadDeck, crossfader)
+                RemixChatResolution(
+                    replyText = "Energy boosted → ${nextStyle.label}: ${plan.summary}. Loops cleared for high-impact drive.",
+                    plan = plan,
+                    requestedStyle = nextStyle,
+                    releaseLoops = true
+                )
+            }
+
+            containsAny(text, "chill", "calm", "deep", "warm", "lounge", "relax", "mellow", "vibe down") -> {
+                val nextStyle = if (currentStyle == AiDjStyle.DEEP_FILTER_GROOVE) {
+                    AiDjStyle.HARMONIC_LAYER
+                } else {
+                    AiDjStyle.DEEP_FILTER_GROOVE
+                }
+                val plan = buildStylePresetPlan(nextStyle, deckA, deckB, leadDeck, crossfader)
+                RemixChatResolution(
+                    replyText = "Dialed in chill vibe → ${nextStyle.label}: ${plan.summary}. Active loops released for smooth flow.",
+                    plan = plan,
+                    requestedStyle = nextStyle,
+                    releaseLoops = true
                 )
             }
 
@@ -935,7 +1171,9 @@ class RemixCopilotManifold100T(
                 )
                 RemixChatResolution(
                     replyText = "Smooth bass swap configured: Deck 1 sub-lows carved (-7.5 dB + HPF +22%) so Deck 2 kick & 808 hit cleanly with zero phase mud.",
-                    plan = plan
+                    plan = plan,
+                    requestedStyle = AiDjStyle.DRUM_SWAP,
+                    releaseLoops = true
                 )
             }
 
@@ -994,7 +1232,8 @@ class RemixCopilotManifold100T(
                 )
                 RemixChatResolution(
                     replyText = "Build-up engaged: swept HPF up on both decks (+42% / +28%) and trimmed lows so your next drop slams hard.",
-                    plan = plan
+                    plan = plan,
+                    requestedStyle = AiDjStyle.TENSION_BUILD_DROP
                 )
             }
 
@@ -1023,7 +1262,9 @@ class RemixCopilotManifold100T(
                 )
                 RemixChatResolution(
                     replyText = "Club drop armed: Deck 2 drums pushed to 128% with full sub-bass (+1.3 dB) while Deck 1 vocals ride cleanly above with HPF +20%.",
-                    plan = plan
+                    plan = plan,
+                    requestedStyle = AiDjStyle.CLUB_DROP,
+                    releaseLoops = true
                 )
             }
 
@@ -1052,7 +1293,9 @@ class RemixCopilotManifold100T(
                 )
                 RemixChatResolution(
                     replyText = "Smooth LPF/HPF blend dialed in: Deck 1 sits bright above HPF +16% while Deck 2 groove sits warm under LPF -14%.",
-                    plan = plan
+                    plan = plan,
+                    requestedStyle = AiDjStyle.VOCAL_MASHUP,
+                    releaseLoops = true
                 )
             }
 
@@ -1395,6 +1638,22 @@ class RemixCopilotManifold100T(
 
         const val MANIFOLD_STATE_COUNT: Long = 100_000_000_000_000L // 100 Trillion
         const val SUB_STATES_PER_ROW: Long = MANIFOLD_STATE_COUNT / TOTAL_ROWS.toLong() + 1L
+
+        val VIBE_ROTATION_ORDER: List<AiDjStyle> = listOf(
+            AiDjStyle.VOCAL_MASHUP,
+            AiDjStyle.DRUM_SWAP,
+            AiDjStyle.CLUB_DROP,
+            AiDjStyle.DEEP_FILTER_GROOVE,
+            AiDjStyle.HARD_CUT_SCRATCH
+        )
+
+        val CREATIVE_MASHUP_STYLES: List<AiDjStyle> = listOf(
+            AiDjStyle.VOCAL_MASHUP,
+            AiDjStyle.DRUM_SWAP,
+            AiDjStyle.HARMONIC_LAYER,
+            AiDjStyle.HOT_CUE_PHRASE_JUMP,
+            AiDjStyle.TENSION_BUILD_DROP
+        )
 
         private val ARCHETYPE_FAMILY_NAMES = arrayOf(
             "Club EDM Bass-Swap",

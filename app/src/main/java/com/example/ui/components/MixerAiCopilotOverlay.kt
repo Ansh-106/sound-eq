@@ -216,7 +216,7 @@ fun MixerAiCopilotOverlay(
                     )
                     Text(
                         text = when {
-                            copilotState.aiDjAutonomousEnabled -> "AUTO"
+                            copilotState.aiDjAutonomousEnabled -> copilotState.aiDjPhase.shortTag
                             copilotState.aiFullAccessEnabled -> "ON"
                             else -> "OFF"
                         },
@@ -469,6 +469,23 @@ fun MixerAiCopilotOverlay(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
+                        if (copilotState.aiDjAutonomousEnabled) {
+                            Text(
+                                text = copilotState.aiDjStyle.label,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 8.sp,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(MaterialTheme.colorScheme.surface)
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                                    .testTag("ai_copilot_style_badge")
+                            )
+                        }
                     }
                     HorizontalDivider(thickness = 1.dp, color = studioColors.cardBorder)
                 }

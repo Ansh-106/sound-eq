@@ -2370,6 +2370,40 @@ class SongMixerBetaEngine(
         pauseAndParkAudioLoop()
     }
 
+    /**
+     * Pauses a single deck cleanly with a micro-fade and parks the audio thread only if both decks are paused.
+     */
+    fun pauseDeck(deck: MixerDeckId) {
+        val ch = channelFor(deck)
+        if (ch.isPlaying) {
+            ch.armPauseMicroFade()
+            ch.isPlaying = false
+        }
+        if (!deckA.isPlaying && !deckB.isPlaying) {
+            pauseAndParkAudioLoop()
+        }
+    }
+
+    /**
+     * Ensures a loaded deck is playing for an incoming AI DJ transition without toggling off an already playing deck.
+     */
+    fun ensureDeckPlayingForMix(deck: MixerDeckId, startAudioLoop: Boolean = true) {
+        val ch = channelFor(deck)
+        if (!ch.isLoaded || ch.isPlaying) return
+        val cueFrame = ch.firstAudibleFrame.coerceIn(0, (ch.totalFrames - 1).coerceAtLeast(0))
+        if (ch.playheadFrame >= (ch.totalFrames - 1).coerceAtLeast(0) ||
+            (ch.playheadFrame == 0.0 && cueFrame > 0)
+        ) {
+            ch.playheadFrame = cueFrame.toDouble()
+        }
+        ch.pauseFadeRemaining = 0
+        ch.playStartFadeRemaining = MICRO_FADE_FRAMES
+        ch.isPlaying = true
+        if (startAudioLoop) {
+            ensureAudioPlaybackLoopStarted()
+        }
+    }
+
     fun setPlayingForTest(deck: MixerDeckId, playing: Boolean) {
         val ch = channelFor(deck)
         if (!ch.isLoaded) return
@@ -2662,6 +2696,16 @@ class SongMixerBetaEngine(
             ch.loopEndFrame = end
             ch.activeLoopBeats = beats
         }
+    }
+
+    /**
+     * Force-disables any active loop on [deck] immediately so playback resumes normal forward progression.
+     */
+    fun forceDisableAutoLoop(deck: MixerDeckId) {
+        val ch = channelFor(deck)
+        ch.activeLoopBeats = 0
+        ch.loopStartFrame = 0.0
+        ch.loopEndFrame = 0.0
     }
 
     fun setCrossfader(value: Float) {

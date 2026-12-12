@@ -3632,12 +3632,11 @@ class SongMixerBetaViewModelLifecycleTest {
             val engine = vm.getEngineForTest()!!
             waitUntil(timeoutMs = 5_000L) { vm.state.value.aiCopilot.isManifoldReady }
 
-            engine.loadTestPcm(MixerDeckId.DECK_A, synthSimpleToneStereo(90f, 12.0f, 0.50f), "Peak Anthem", bpm = 126f)
-            engine.loadTestPcm(MixerDeckId.DECK_B, synthSimpleToneStereo(110f, 12.0f, 0.50f), "Club Drop", bpm = 128f)
+            engine.loadTestPcm(MixerDeckId.DECK_A, synthSimpleToneStereo(90f, 30.0f, 0.50f), "Peak Anthem", bpm = 126f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, synthSimpleToneStereo(110f, 30.0f, 0.50f), "Club Drop", bpm = 128f)
             engine.setPlayingForTest(MixerDeckId.DECK_A, true)
             engine.setPlayingForTest(MixerDeckId.DECK_B, true)
 
-            // Feed audio blocks so AudioEarsAnalyzer has live telemetry
             val out = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
             repeat(12) { engine.mixBlockZeroAlloc(out) }
 
@@ -3645,51 +3644,42 @@ class SongMixerBetaViewModelLifecycleTest {
             vm.setAiDjAutonomousEnabled(true)
             assertTrue("AI DJ toggle must be ON", vm.state.value.aiCopilot.aiDjAutonomousEnabled)
             assertTrue("Turning AI DJ ON must automatically enable Master AI Access", vm.state.value.aiCopilot.aiFullAccessEnabled)
-            assertTrue(
-                "Deck 1 smart hot cues C1-C4 must be populated",
-                vm.state.value.deckA.hotCuesMs.all { it != null }
-            )
-            assertTrue(
-                "Deck 2 smart hot cues C1-C4 must be populated",
-                vm.state.value.deckB.hotCuesMs.all { it != null }
-            )
+            assertTrue("Deck 1 smart hot cues C1-C4 must be populated", vm.state.value.deckA.hotCuesMs.all { it != null })
+            assertTrue("Deck 2 smart hot cues C1-C4 must be populated", vm.state.value.deckB.hotCuesMs.all { it != null })
 
-            // 2. Step through ticks 0..13 (buildup 4B -> 2B -> 1B loops, then C4 drop + 0% filter reset + critic training)
-            var saw4BeatLoop = false
-            var saw2BeatLoop = false
-            var saw1BeatLoop = false
-            var sawDropReset = false
-            for (step in 0..13) {
-                repeat(4) { engine.mixBlockZeroAlloc(out) }
-                vm.stepAutonomousAiDjTick(forceCriticEval = (step >= 2))
-                val s = vm.state.value
-                assertTrue("AI Thinking readout must stay live", s.aiCopilot.aiThinkingLine.isNotBlank())
-                if (s.deckA.activeLoopBeats == 4 || s.deckB.activeLoopBeats == 4) saw4BeatLoop = true
-                if (s.deckA.activeLoopBeats == 2 || s.deckB.activeLoopBeats == 2) saw2BeatLoop = true
-                if (s.deckA.activeLoopBeats == 1 || s.deckB.activeLoopBeats == 1) saw1BeatLoop = true
-                if (step == 12 &&
-                    s.deckA.activeLoopBeats == null &&
-                    s.deckB.activeLoopBeats == null &&
-                    kotlin.math.abs(s.deckA.filterPosition) < 1e-4f &&
-                    kotlin.math.abs(s.deckB.filterPosition) < 1e-4f
-                ) {
-                    sawDropReset = true
-                }
-            }
-            assertTrue("Autonomous AI DJ must engage 4B loop during buildup", saw4BeatLoop)
-            assertTrue("Autonomous AI DJ must tighten to 2B loop during buildup", saw2BeatLoop)
-            assertTrue("Autonomous AI DJ must tighten to 1B loop roll before drop", saw1BeatLoop)
-            assertTrue("Autonomous AI DJ must disengage loops and reset HPF/LPF to 0.0f on drop", sawDropReset)
+            // 2. Drive through a Tension Build & Drop mashup cycle so 4B -> 2B -> Drop release & critic training all run
+            vm.sendCopilotChatMessage("build up tension")
+            val t0 = System.currentTimeMillis()
+            vm.stepAutonomousAiDjTick(forceCriticEval = false, nowMs = t0 + 100L)
+            // Advance past Lead Groove (18s) into Creative Mashup (Tension Build & Drop)
+            vm.stepAutonomousAiDjTick(forceCriticEval = false, nowMs = t0 + 19_000L)
+            repeat(4) { engine.mixBlockZeroAlloc(out) }
+            vm.stepAutonomousAiDjTick(forceCriticEval = true, nowMs = t0 + 19_500L) // enters TENSION_BUILD_DROP (4B loop)
+            val after4B = vm.state.value
+            assertTrue("Tension Build must engage timed 4B loop", after4B.deckA.activeLoopBeats == 4 || after4B.deckB.activeLoopBeats == 4)
+
+            repeat(4) { engine.mixBlockZeroAlloc(out) }
+            vm.stepAutonomousAiDjTick(forceCriticEval = true, nowMs = t0 + 21_500L) // tightens to 2B roll
+            val after2B = vm.state.value
+            assertTrue("Tension Build must tighten to timed 2B roll", after2B.deckA.activeLoopBeats == 2 || after2B.deckB.activeLoopBeats == 2)
+
+            repeat(4) { engine.mixBlockZeroAlloc(out) }
+            vm.stepAutonomousAiDjTick(forceCriticEval = true, nowMs = t0 + 23_600L) // 4s elapsed -> releases loop + resets HPF to 0.0f
+            val afterDrop = vm.state.value
+            assertEquals("Drop must release Deck 1 loop cleanly", null, afterDrop.deckA.activeLoopBeats)
+            assertEquals("Drop must release Deck 2 loop cleanly", null, afterDrop.deckB.activeLoopBeats)
+            assertEquals("Drop must reset Deck 1 filter to 0.0f", 0.0f, afterDrop.deckA.filterPosition, 1e-4f)
+            assertEquals("Drop must reset Deck 2 filter to 0.0f", 0.0f, afterDrop.deckB.filterPosition, 1e-4f)
             assertTrue(
-                "On-device RemixMixCritic must train and increment episodes during autonomous session (actual=${vm.state.value.aiCopilot.trainingEpisodes})",
-                vm.state.value.aiCopilot.trainingEpisodes > 0
+                "On-device RemixMixCritic must train and increment episodes (actual=${afterDrop.aiCopilot.trainingEpisodes})",
+                afterDrop.aiCopilot.trainingEpisodes > 0
             )
 
             // 3. Turning AI DJ OFF immediately stops touching controls
             vm.setAiDjAutonomousEnabled(false)
             assertFalse(vm.state.value.aiCopilot.aiDjAutonomousEnabled)
             val snapAfterOff = vm.state.value
-            vm.stepAutonomousAiDjTick(forceCriticEval = true)
+            vm.stepAutonomousAiDjTick(forceCriticEval = true, nowMs = t0 + 30_000L)
             val snapAfterTick = vm.state.value
             assertEquals(snapAfterOff.crossfader, snapAfterTick.crossfader, 1e-5f)
             assertEquals(snapAfterOff.deckA.eqLowGain, snapAfterTick.deckA.eqLowGain, 1e-5f)
@@ -3711,6 +3701,211 @@ class SongMixerBetaViewModelLifecycleTest {
             assertEquals(0L, vm.state.value.aiCopilot.earsTelemetry.updateCounter)
             assertEquals(0, vm.state.value.aiCopilot.trainingEpisodes)
             assertEquals("", vm.state.value.aiCopilot.aiThinkingLine)
+        } finally {
+            vm.exitAndEraseAllRam()
+        }
+    }
+
+    @Test
+    fun aiDjTimedLoopBudget_autoReleases4BLoopAfterMaxDuration_andEnforces12SecCooldown() {
+        val app = RuntimeEnvironment.getApplication()
+        val vm = com.example.viewmodel.SongMixerBetaViewModel(app)
+        try {
+            vm.onMixerOpened()
+            val engine = vm.getEngineForTest()!!
+            waitUntil(timeoutMs = 5_000L) { vm.state.value.aiCopilot.isManifoldReady }
+
+            engine.loadTestPcm(MixerDeckId.DECK_A, synthSimpleToneStereo(120f, 30.0f, 0.45f), "Track A", bpm = 124f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, synthSimpleToneStereo(220f, 30.0f, 0.45f), "Track B", bpm = 124f)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+            engine.setPlayingForTest(MixerDeckId.DECK_B, true)
+
+            vm.setAiDjAutonomousEnabled(true)
+            val t0 = System.currentTimeMillis()
+            // Move past LEAD_GROOVE (18s) into CREATIVE_MASHUP so LEAD_GROOVE doesn't strip loops early
+            vm.stepAutonomousAiDjTick(nowMs = t0 + 100L)
+            assertEquals(com.example.model.AiDjPhase.LEAD_GROOVE, vm.state.value.aiCopilot.aiDjPhase)
+            vm.stepAutonomousAiDjTick(nowMs = t0 + 19_000L)
+            assertEquals(com.example.model.AiDjPhase.CREATIVE_MASHUP, vm.state.value.aiCopilot.aiDjPhase)
+
+            // 1. Engage 4B loop at tLoop -> must stay active within budget, then auto-release after 8s max duration
+            val tLoop = t0 + 19_500L
+            assertTrue("Initial 4B loop must engage cleanly", vm.engageTimedAiLoop(MixerDeckId.DECK_A, 4, nowMs = tLoop))
+            assertEquals(4, engine.snapshotState().deckA.activeLoopBeats)
+
+            vm.stepAutonomousAiDjTick(nowMs = tLoop + 4_000L)
+            assertEquals("4B loop may remain active mid-phrase (4s < 8s)", 4, vm.state.value.deckA.activeLoopBeats)
+
+            vm.stepAutonomousAiDjTick(nowMs = tLoop + com.example.viewmodel.SongMixerBetaViewModel.AI_DJ_MAX_PHRASE_LOOP_MS + 100L)
+            assertEquals(
+                "4B loop MUST auto-release after max duration so the song is never trapped",
+                null,
+                vm.state.value.deckA.activeLoopBeats
+            )
+
+            // 2. Enforce 12-second per-deck cooldown immediately after loop release
+            val tReleased = tLoop + com.example.viewmodel.SongMixerBetaViewModel.AI_DJ_MAX_PHRASE_LOOP_MS + 100L
+            assertFalse(
+                "AI DJ must NOT re-lock a loop during the 12-second cooldown",
+                vm.engageTimedAiLoop(MixerDeckId.DECK_A, 4, nowMs = tReleased + 5_000L)
+            )
+            assertEquals(null, engine.snapshotState().deckA.activeLoopBeats)
+
+            // 3. After 12-second cooldown expires, loop can engage again (and 2B roll expires in <= 3s)
+            val tAfterCooldown = tReleased + com.example.viewmodel.SongMixerBetaViewModel.AI_DJ_LOOP_COOLDOWN_MS + 200L
+            assertTrue(
+                "Deck A loop must be allowed again after 12s cooldown expires",
+                vm.engageTimedAiLoop(MixerDeckId.DECK_A, 2, nowMs = tAfterCooldown)
+            )
+            assertEquals(2, engine.snapshotState().deckA.activeLoopBeats)
+            // Watchdog enforces 2B/1B max roll duration (3s)
+            vm.stepAutonomousAiDjTick(nowMs = tAfterCooldown + com.example.viewmodel.SongMixerBetaViewModel.AI_DJ_MAX_ROLL_LOOP_MS + 100L)
+            assertEquals("2B buildup roll MUST auto-release after max 3s budget", null, vm.state.value.deckA.activeLoopBeats)
+        } finally {
+            vm.exitAndEraseAllRam()
+        }
+    }
+
+    @Test
+    fun aiDjFourPhaseStateMachine_progressesLeadGrooveToMashupToHandoffAndSwapsDecksWithNonRepeatingStyles() {
+        val app = RuntimeEnvironment.getApplication()
+        val vm = com.example.viewmodel.SongMixerBetaViewModel(app)
+        try {
+            vm.onMixerOpened()
+            val engine = vm.getEngineForTest()!!
+            waitUntil(timeoutMs = 5_000L) { vm.state.value.aiCopilot.isManifoldReady }
+
+            engine.loadTestPcm(MixerDeckId.DECK_A, synthSimpleToneStereo(110f, 60.0f, 0.40f), "Groove One", bpm = 124f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, synthSimpleToneStereo(165f, 60.0f, 0.40f), "Groove Two", bpm = 124f)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+            engine.setPlayingForTest(MixerDeckId.DECK_B, true)
+            engine.setCrossfader(0.0f)
+
+            vm.setAiDjAutonomousEnabled(true)
+            var clockMs = System.currentTimeMillis()
+
+            // Phase 1: LEAD_GROOVE (Deck 1 lead, 0 loops, crossfader glides firmly to Deck 1 <= -0.75f)
+            repeat(6) {
+                clockMs += 500L
+                vm.stepAutonomousAiDjTick(nowMs = clockMs)
+            }
+            val leadSnap = vm.state.value
+            assertEquals(com.example.model.AiDjPhase.LEAD_GROOVE, leadSnap.aiCopilot.aiDjPhase)
+            assertEquals("LEAD_GROOVE must have 0 loops on Deck 1", null, leadSnap.deckA.activeLoopBeats)
+            assertEquals("LEAD_GROOVE must have 0 loops on Deck 2", null, leadSnap.deckB.activeLoopBeats)
+            assertTrue(
+                "LEAD_GROOVE must place crossfader firmly on Deck 1 (actual=${leadSnap.crossfader})",
+                leadSnap.crossfader <= -0.75f
+            )
+
+            // Phase 2: CREATIVE_MASHUP (after 18s+ Lead Groove -> glides toward center ~0.0f & picks Style #1)
+            clockMs += 16_000L
+            vm.stepAutonomousAiDjTick(nowMs = clockMs) // transitions LEAD_GROOVE -> CREATIVE_MASHUP
+            assertEquals(com.example.model.AiDjPhase.CREATIVE_MASHUP, vm.state.value.aiCopilot.aiDjPhase)
+            repeat(8) {
+                clockMs += 500L
+                vm.stepAutonomousAiDjTick(nowMs = clockMs)
+            }
+            val mashupSnap1 = vm.state.value
+            val style1 = mashupSnap1.aiCopilot.aiDjStyle
+            assertTrue(
+                "CREATIVE_MASHUP must move crossfader toward center blend (actual=${mashupSnap1.crossfader})",
+                kotlin.math.abs(mashupSnap1.crossfader) <= 0.35f
+            )
+
+            // Phase 3: HANDOFF_TRANSITION (glides crossfader all the way to Deck 2 >= +0.75f, clears Deck 2 filters/loops)
+            clockMs += 13_000L
+            vm.stepAutonomousAiDjTick(nowMs = clockMs) // transitions CREATIVE_MASHUP -> HANDOFF_TRANSITION
+            assertEquals(com.example.model.AiDjPhase.HANDOFF_TRANSITION, vm.state.value.aiCopilot.aiDjPhase)
+            repeat(8) {
+                clockMs += 900L
+                vm.stepAutonomousAiDjTick(nowMs = clockMs)
+            }
+            val handoffSnap = vm.state.value
+            assertTrue(
+                "HANDOFF_TRANSITION must glide crossfader across to Deck 2 (actual=${handoffSnap.crossfader})",
+                handoffSnap.crossfader >= 0.65f
+            )
+            assertEquals("New lead Deck 2 must have 0 loops during handoff", null, handoffSnap.deckB.activeLoopBeats)
+            assertEquals("New lead Deck 2 must have neutral 0.0f filter", 0.0f, handoffSnap.deckB.filterPosition, 1e-4f)
+
+            // Phase 4: COMPLETE_AND_SWAP -> promotes Deck 2 to new LEAD_GROOVE, pauses finished Deck 1
+            clockMs += 3_000L
+            vm.stepAutonomousAiDjTick(nowMs = clockMs) // enters COMPLETE_AND_SWAP
+            clockMs += 500L
+            vm.stepAutonomousAiDjTick(nowMs = clockMs) // executes swap -> new LEAD_GROOVE on Deck 2
+            val swappedSnap = vm.state.value
+            assertEquals(com.example.model.AiDjPhase.LEAD_GROOVE, swappedSnap.aiCopilot.aiDjPhase)
+            assertFalse("Outgoing finished Deck 1 must be paused cleanly after handoff", swappedSnap.deckA.isPlaying)
+            assertTrue("Promoted Deck 2 must stay playing as new lead", swappedSnap.deckB.isPlaying)
+            assertTrue(
+                "Crossfader must sit firmly on promoted Deck 2 lead (actual=${swappedSnap.crossfader})",
+                swappedSnap.crossfader >= 0.80f
+            )
+
+            // Cycle 2 CREATIVE_MASHUP: must choose a DIFFERENT creative style (never repeating twice in a row)
+            clockMs += 25_000L
+            vm.stepAutonomousAiDjTick(nowMs = clockMs) // enters Cycle 2 CREATIVE_MASHUP
+            clockMs += 500L
+            vm.stepAutonomousAiDjTick(nowMs = clockMs) // applies Cycle 2 style
+            val style2 = vm.state.value.aiCopilot.aiDjStyle
+            assertTrue(
+                "Consecutive CREATIVE_MASHUP cycles must NOT repeat the same style (cycle1=$style1, cycle2=$style2)",
+                style2 != style1
+            )
+        } finally {
+            vm.exitAndEraseAllRam()
+        }
+    }
+
+    @Test
+    fun chatChangeTheVibe_rotatesToDifferentStyleEveryTime_releasesStuckLoops_andNeverRepeatsPopVocalMashup() {
+        val app = RuntimeEnvironment.getApplication()
+        val vm = com.example.viewmodel.SongMixerBetaViewModel(app)
+        try {
+            vm.onMixerOpened()
+            val engine = vm.getEngineForTest()!!
+            waitUntil(timeoutMs = 5_000L) { vm.state.value.aiCopilot.isManifoldReady }
+
+            engine.loadTestPcm(MixerDeckId.DECK_A, synthSimpleToneStereo(140f, 30.0f, 0.45f), "Pop Anthem", bpm = 122f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, synthSimpleToneStereo(210f, 30.0f, 0.45f), "Club Groove", bpm = 122f)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+            engine.setPlayingForTest(MixerDeckId.DECK_B, true)
+
+            vm.setAiDjAutonomousEnabled(true)
+            // Lock a 4B loop on Deck 1 to verify chat vibe switching releases stuck loops immediately
+            engine.setAutoLoopBeats(MixerDeckId.DECK_A, 4)
+            assertEquals(4, engine.snapshotState().deckA.activeLoopBeats)
+
+            val initialStyle = vm.state.value.aiCopilot.aiDjStyle
+            assertEquals(com.example.model.AiDjStyle.VOCAL_MASHUP, initialStyle)
+
+            // 1. "change the vibe" -> MUST rotate away from VOCAL_MASHUP, release loop, and NOT say Pop Vocal Mashup
+            vm.sendCopilotChatMessage("change the vibe")
+            val after1 = vm.state.value
+            val style1 = after1.aiCopilot.aiDjStyle
+            val reply1 = after1.aiCopilot.chatHistory.last()
+            assertTrue("First 'change the vibe' must switch away from $initialStyle (actual=$style1)", style1 != initialStyle)
+            assertEquals("Switching vibe must release any stuck Deck 1 loop immediately", null, after1.deckA.activeLoopBeats)
+            assertFalse("Reply must not repeat 'Pop Vocal Mashup' (reply=${reply1.text})", reply1.text.contains("Pop Vocal Mashup", ignoreCase = true))
+            assertTrue("Reply must confirm the exact new vibe '${style1.label}' (reply=${reply1.text})", reply1.text.contains(style1.label, ignoreCase = true))
+            assertTrue("Vibe change must auto-apply when AI DJ is ON", reply1.autoApplied)
+
+            // 2. Repeated vibe-change prompts rotate through distinct styles cleanly
+            vm.sendCopilotChatMessage("try something else")
+            val style2 = vm.state.value.aiCopilot.aiDjStyle
+            assertTrue("'try something else' must rotate to a new style (prev=$style1, next=$style2)", style2 != style1)
+
+            vm.sendCopilotChatMessage("switch style")
+            val style3 = vm.state.value.aiCopilot.aiDjStyle
+            assertTrue("'switch style' must rotate to a new style (prev=$style2, next=$style3)", style3 != style2)
+
+            // 3. Direct vibe prompts ("more energy" -> CLUB_DROP, then "chill" -> DEEP_FILTER_GROOVE)
+            vm.sendCopilotChatMessage("more energy")
+            assertEquals(com.example.model.AiDjStyle.CLUB_DROP, vm.state.value.aiCopilot.aiDjStyle)
+
+            vm.sendCopilotChatMessage("chill")
+            assertEquals(com.example.model.AiDjStyle.DEEP_FILTER_GROOVE, vm.state.value.aiCopilot.aiDjStyle)
         } finally {
             vm.exitAndEraseAllRam()
         }
