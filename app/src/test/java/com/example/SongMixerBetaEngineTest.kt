@@ -4480,9 +4480,8 @@ class SongMixerBetaViewModelLifecycleTest {
         }
         assertTrue("MDX partial 16-frame tile roundtrip maxErr=$partialMaxErr must be < 5e-3f", partialMaxErr < 5e-3f)
 
-        // 3b. Fast (default Spleeter) vs HQ (MDX-Net) preference & auto-upgrade detection
-        assertFalse("preferHqMdxModel must default to false (Fast mode)", sep.preferHqMdxModel)
-        assertEquals(NeuralStemSeparator.StemModelTier.SPLEETER_LITE, sep.getRecommendedModelTier())
+        // 3b. HQ (default MDX-Net) vs Fast (Spleeter) preference & auto-upgrade detection
+        assertTrue("preferHqMdxModel must default to true (HQ MDX-Net mode)", sep.preferHqMdxModel)
 
         val modelDir = sep.getModelDirectory().apply { mkdirs() }
         val spleeterFile = sep.getModelFile()
@@ -4490,17 +4489,19 @@ class SongMixerBetaViewModelLifecycleTest {
         try {
             spleeterFile.writeBytes(ByteArray(11 * 1024 * 1024) { 0x08 })
             mdxFile.delete()
-            assertTrue("Fast mode must accept cached Spleeter", sep.isRecommendedModelDownloaded())
-
-            sep.preferHqMdxModel = true
             if (sep.getRecommendedModelTier() == NeuralStemSeparator.StemModelTier.MDX_NET_HQ) {
                 assertTrue(sep.isModelDownloaded())
                 assertFalse("HQ mode must detect missing MDX-Net even when Spleeter is cached", sep.isRecommendedModelDownloaded())
                 mdxFile.writeBytes(ByteArray(11 * 1024 * 1024) { 0x08 })
                 assertTrue(sep.isRecommendedModelDownloaded())
             }
-        } finally {
+
             sep.preferHqMdxModel = false
+            assertEquals(NeuralStemSeparator.StemModelTier.SPLEETER_LITE, sep.getRecommendedModelTier())
+            mdxFile.delete()
+            assertTrue("Fast mode must accept cached Spleeter", sep.isRecommendedModelDownloaded())
+        } finally {
+            sep.preferHqMdxModel = true
             spleeterFile.delete()
             mdxFile.delete()
         }
@@ -4509,11 +4510,11 @@ class SongMixerBetaViewModelLifecycleTest {
         val vm = com.example.viewmodel.SongMixerBetaViewModel(app)
         try {
             vm.onMixerOpened()
-            assertFalse(vm.state.value.preferHqMdxModel)
-            vm.setPreferHqMdxModel(true)
             assertTrue(vm.state.value.preferHqMdxModel)
             vm.setPreferHqMdxModel(false)
             assertFalse(vm.state.value.preferHqMdxModel)
+            vm.setPreferHqMdxModel(true)
+            assertTrue(vm.state.value.preferHqMdxModel)
         } finally {
             vm.exitAndEraseAllRam()
         }

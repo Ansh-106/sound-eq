@@ -183,7 +183,7 @@ class NeuralStemSeparator(private val context: Context) {
     }
 
     @Volatile
-    var preferHqMdxModel: Boolean = false
+    var preferHqMdxModel: Boolean = true
 
     fun getRecommendedModelTier(): StemModelTier {
         val (availBytes, lowMem) = getMemoryAvailability()

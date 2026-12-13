@@ -108,7 +108,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     @Volatile private var isOffline: Boolean = false
 
     @Volatile private var neuralStemsEnabled: Boolean = true
-    @Volatile private var preferHqMdxModel: Boolean = false
+    @Volatile private var preferHqMdxModel: Boolean = true
     @Volatile private var isNeuralModelDownloaded: Boolean = false
     @Volatile private var isDownloadingNeuralModel: Boolean = false
     @Volatile private var neuralModelDownloadProgress: Float = 0f
