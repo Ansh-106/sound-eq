@@ -1180,15 +1180,8 @@ class StudioStorageRepository(private val rootDir: File) {
      */
     @Synchronized
     fun saveByokCloudAiConfig(config: ByokCloudAiConfig): ByokCloudAiConfig {
-        val cleanKey = config.apiKey
-            .trim()
-            .filter { !it.isISOControl() }
-            .take(MAX_BYOK_KEY_CHARS)
-        val cleanModel = config.modelName
-            .trim()
-            .filter { !it.isISOControl() }
-            .take(80)
-            .ifBlank { config.provider.defaultModel }
+        val cleanKey = sanitizeHttpHeaderApiKey(config.apiKey)
+        val cleanModel = sanitizeModelName(config.modelName, config.provider)
         val cleanEndpoint = if (config.provider == ByokCloudAiProvider.OPENAI_COMPATIBLE && config.customEndpointUrl.isNotBlank()) {
             YouTubeAudioSearchClient.validateSafeHttpsUrl(config.customEndpointUrl).orEmpty()
         } else {
@@ -1208,7 +1201,7 @@ class StudioStorageRepository(private val rootDir: File) {
             put("customEndpointUrl", sanitized.customEndpointUrl)
         }.toString()
         if (json.toByteArray(Charsets.UTF_8).size <= MAX_BYOK_JSON_BYTES) {
-            writeAtomically(byokCloudAiFile, json)
+            writeAtomically(byokCloudAiFile, json, ownerOnlyPermissions = true)
         }
         stripLegacyByokFieldsFromSettingsFileIfPresent()
         return sanitized
@@ -1229,19 +1222,49 @@ class StudioStorageRepository(private val rootDir: File) {
     }
 
     private fun readTextSafely(file: File): String? {
-        if (!file.exists() || file.length() > MAX_JSON_BYTES) return null
-        return runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+        if (!file.exists() || !file.isFile || file.length() > MAX_JSON_BYTES) return null
+        return runCatching {
+            file.inputStream().use { input ->
+                val buf = ByteArray(4096)
+                val out = java.io.ByteArrayOutputStream()
+                var total = 0
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_JSON_BYTES) return null
+                    out.write(buf, 0, read)
+                }
+                out.toString(Charsets.UTF_8.name())
+            }
+        }.getOrNull()
     }
 
-    private fun writeAtomically(file: File, content: String) {
+    private fun applyOwnerOnlyPermissions(file: File) {
+        runCatching {
+            file.setReadable(false, false)
+            file.setWritable(false, false)
+            file.setExecutable(false, false)
+            file.setReadable(true, true)
+            file.setWritable(true, true)
+        }
+    }
+
+    private fun writeAtomically(file: File, content: String, ownerOnlyPermissions: Boolean = false) {
         val bytes = content.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_JSON_BYTES) return
         runCatching {
             val tmp = safeChild("${file.name}.tmp")
             tmp.writeBytes(bytes)
+            if (ownerOnlyPermissions) {
+                applyOwnerOnlyPermissions(tmp)
+            }
             if (!tmp.renameTo(file)) {
                 tmp.copyTo(file, overwrite = true)
                 tmp.delete()
+            }
+            if (ownerOnlyPermissions) {
+                applyOwnerOnlyPermissions(file)
             }
         }
     }
@@ -1251,6 +1274,30 @@ class StudioStorageRepository(private val rootDir: File) {
         const val MAX_BYOK_JSON_BYTES = 16 * 1024 // 16 KB strict cap for BYOK config
         const val MAX_BYOK_KEY_CHARS = 256
         const val MAX_TASTE_RESIDUAL_BYTES = 8 * 1024 // 8 KB strict cap for per-device learned taste JSON
+
+        fun sanitizeHttpHeaderApiKey(rawKey: String): String =
+            rawKey.trim()
+                .filter { ch -> ch.code in 0x21..0x7E }
+                .take(MAX_BYOK_KEY_CHARS)
+
+        fun sanitizeModelName(rawModel: String, provider: ByokCloudAiProvider): String {
+            val base = rawModel.trim()
+                .filter { ch -> ch.code in 0x21..0x7E }
+                .take(80)
+            if (base.contains("..") || base.contains('?') || base.contains('#') || base.contains('\\')) {
+                return provider.defaultModel
+            }
+            val safe = if (provider == ByokCloudAiProvider.GEMINI) {
+                base.filter { ch -> ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '.' || ch == '_' || ch == '-' }
+            } else {
+                base.filter { ch -> ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '.' || ch == '_' || ch == '-' || ch == '/' || ch == ':' }
+            }
+            return if (safe.isBlank() || safe.startsWith("/") || safe.endsWith("/")) {
+                provider.defaultModel
+            } else {
+                safe
+            }
+        }
 
         fun maskApiKey(rawKey: String): String {
             val trimmed = rawKey.trim()

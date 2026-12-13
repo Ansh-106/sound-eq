@@ -1840,8 +1840,8 @@ class HardwareDspController {
         // Full Studio EQ unlocks deeper holographic 3D depth separation on both headphones & phone stereo speakers
         val depthScale = when {
             dolbySynergyActive -> 0.65f
-            isPhoneSpeaker -> 1.45f
-            else -> 1.32f
+            isPhoneSpeaker -> 1.68f
+            else -> 1.52f
         }
         if (abs(frontRearBias) > 0.01f) {
             if (frontRearBias > 0f) {
@@ -2368,7 +2368,14 @@ class HardwareDspController {
                 maxBoost = max(maxBoost, 6.2f)
             }
             if (maxBoost + effectivePreamp > 0f) {
-                effectivePreamp = (-maxBoost * 0.25f).coerceIn(-1.6f, 0.0f)
+                val dynamicTrim = if (maxBoost > 6.5f) {
+                    (-maxBoost * 0.34f).coerceIn(-3.6f, 0.0f)
+                } else {
+                    (-maxBoost * 0.25f).coerceIn(-1.6f, 0.0f)
+                }
+                if (dynamicTrim < effectivePreamp) {
+                    effectivePreamp = dynamicTrim
+                }
             }
         }
         if (profile.soundSeparationEnabled && effectivePreamp > SOUND_SEPARATION_HEADROOM_DB) {
@@ -2477,13 +2484,13 @@ class HardwareDspController {
         for (i in 0 until POST_EQ_BAND_COUNT) {
             val pinnaDelta = when (i) {
                 0 -> if (isPhoneSpeaker && profile.soundSeparationEnabled) 0f else subProximityDb // 0–120 Hz Sub/Kick/Dhol
-                1 -> (rearPull * 1.05f + (cues?.rearWarmthDb ?: 0f) * 0.45f) * cueScale // 120–220 Hz Warm Bass Body / Phone Kick Punch
+                1 -> (rearPull * 1.25f + (cues?.rearWarmthDb ?: 0f) * 0.50f) * cueScale // 120–220 Hz Warm Bass Body / Rear Envelopment
                 2 -> mudCarveDb // 220–360 Hz Mud Carve Pocket (L == R)
-                3 -> 0f // 360–1100 Hz Vocal Core (centered L == R)
-                4 -> (frontPull * 1.45f - rearPull * 1.45f + (cues?.rearPinnaShadeDb ?: 0f) * 0.35f) * cueScale // 1100–2800 Hz Lead Melody
-                5 -> (frontPull * 1.35f - rearPull * 1.75f + (cues?.rearPinnaShadeDb ?: 0f) * 0.42f) * cueScale // 2800–5500 Hz Upper Melody
-                6 -> (frontPull * 1.15f - rearPull * 2.15f + (cues?.rearPinnaShadeDb ?: 0f) * 0.50f) * cueScale // 5500–10000 Hz Percussion / Hi-Hats
-                7 -> (frontPull * 1.10f - rearPull * 2.20f + (cues?.frontAirBoostDb ?: 0f) * 0.40f) * cueScale // 10000–20000 Hz Upper Air & Shimmer
+                3 -> (frontPull * 0.32f - rearPull * 0.52f) * cueScale // 360–1100 Hz Vocal Core Distance Depth (strictly L == R)
+                4 -> (frontPull * 1.65f - rearPull * 1.70f + (cues?.rearPinnaShadeDb ?: 0f) * 0.42f) * cueScale // 1100–2800 Hz Lead Melody
+                5 -> (frontPull * 1.55f - rearPull * 2.05f + (cues?.rearPinnaShadeDb ?: 0f) * 0.48f) * cueScale // 2800–5500 Hz Upper Melody
+                6 -> (frontPull * 1.35f - rearPull * 2.45f + (cues?.rearPinnaShadeDb ?: 0f) * 0.56f) * cueScale // 5500–10000 Hz Percussion / Hi-Hats
+                7 -> (frontPull * 1.25f - rearPull * 2.50f + (cues?.frontAirBoostDb ?: 0f) * 0.48f) * cueScale // 10000–20000 Hz Upper Air & Shimmer
                 else -> 0f
             }
             val basePost = (scratchPostGains[i] + pinnaDelta).coerceIn(-postCap, postCap)
@@ -2629,14 +2636,21 @@ class HardwareDspController {
         val instRight = (wFR + wR) * 0.5f
         val instLeft = (wFL + wL) * 0.5f
         val weightLr = ((instRight - instLeft) * 1.45f).coerceIn(-1.0f, 1.0f)
-        val masterOffsetX = ((liveMasterX - 0.50f) / 0.24f).coerceIn(-1.0f, 1.0f)
+        val masterDx = liveMasterX - 0.50f
+        val masterDy = liveMasterY - 0.50f
+        val orbitDisp = kotlin.math.sqrt(masterDx * masterDx + masterDy * masterDy)
+        val isActivelyOrbiting = orbitDisp >= 0.05f
+        val masterOffsetX = (masterDx / 0.24f).coerceIn(-1.0f, 1.0f)
         val genreFallbackPan = genreFallbackInstPan(sepMode)
         val combinedInstDir = when {
-            abs(masterOffsetX) >= 0.08f -> {
-                val orbitMix = (masterOffsetX * 0.72f + weightLr * 0.28f).coerceIn(-1.0f, 1.0f)
-                val rawMix = (orbitMix + instDecodedPan * 0.25f).coerceIn(-1.0f, 1.0f)
+            isActivelyOrbiting -> {
+                // Continuous 360° orbital panning with ZERO cliff-jump at 0° Front or 180° Rear:
+                // smoothly crosses 0.0 when MASTER passes the center axis.
+                val orbitMix = (masterOffsetX * 0.78f + weightLr * 0.22f).coerceIn(-1.0f, 1.0f)
+                val lateralWeight = abs(masterOffsetX).coerceIn(0f, 1f)
+                val rawMix = (orbitMix + instDecodedPan * (0.24f * lateralWeight)).coerceIn(-1.0f, 1.0f)
                 val oppositeCancel = (masterOffsetX * instDecodedPan) < 0f
-                if (oppositeCancel && abs(rawMix) < max(abs(orbitMix), 0.48f)) {
+                if (oppositeCancel && abs(masterOffsetX) >= 0.12f && abs(rawMix) < max(abs(orbitMix), 0.48f)) {
                     // Prevent 180-degree stereo flip & mono null when 360 orbit opposes decoded pan
                     val dirSign = if (masterOffsetX >= 0f) 1f else -1f
                     (dirSign * max(abs(orbitMix), 0.54f)).coerceIn(-1.0f, 1.0f)
@@ -2678,8 +2692,8 @@ class HardwareDspController {
 
         val instPanMax = when {
             dolbySynergyActive -> 2.20f
-            isPhoneSpeaker -> (3.85f + trainedPanUnlock).coerceAtMost(4.20f)
-            else -> (3.10f + trainedPanUnlock).coerceAtMost(3.65f)
+            isPhoneSpeaker -> (3.65f + trainedPanUnlock).coerceAtMost(3.95f)
+            else -> (3.15f + trainedPanUnlock).coerceAtMost(3.60f)
         }
         val effectiveInstPanMax = (instPanMax * strengthCapScale).coerceAtMost(postCap)
         val instLrPanDb = (combinedInstDir * instPanMax * instPanScale * melodyPanPriority * vocalCenterProtectionScale * sepStrength)
@@ -2704,21 +2718,31 @@ class HardwareDspController {
         // Zone 5: Percussion / Hi-Hats / Jhanjhar (Band 6: 5500–10000 Hz) on SL/SR
         // Zone 6: Upper Air & Shimmer (Band 7: 10000–20000 Hz) on LR/RL/BL/BR with sibilance guard
         val airDirSign = when {
-            abs(masterOffsetX) < 0.08f &&
+            !isActivelyOrbiting &&
                 decodedPercussionAirWeight >= InstrumentPositionDecoder.CONFIDENCE_GATE &&
                 abs(decodedPercussionPanBiasLr) >= 0.20f -> if (decodedPercussionPanBiasLr < 0f) -1f else 1f
             instLrPanDb >= 0f -> -1f
             else -> 1f
         }
-        val airMagnitude = max(abs(combinedInstDir), 0.80f).coerceIn(0.75f, 1.0f)
+        val airMagnitude = if (isActivelyOrbiting) {
+            // Smoothly taper opposite-side air sheen through 0.0 at 0° Front and 180° Rear
+            // so there is ZERO sign-flip cliff jump when MASTER crosses the center axis.
+            abs(combinedInstDir).coerceIn(0f, 1.0f)
+        } else {
+            max(abs(combinedInstDir), 0.80f).coerceIn(0.75f, 1.0f)
+        }
         val airScale = sepMode.airSurroundScale.coerceIn(if (isPhoneSpeaker) 0.96f else 0.90f, 1.15f) *
             cueScale * airPanPriority * trainedAirPercussionWeight.coerceIn(0.88f, 1.18f) * sepStrength
-        val percBoostBase = if (isPhoneSpeaker) 3.18f else 2.70f
-        val percCutBase = if (isPhoneSpeaker) -2.75f else -2.28f
-        val percBoostMax = ((if (dolbySynergyActive) 1.9f else if (isPhoneSpeaker) 3.35f else 2.85f) * strengthCapScale).coerceAtMost(postCap)
-        val percCutMin = ((if (dolbySynergyActive) -1.6f else if (isPhoneSpeaker) -2.90f else -2.42f) * strengthCapScale).coerceAtLeast(-postCap)
-        val percBoostDb = (percBoostBase * airMagnitude * airScale).coerceIn(0.30f, percBoostMax)
-        val percCutDb = (percCutBase * airMagnitude * airScale).coerceIn(percCutMin, -0.25f)
+        // Balanced opposite-side air contrast: preserves wide stereo sparkle without overpowering
+        // global 360° input-gain localization on Phone Stereo Speakers and Bluetooth Speakers.
+        val percBoostBase = if (isPhoneSpeaker) 2.05f else 1.92f
+        val percCutBase = if (isPhoneSpeaker) -1.75f else -1.65f
+        val percBoostMax = ((if (dolbySynergyActive) 1.55f else if (isPhoneSpeaker) 2.20f else 2.05f) * strengthCapScale).coerceAtMost(postCap)
+        val percCutMin = ((if (dolbySynergyActive) -1.30f else if (isPhoneSpeaker) -1.90f else -1.78f) * strengthCapScale).coerceAtLeast(-postCap)
+        val percMinFloor = if (isActivelyOrbiting) 0f else 0.30f
+        val percMaxCeil = if (isActivelyOrbiting) 0f else -0.25f
+        val percBoostDb = (percBoostBase * airMagnitude * airScale).coerceIn(percMinFloor, percBoostMax)
+        val percCutDb = (percCutBase * airMagnitude * airScale).coerceIn(percCutMin, percMaxCeil)
         val percLeftTiltDb = if (airDirSign < 0f) percBoostDb else percCutDb
         val percRightTiltDb = if (airDirSign < 0f) percCutDb else percBoostDb
 
@@ -2728,13 +2752,15 @@ class HardwareDspController {
         val sibilanceGuardScale = (1.0f - (sanitizeFloat(profile.spatialDeHarshAmount, 0.60f).coerceIn(0f, 1f) - 0.60f).coerceAtLeast(0f) * 0.35f)
             .coerceIn(0.82f, 1.0f)
         val zone6AtmosScale = (0.94f + (rearAtmosAvg - 0.50f) * 0.12f).coerceIn(0.88f, 1.08f) * sibilanceGuardScale
-        val shimmerBoostBase = if (isPhoneSpeaker) 2.52f else 2.20f
-        val shimmerCutBase = if (isPhoneSpeaker) -2.10f else -1.78f
-        val shimmerBoostMax = ((if (dolbySynergyActive) 1.5f else if (isPhoneSpeaker) 2.68f else 2.35f) * strengthCapScale).coerceAtMost(postCap)
-        val shimmerCutMin = ((if (dolbySynergyActive) -1.2f else if (isPhoneSpeaker) -2.25f else -1.92f) * strengthCapScale).coerceAtLeast(-postCap)
-        val shimmerBoostDb = (shimmerBoostBase * airMagnitude * airScale * zone6AtmosScale).coerceIn(0.25f, shimmerBoostMax)
-        val shimmerCutDb = (shimmerCutBase * airMagnitude * airScale * zone6AtmosScale).coerceIn(shimmerCutMin, -0.20f)
-        val padsAirSpreadDb = if (abs(masterOffsetX) < 0.08f && decodedPadsHarmoniumWeight >= InstrumentPositionDecoder.CONFIDENCE_GATE) {
+        val shimmerBoostBase = if (isPhoneSpeaker) 1.58f else 1.48f
+        val shimmerCutBase = if (isPhoneSpeaker) -1.32f else -1.24f
+        val shimmerBoostMax = ((if (dolbySynergyActive) 1.25f else if (isPhoneSpeaker) 1.72f else 1.62f) * strengthCapScale).coerceAtMost(postCap)
+        val shimmerCutMin = ((if (dolbySynergyActive) -1.05f else if (isPhoneSpeaker) -1.45f else -1.38f) * strengthCapScale).coerceAtLeast(-postCap)
+        val shimmerMinFloor = if (isActivelyOrbiting) 0f else 0.25f
+        val shimmerMaxCeil = if (isActivelyOrbiting) 0f else -0.20f
+        val shimmerBoostDb = (shimmerBoostBase * airMagnitude * airScale * zone6AtmosScale).coerceIn(shimmerMinFloor, shimmerBoostMax)
+        val shimmerCutDb = (shimmerCutBase * airMagnitude * airScale * zone6AtmosScale).coerceIn(shimmerCutMin, shimmerMaxCeil)
+        val padsAirSpreadDb = if (!isActivelyOrbiting && decodedPadsHarmoniumWeight >= InstrumentPositionDecoder.CONFIDENCE_GATE) {
             (decodedPadsPanBiasLr * 0.50f * cueScale * sepStrength).coerceIn(-0.65f, 0.65f)
         } else {
             0f
@@ -2759,7 +2785,13 @@ class HardwareDspController {
         val sub120 = if (isPhoneSpeaker) {
             min(scratchPostGains[0], 0f) + bassSubAnchorDb
         } else {
-            scratchPostGains[0] + bassSubAnchorDb
+            val preSubPeak = max(scratchPreGains[0], scratchPreGains[1])
+            val subAntiCollapseTrim = if (preSubPeak > 5.0f) {
+                ((preSubPeak - 5.0f) * 0.45f).coerceIn(0f, 2.2f)
+            } else {
+                0f
+            }
+            (scratchPostGains[0] + bassSubAnchorDb - subAntiCollapseTrim).coerceAtMost(4.5f)
         }.coerceIn(-postCap, postCap)
         scratchPostGainsLeft[0] = sub120
         scratchPostGainsRight[0] = sub120

@@ -862,31 +862,31 @@ data class DeviceProfile(
                 )
             }
             ConnectedOutputKind.BLUETOOTH_SPEAKER -> {
-                val b = listOf(5.8f, 4.9f, 2.7f, 0.5f, -0.8f, 0.6f, 1.6f, 2.2f, 1.6f, 1.2f)
+                val b = listOf(2.8f, 3.0f, 1.8f, 0.3f, -0.6f, 0.8f, 1.8f, 2.4f, 1.8f, 1.5f)
                 defaultFor(AudioTarget.BLUETOOTH).copy(
                     profileName = "${deviceName.ifBlank { "BT Speaker" }} XTC Punch",
                     bands = b,
                     bands15 = EqBandHelper.resample10To15(b),
                     peqBands = EqBandHelper.defaultPeqBandsFrom(b),
                     preampDb = -1.6f,
-                    bassBoost = true,
+                    bassBoost = false,
                     speakerProtection = false,
                     spatialMode = SpatialRenderMode.CROSSTALK_CANCEL,
-                    spatialWidth = 1.22f,
-                    spatialDepth = 0.44f,
-                    spatialRoomSize = 0.22f,
+                    spatialWidth = 1.32f,
+                    spatialDepth = 0.54f,
+                    spatialRoomSize = 0.26f,
                     stereoLayoutName = "1M Stereo: Speaker XTC Natural",
                     subMonoCutoffHz = 140,
-                    msImagerWidth = 1.12f,
+                    msImagerWidth = 1.24f,
                     subExciterEnabled = true,
-                    subExciterAmount = 0.58f,
+                    subExciterAmount = 0.45f,
                     multibandGlueEnabled = true,
-                    multibandGlueAmount = 0.58f,
-                    transientPunchAmount = 0.64f,
+                    multibandGlueAmount = 0.52f,
+                    transientPunchAmount = 0.62f,
                     truePeakLimiterEnabled = true,
                     limiterCeilingDb = -0.5f,
-                    masterDsp = MasterDspMode.CLUB_PUNCH,
-                    betaDsp = BetaDspMode.DYNAMIC_PHASE_BASS
+                    masterDsp = MasterDspMode.CONCERT_HALL_3D,
+                    betaDsp = BetaDspMode.MICRO_HAAS_360
                 )
             }
             ConnectedOutputKind.WIRED_HEADPHONES -> {

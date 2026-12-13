@@ -1360,8 +1360,11 @@ class InstrumentPositionDecoder {
         }
         val defaultPan = preset[5]
 
-        val masterPan = ((safeX - 0.50f) / 0.24f).coerceIn(-1.0f, 1.0f)
-        val effectivePan = if (abs(masterPan) >= 0.08f) masterPan else defaultPan
+        val masterDx = safeX - 0.50f
+        val masterDy = safeY - 0.50f
+        val orbitDisp = kotlin.math.sqrt(masterDx * masterDx + masterDy * masterDy)
+        val masterPan = (masterDx / 0.24f).coerceIn(-1.0f, 1.0f)
+        val effectivePan = if (orbitDisp >= 0.05f) masterPan else defaultPan
         liveBansuriPanBiasLr = (liveBansuriPanBiasLr * 0.45f + effectivePan * 0.55f).coerceIn(-1.0f, 1.0f)
 
         for (i in 0 until InstrumentRole.COUNT) {

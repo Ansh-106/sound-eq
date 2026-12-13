@@ -2800,9 +2800,18 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             put("mudScore", ears.mudScore.toDouble())
         }.toString()
 
+        val safeApiKey = StudioStorageRepository.sanitizeHttpHeaderApiKey(cfg.apiKey)
+        if (safeApiKey.isEmpty()) {
+            throw IllegalArgumentException("Invalid Cloud AI API key")
+        }
+
         val request: Request = when (cfg.provider) {
             StudioStorageRepository.ByokCloudAiProvider.GEMINI -> {
-                val safeModel = URLEncoder.encode(cfg.effectiveModelName, "UTF-8")
+                val cleanModel = StudioStorageRepository.sanitizeModelName(
+                    cfg.effectiveModelName,
+                    StudioStorageRepository.ByokCloudAiProvider.GEMINI
+                )
+                val safeModel = URLEncoder.encode(cleanModel, "UTF-8")
                 val targetUrl = YouTubeAudioSearchClient.validateSafeHttpsUrl(
                     "https://generativelanguage.googleapis.com/v1beta/models/$safeModel:generateContent"
                 ) ?: throw IllegalArgumentException("Invalid Gemini endpoint")
@@ -2822,7 +2831,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 }.toString()
                 Request.Builder()
                     .url(targetUrl)
-                    .header("x-goog-api-key", cfg.apiKey)
+                    .header("x-goog-api-key", safeApiKey)
                     .header("Content-Type", "application/json")
                     .post(bodyJson.toRequestBody(BYOK_JSON_MEDIA_TYPE))
                     .build()
@@ -2833,8 +2842,12 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     .ifBlank { "https://api.openai.com/v1/chat/completions" }
                 val targetUrl = YouTubeAudioSearchClient.validateSafeHttpsUrl(rawUrl)
                     ?: throw IllegalArgumentException("Blocked invalid/private HTTPS endpoint")
+                val cleanModel = StudioStorageRepository.sanitizeModelName(
+                    cfg.effectiveModelName,
+                    StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE
+                )
                 val bodyJson = JSONObject().apply {
-                    put("model", cfg.effectiveModelName)
+                    put("model", cleanModel)
                     put("temperature", 0.4)
                     put("max_tokens", 512)
                     put("response_format", JSONObject().put("type", "json_object"))
@@ -2851,7 +2864,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 }.toString()
                 Request.Builder()
                     .url(targetUrl)
-                    .header("Authorization", "Bearer ${cfg.apiKey}")
+                    .header("Authorization", "Bearer $safeApiKey")
                     .header("Content-Type", "application/json")
                     .post(bodyJson.toRequestBody(BYOK_JSON_MEDIA_TYPE))
                     .build()

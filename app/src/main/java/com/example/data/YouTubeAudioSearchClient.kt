@@ -272,6 +272,7 @@ object YouTubeAudioSearchClient {
     fun validateSafeHttpsUrl(rawUrl: String?): String? {
         val trimmed = rawUrl?.trim().orEmpty()
         if (trimmed.isEmpty() || trimmed.length > 4096) return null
+        if (trimmed.any { it.isISOControl() || it == '\\' || it.isWhitespace() }) return null
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
         val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
         if (scheme != "https") return null
@@ -314,21 +315,51 @@ object YouTubeAudioSearchClient {
             val bytes = addr.address
             if (bytes.size == 16) {
                 val b0 = bytes[0].toInt() and 0xFF
+                val b1 = bytes[1].toInt() and 0xFF
+                val b2 = bytes[2].toInt() and 0xFF
+                val b3 = bytes[3].toInt() and 0xFF
                 if ((b0 and 0xFE) == 0xFC) return true // fc00::/7 ULA
-                // IPv4-mapped IPv6 ::ffff:a.b.c.d
-                var isIpv4Mapped = true
+                if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true // fe80::/10 link-local
+                if (b0 == 0x01 && b1 == 0x00 && b2 == 0x00 && b3 == 0x00) return true // 100::/64 discard
+                if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return true // 2001:0000::/32 Teredo
+                if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0D && b3 == 0xB8) return true // 2001:db8::/32 documentation
+                // 6to4 prefix 2002::/16 embeds IPv4 in bytes[2..5]
+                if (b0 == 0x20 && b1 == 0x02) {
+                    val v4 = byteArrayOf(bytes[2], bytes[3], bytes[4], bytes[5])
+                    if (isPrivateOrLocalIpv4Bytes(v4)) return true
+                }
+                // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+                if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) {
+                    val b4 = bytes[4].toInt() and 0xFF
+                    val b5 = bytes[5].toInt() and 0xFF
+                    if (b4 == 0x00 && b5 == 0x01) return true // 64:ff9b:1::/48 local-use NAT64
+                    var nat64ZeroMid = true
+                    for (i in 4 until 12) {
+                        if (bytes[i].toInt() != 0) {
+                            nat64ZeroMid = false
+                            break
+                        }
+                    }
+                    if (nat64ZeroMid) {
+                        val v4 = byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15])
+                        if (isPrivateOrLocalIpv4Bytes(v4)) return true
+                    }
+                }
+                // IPv4-mapped (::ffff:a.b.c.d) & IPv4-compatible (::a.b.c.d) IPv6
+                var firstTenZero = true
                 for (i in 0 until 10) {
                     if (bytes[i].toInt() != 0) {
-                        isIpv4Mapped = false
+                        firstTenZero = false
                         break
                     }
                 }
-                if (isIpv4Mapped &&
-                    (bytes[10].toInt() and 0xFF) == 0xFF &&
-                    (bytes[11].toInt() and 0xFF) == 0xFF
-                ) {
-                    val v4 = byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15])
-                    if (isPrivateOrLocalIpv4Bytes(v4)) return true
+                if (firstTenZero) {
+                    val b10 = bytes[10].toInt() and 0xFF
+                    val b11 = bytes[11].toInt() and 0xFF
+                    if ((b10 == 0xFF && b11 == 0xFF) || (b10 == 0x00 && b11 == 0x00)) {
+                        val v4 = byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15])
+                        if (isPrivateOrLocalIpv4Bytes(v4)) return true
+                    }
                 }
             }
         }
@@ -339,11 +370,16 @@ object YouTubeAudioSearchClient {
         if (b.size < 4) return true
         val b0 = b[0].toInt() and 0xFF
         val b1 = b[1].toInt() and 0xFF
+        val b2 = b[2].toInt() and 0xFF
         if (b0 == 0 || b0 == 10 || b0 == 127) return true
         if (b0 == 172 && b1 in 16..31) return true
         if (b0 == 192 && b1 == 168) return true
         if (b0 == 169 && b1 == 254) return true
         if (b0 == 100 && b1 in 64..127) return true // CGNAT 100.64.0.0/10
+        if (b0 == 198 && (b1 == 18 || b1 == 19)) return true // RFC 2544 benchmarking 198.18.0.0/15
+        if (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) return true // 192.0.0.0/24 & TEST-NET-1
+        if (b0 == 198 && b1 == 51 && b2 == 100) return true // TEST-NET-2
+        if (b0 == 203 && b1 == 0 && b2 == 113) return true // TEST-NET-3
         if (b0 >= 224) return true // Multicast / reserved
         return false
     }
@@ -2119,12 +2155,20 @@ object YouTubeAudioSearchClient {
                 }
 
                 var writtenThisCall = 0L
+                var consecutiveZeroReads = 0
                 body.byteStream().use { input ->
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val read = input.read(buffer)
                         if (read < 0) break
-                        if (read == 0) continue
+                        if (read == 0) {
+                            consecutiveZeroReads++
+                            if (consecutiveZeroReads >= 8) {
+                                throw IOException("Stalled YouTube audio stream (repeated zero-byte reads)")
+                            }
+                            continue
+                        }
+                        consecutiveZeroReads = 0
                         writtenThisCall += read.toLong()
                         if (alreadyWritten + writtenThisCall > MAX_AUDIO_DOWNLOAD_BYTES) {
                             throw IOException("YouTube audio stream exceeded 30 MB safety limit")
@@ -2146,7 +2190,9 @@ object YouTubeAudioSearchClient {
     internal fun shouldTriggerInnerTubeFallback(error: Throwable?): Boolean {
         if (error == null) return true
         var cur: Throwable? = error
-        while (cur != null) {
+        var depth = 0
+        while (cur != null && depth < 16) {
+            depth++
             val msg = cur.message?.lowercase(Locale.US).orEmpty()
             if (msg.contains("the page needs to be reloaded") ||
                 msg.contains("login_required") ||
@@ -2159,7 +2205,9 @@ object YouTubeAudioSearchClient {
             ) {
                 return true
             }
-            cur = cur.cause
+            val next = cur.cause
+            if (next === cur) break
+            cur = next
         }
         return false
     }

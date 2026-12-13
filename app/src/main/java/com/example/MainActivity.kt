@@ -504,6 +504,7 @@ fun StudioEqAppShell(
                     onClearYouTubeSearch = activeMixerViewModel::clearYouTubeSearch,
                     onLoadYouTubeTrack = activeMixerViewModel::loadYouTubeTrack,
                     onSetNeuralStemsEnabled = activeMixerViewModel::setNeuralStemsEnabled,
+                    onSetPreferHqMdxModel = activeMixerViewModel::setPreferHqMdxModel,
                     onClearNeuralAiModel = activeMixerViewModel::clearDownloadedAiModel,
                     onYouTubeSearchOpened = activeMixerViewModel::onYouTubeSearchOpened,
                     onYouTubeSearchClosed = activeMixerViewModel::onYouTubeSearchClosed,
