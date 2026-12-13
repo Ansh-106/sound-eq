@@ -107,7 +107,7 @@ object Master360MotionEngine {
             MasterOrbitMode.ORBIT_360, MasterOrbitMode.AI_SMART -> ax + safeR * sin(p)
             MasterOrbitMode.FIGURE_8 -> ax + (safeR * 1.08f) * sin(p)
             MasterOrbitMode.AUDIO_DRIFT -> {
-                val orbitX = ax + (safeR * 0.68f) * sin(p)
+                val orbitX = ax + (safeR * 0.88f) * sin(p)
                 val fx = if (audioFocusX.isFinite()) audioFocusX.coerceIn(0.14f, 0.86f) else 0.50f
                 orbitX * 0.58f + fx * 0.42f
             }
@@ -139,7 +139,7 @@ object Master360MotionEngine {
             MasterOrbitMode.ORBIT_360, MasterOrbitMode.AI_SMART -> ay - safeR * cos(p)
             MasterOrbitMode.FIGURE_8 -> ay - (safeR * 0.86f) * sin(2f * p)
             MasterOrbitMode.AUDIO_DRIFT -> {
-                val orbitY = ay - (safeR * 0.68f) * cos(p)
+                val orbitY = ay - (safeR * 0.88f) * cos(p)
                 val fy = if (audioFocusY.isFinite()) audioFocusY.coerceIn(0.14f, 0.86f) else 0.50f
                 orbitY * 0.58f + fy * 0.42f
             }
@@ -212,7 +212,7 @@ object Master360MotionEngine {
             (spectralDelta[5] + spectralDelta[6]) * 0.5f
         } else 0f
 
-        val targetRadiusScale = if (effectiveTarget == AudioTarget.PHONE_SPEAKER) 0.80f else 1.0f
+        val targetRadiusScale = if (effectiveTarget == AudioTarget.PHONE_SPEAKER) 1.08f else 1.0f
         val energyDrive = ((avgEnergy - 0.65f) / 0.85f).coerceIn(0f, 1f)
         val dynamicCrest = ((crestRatio - 1.0f) / 0.55f).coerceIn(0f, 1f)
 
@@ -220,7 +220,7 @@ object Master360MotionEngine {
         val isVocalOrPrecision = trackFlavor == "Crystal Acoustic" ||
             trackFlavor == "FPS Esports" ||
             vocalStableRegex.containsMatchIn(lower) ||
-            (vocalEnergy > bassEnergy * 1.28f && highEnergy < 1.15f && !isMidShift)
+            (vocalEnergy > bassEnergy * 1.90f && highEnergy < 0.75f && !isMidShift)
         if (isVocalOrPrecision && !cinemaOrbitRegex.containsMatchIn(lower)) {
             val calmSpeed = (0.20f + energyDrive * 0.14f).coerceIn(0.18f, 0.36f)
             val calmRadius = (0.10f + dynamicCrest * 0.05f).coerceIn(0.08f, 0.16f)
@@ -264,36 +264,40 @@ object Master360MotionEngine {
         when {
             trackFlavor == "Symphonic 3D" || cinemaOrbitRegex.containsMatchIn(lower) -> {
                 basePattern = MasterOrbitMode.ORBIT_360
-                baseSpeed = (0.40f + energyDrive * 0.22f + dynamicCrest * 0.10f).coerceIn(0.36f, 0.72f)
-                baseRadius = ((0.24f + energyDrive * 0.08f) * targetRadiusScale).coerceIn(0.14f, 0.33f)
+                baseSpeed = (0.48f + energyDrive * 0.28f + dynamicCrest * 0.12f).coerceIn(0.42f, 0.86f)
+                baseRadius = ((0.27f + energyDrive * 0.07f) * targetRadiusScale).coerceIn(0.18f, 0.34f)
                 baseLabel = "AI 360° ORBIT • CINEMA WRAP"
             }
             trackFlavor == "Synth Horizon" || synthSweepRegex.containsMatchIn(lower) -> {
                 basePattern = MasterOrbitMode.FIGURE_8
-                baseSpeed = (0.64f + energyDrive * 0.38f + (highEnergy - 0.9f).coerceIn(0f, 0.2f)).coerceIn(0.58f, 1.18f)
-                baseRadius = ((0.24f + energyDrive * 0.09f) * targetRadiusScale).coerceIn(0.16f, 0.34f)
+                baseSpeed = (0.68f + energyDrive * 0.40f + (highEnergy - 0.9f).coerceIn(0f, 0.22f)).coerceIn(0.62f, 1.24f)
+                baseRadius = ((0.27f + energyDrive * 0.07f) * targetRadiusScale).coerceIn(0.20f, 0.34f)
                 baseLabel = "AI 8D SWEEP • SYNTH STAGE"
             }
             trackFlavor == "Sub-Bass Punch" -> {
-                basePattern = if (highEnergy >= 1.05f) MasterOrbitMode.FIGURE_8 else MasterOrbitMode.AUDIO_DRIFT
-                baseSpeed = (0.58f + (bassEnergy - 0.9f).coerceIn(0f, 0.40f) + energyDrive * 0.20f).coerceIn(0.52f, 1.24f)
-                baseRadius = ((0.22f + (bassEnergy - 0.8f).coerceIn(0f, 0.10f)) * targetRadiusScale).coerceIn(0.14f, 0.32f)
-                baseLabel = if (basePattern == MasterOrbitMode.FIGURE_8) "AI 8D SWEEP • CLUB DROP" else "AI BEAT DRIFT • CLUB GROOVE"
+                basePattern = if (highEnergy >= 0.92f || bassEnergy >= 1.12f) MasterOrbitMode.FIGURE_8 else MasterOrbitMode.ORBIT_360
+                baseSpeed = (0.62f + (bassEnergy - 0.9f).coerceIn(0f, 0.40f) + energyDrive * 0.22f).coerceIn(0.54f, 1.26f)
+                baseRadius = ((0.26f + (bassEnergy - 0.8f).coerceIn(0f, 0.08f)) * targetRadiusScale).coerceIn(0.18f, 0.34f)
+                baseLabel = if (basePattern == MasterOrbitMode.FIGURE_8) "AI 8D SWEEP • CLUB DROP" else "AI 360° ORBIT • CLUB GROOVE"
             }
             trackFlavor == "Rock Dynamics" || trackFlavor == "Smooth Groove" || trackFlavor == "Modern Vocal" -> {
-                basePattern = MasterOrbitMode.AUDIO_DRIFT
-                baseSpeed = (0.38f + energyDrive * 0.24f + dynamicCrest * 0.10f).coerceIn(0.34f, 0.74f)
-                baseRadius = ((0.16f + energyDrive * 0.08f) * targetRadiusScale).coerceIn(0.12f, 0.26f)
-                baseLabel = "AI BEAT DRIFT • GROOVE BREATH"
-            }
-            else -> {
-                basePattern = if (highEnergy > 1.0f || bassEnergy > 1.15f) {
+                basePattern = if (avgEnergy >= 0.72f || effectiveTarget == AudioTarget.PHONE_SPEAKER) {
                     MasterOrbitMode.ORBIT_360
                 } else {
                     MasterOrbitMode.AUDIO_DRIFT
                 }
-                baseSpeed = (0.44f + energyDrive * 0.28f).coerceIn(0.36f, 0.82f)
-                baseRadius = ((0.19f + energyDrive * 0.09f) * targetRadiusScale).coerceIn(0.12f, 0.30f)
+                baseSpeed = (0.46f + energyDrive * 0.28f + dynamicCrest * 0.12f).coerceIn(0.40f, 0.86f)
+                baseRadius = ((0.23f + energyDrive * 0.08f) * targetRadiusScale).coerceIn(0.16f, 0.32f)
+                baseLabel = if (basePattern == MasterOrbitMode.ORBIT_360) "AI 360° ORBIT • LIVE STAGE" else "AI BEAT DRIFT • GROOVE BREATH"
+            }
+            else -> {
+                basePattern = if (highEnergy > 0.85f || bassEnergy > 0.95f || effectiveTarget == AudioTarget.PHONE_SPEAKER) {
+                    MasterOrbitMode.ORBIT_360
+                } else {
+                    MasterOrbitMode.AUDIO_DRIFT
+                }
+                baseSpeed = (0.50f + energyDrive * 0.30f).coerceIn(0.42f, 0.92f)
+                baseRadius = ((0.24f + energyDrive * 0.08f) * targetRadiusScale).coerceIn(0.16f, 0.34f)
                 baseLabel = if (basePattern == MasterOrbitMode.ORBIT_360) "AI 360° ORBIT • IMMERSIVE" else "AI BEAT DRIFT • ADAPTIVE"
             }
         }

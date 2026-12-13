@@ -149,19 +149,19 @@ object StudioAudioRuntime {
         private set
 
     @Volatile
-    var aiChoreoShouldRotate: Boolean = false
+    var aiChoreoShouldRotate: Boolean = true
         private set
 
     @Volatile
-    var aiChoreoPattern: MasterOrbitMode = MasterOrbitMode.STATIC_CENTER
+    var aiChoreoPattern: MasterOrbitMode = MasterOrbitMode.ORBIT_360
         private set
 
     @Volatile
-    var aiChoreoSpeed: Float = 0.50f
+    var aiChoreoSpeed: Float = 0.62f
         private set
 
     @Volatile
-    var aiChoreoRadius: Float = 0.22f
+    var aiChoreoRadius: Float = 0.28f
         private set
 
     @Volatile
@@ -439,7 +439,7 @@ object StudioAudioRuntime {
     private val _masterMotionDirective = MutableStateFlow("PAUSED • WAITING FOR MUSIC")
     val masterMotionDirective: StateFlow<String> = _masterMotionDirective.asStateFlow()
 
-    private val _masterAiEffectivePattern = MutableStateFlow(MasterOrbitMode.STATIC_CENTER)
+    private val _masterAiEffectivePattern = MutableStateFlow(MasterOrbitMode.ORBIT_360)
     val masterAiEffectivePattern: StateFlow<MasterOrbitMode> = _masterAiEffectivePattern.asStateFlow()
 
     private val _masterTeleportNonce = MutableStateFlow(0L)

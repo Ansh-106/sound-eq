@@ -183,7 +183,7 @@ class NeuralStemSeparator(private val context: Context) {
     }
 
     @Volatile
-    var preferHqMdxModel: Boolean = true
+    var preferHqMdxModel: Boolean = false
 
     fun getRecommendedModelTier(): StemModelTier {
         val (availBytes, lowMem) = getMemoryAvailability()
@@ -2470,6 +2470,7 @@ class NeuralStemSeparator(private val context: Context) {
             setCPUArenaAllocator(true)
             runCatching { addConfigEntry("session.use_env_allocators", "0") }
             runCatching { addConfigEntry("session.set_denormal_as_zero", "1") }
+            runCatching { addConfigEntry("session.intra_op.allow_spinning", "1") }
         }
 
     private fun ensureSessionLocked(modelFile: File): OrtSession {
@@ -2497,7 +2498,7 @@ class NeuralStemSeparator(private val context: Context) {
                     session = buildBaseSessionOptions(threads).use { opts ->
                         var nnapiEnabled = false
                         runCatching {
-                            opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+                            opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16, NNAPIFlags.CPU_DISABLED))
                             nnapiEnabled = true
                         }
                         if (nnapiEnabled) {
@@ -3216,8 +3217,12 @@ class NeuralStemSeparator(private val context: Context) {
         }
 
         private fun fft512SliceInPlace(re: FloatArray, im: FloatArray, offset: Int) {
-            for (i in 0 until RADIX_512) {
-                val j = bitRev512[i]
+            val bitRev = bitRev512
+            val cosTab = cos512
+            val sinTab = sin512
+            var i = 0
+            while (i < RADIX_512) {
+                val j = bitRev[i]
                 if (i < j) {
                     val a = offset + i
                     val b = offset + j
@@ -3228,29 +3233,70 @@ class NeuralStemSeparator(private val context: Context) {
                     re[b] = tr
                     im[b] = ti
                 }
+                i++
             }
-            var len = 2
+            // Unrolled Stage 1 (len = 2, w = (1, 0): zero trig loads/multiplies)
+            var s = offset
+            val end = offset + RADIX_512
+            while (s < end) {
+                val uRe = re[s]
+                val uIm = im[s]
+                val vRe = re[s + 1]
+                val vIm = im[s + 1]
+                re[s] = uRe + vRe
+                im[s] = uIm + vIm
+                re[s + 1] = uRe - vRe
+                im[s + 1] = uIm - vIm
+                s += 2
+            }
+            // Unrolled Stage 2 (len = 4, w0 = (1, 0), w1 = (0, -1): zero trig loads/multiplies)
+            s = offset
+            while (s < end) {
+                val u0Re = re[s]
+                val u0Im = im[s]
+                val v0Re = re[s + 2]
+                val v0Im = im[s + 2]
+                re[s] = u0Re + v0Re
+                im[s] = u0Im + v0Im
+                re[s + 2] = u0Re - v0Re
+                im[s + 2] = u0Im - v0Im
+
+                val u1Re = re[s + 1]
+                val u1Im = im[s + 1]
+                val v1Re = re[s + 3]
+                val v1Im = im[s + 3]
+                re[s + 1] = u1Re + v1Im
+                im[s + 1] = u1Im - v1Re
+                re[s + 3] = u1Re - v1Im
+                im[s + 3] = u1Im + v1Re
+                s += 4
+            }
+            // Stages len = 8..512 with hoisted twiddle increment
+            var len = 8
             while (len <= RADIX_512) {
                 val half = len shr 1
                 val step = RADIX_512 / len
-                var start = 0
-                while (start < RADIX_512) {
-                    for (j in 0 until half) {
-                        val tw = j * step
-                        val wRe = cos512[tw]
-                        val wIm = sin512[tw]
-                        val uIdx = offset + start + j
-                        val vIdx = uIdx + half
-                        val vRe = re[vIdx]
-                        val vIm = im[vIdx]
+                var start = offset
+                while (start < end) {
+                    var tw = 0
+                    var u = start
+                    val uEnd = start + half
+                    while (u < uEnd) {
+                        val wRe = cosTab[tw]
+                        val wIm = sinTab[tw]
+                        val v = u + half
+                        val vRe = re[v]
+                        val vIm = im[v]
                         val tRe = vRe * wRe - vIm * wIm
                         val tIm = vRe * wIm + vIm * wRe
-                        val uRe = re[uIdx]
-                        val uIm = im[uIdx]
-                        re[uIdx] = uRe + tRe
-                        im[uIdx] = uIm + tIm
-                        re[vIdx] = uRe - tRe
-                        im[vIdx] = uIm - tIm
+                        val uRe = re[u]
+                        val uIm = im[u]
+                        re[u] = uRe + tRe
+                        im[u] = uIm + tIm
+                        re[v] = uRe - tRe
+                        im[v] = uIm - tIm
+                        tw += step
+                        u++
                     }
                     start += len
                 }
@@ -3710,7 +3756,7 @@ class NeuralStemSeparator(private val context: Context) {
         const val MDX_DIM_T = 256
         const val MDX_KIM_VOCAL_COMPENSATE = 1.009f
         const val MDX_TILE_FRAMES = 16
-        const val NNAPI_SLOW_CHUNK_THRESHOLD_MS = 1_200L
+        const val NNAPI_SLOW_CHUNK_THRESHOLD_MS = 900L
         const val DEFAULT_DIM_F = SPLEETER_DIM_F
         const val DEFAULT_DIM_T = SPLEETER_DIM_T
         private const val INV_SHORT_MAX = 1.0f / 32768.0f

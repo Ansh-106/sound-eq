@@ -1793,14 +1793,14 @@ class HardwareDspController {
         val synergyScale = if (dolbySynergyActive) 0.65f else 1.0f
 
         if (profile.spatializerEnabled) {
-            val maxSafeWidth = if (isPhoneSpeaker) 1.08f.takeIf { dolbySynergyActive } ?: 1.24f else if (dolbySynergyActive) 1.08f else 1.55f
-            val maxSafeRoom = if (dolbySynergyActive) 0.12f else if (isPhoneSpeaker) 0.24f else 0.45f
+            val maxSafeWidth = if (isPhoneSpeaker) 1.08f.takeIf { dolbySynergyActive } ?: 1.36f else if (dolbySynergyActive) 1.08f else 1.55f
+            val maxSafeRoom = if (dolbySynergyActive) 0.12f else if (isPhoneSpeaker) 0.26f else 0.45f
             val effectiveWidth = sanitizeFloat(profile.spatialWidth, 1.15f).coerceIn(0.5f, maxSafeWidth)
             val effectiveRoom = sanitizeFloat(profile.spatialRoomSize, 0.24f).coerceIn(0f, maxSafeRoom)
             val effectiveDepth = sanitizeFloat(profile.spatialDepth, 0.45f).coerceIn(0f, 0.75f)
             val microHaasFactor = (sanitizeFloat(profile.microHaasDelayMs, 0.68f).coerceIn(0.35f, 1.15f) / 1.15f)
 
-            val wideDelta = ((effectiveWidth - 1.0f) * (0.65f + surroundAlloc * 0.45f)).coerceIn(0f, 0.55f)
+            val wideDelta = ((effectiveWidth - 1.0f) * (0.68f + surroundAlloc * 0.48f)).coerceIn(0f, 0.62f)
             // Keep sub-bass (0–120 Hz) mono-anchored weighted by live SUB proximity
             outGains[0] += wideDelta * 0.50f + (subAlloc - 0.68f) * (if (isPhoneSpeaker) 0.90f else 1.35f) * synergyScale
             // Clean 220–360 Hz low-mid reflection build-up without touching warm bass body (120–220 Hz)
@@ -1814,22 +1814,22 @@ class HardwareDspController {
             val resolvedSpatialMode = resolveEffectiveSpatialMode(profile, effectiveTarget)
             when {
                 resolvedSpatialMode == SpatialRenderMode.HYBRID_HRTF_XTC -> {
-                    outGains[4] -= deHarsh * (if (isPhoneSpeaker) 0.24f else 0.14f)
-                    outGains[5] -= deHarsh * (if (isPhoneSpeaker) 0.26f else 0.16f)
-                    outGains[6] += (wideDelta * 0.28f) - (deHarsh * (if (isPhoneSpeaker) 0.32f else 0.22f))
-                    outGains[7] += wideDelta * (if (isPhoneSpeaker) 0.62f else 0.82f)
+                    outGains[4] -= deHarsh * (if (isPhoneSpeaker) 0.20f else 0.14f)
+                    outGains[5] -= deHarsh * (if (isPhoneSpeaker) 0.22f else 0.16f)
+                    outGains[6] += (wideDelta * 0.36f) - (deHarsh * (if (isPhoneSpeaker) 0.22f else 0.20f))
+                    outGains[7] += wideDelta * (if (isPhoneSpeaker) 0.85f else 0.90f)
                 }
                 resolvedSpatialMode == SpatialRenderMode.CROSSTALK_CANCEL || isPhoneSpeaker -> {
-                    outGains[4] -= deHarsh * (if (isPhoneSpeaker) 0.25f else 0.16f)
-                    outGains[5] -= deHarsh * (if (isPhoneSpeaker) 0.27f else 0.18f)
-                    outGains[6] -= deHarsh * (if (isPhoneSpeaker) 0.34f else 0.24f)
-                    outGains[7] += wideDelta * 0.52f
+                    outGains[4] -= deHarsh * (if (isPhoneSpeaker) 0.18f else 0.16f)
+                    outGains[5] -= deHarsh * (if (isPhoneSpeaker) 0.20f else 0.18f)
+                    outGains[6] += (wideDelta * 0.38f) - (deHarsh * (if (isPhoneSpeaker) 0.16f else 0.20f))
+                    outGains[7] += wideDelta * (if (isPhoneSpeaker) 0.92f else 0.72f)
                 }
                 else -> {
                     outGains[4] -= deHarsh * 0.10f
                     outGains[5] -= deHarsh * 0.12f
-                    outGains[6] += (wideDelta * 0.45f) - (deHarsh * 0.20f)
-                    outGains[7] += wideDelta * 0.75f
+                    outGains[6] += (wideDelta * 0.48f) - (deHarsh * 0.18f)
+                    outGains[7] += wideDelta * 0.82f
                 }
             }
         } else {
@@ -1837,45 +1837,49 @@ class HardwareDspController {
         }
 
         // Front (FL/C/FR) vs Rear (BL/BR) depth shaping on Post-EQ presence/air vs warm surround body
-        // Full Studio EQ unlocks 1.12x deeper holographic 3D depth separation than cooperative Dolby Synergy
-        val depthScale = if (dolbySynergyActive) 0.65f else 1.12f
+        // Full Studio EQ unlocks deeper holographic 3D depth separation on both headphones & phone stereo speakers
+        val depthScale = when {
+            dolbySynergyActive -> 0.65f
+            isPhoneSpeaker -> 1.45f
+            else -> 1.32f
+        }
         if (abs(frontRearBias) > 0.01f) {
             if (frontRearBias > 0f) {
-                outGains[1] -= frontRearBias * 0.45f * depthScale
-                outGains[4] += frontRearBias * 0.85f * depthScale
-                outGains[5] += frontRearBias * 0.75f * depthScale
-                outGains[6] += frontRearBias * 0.50f * depthScale
-                outGains[7] += frontRearBias * 0.95f * depthScale
+                outGains[1] -= frontRearBias * 0.50f * depthScale
+                outGains[4] += frontRearBias * 1.05f * depthScale
+                outGains[5] += frontRearBias * 0.95f * depthScale
+                outGains[6] += frontRearBias * 0.75f * depthScale
+                outGains[7] += frontRearBias * 1.15f * depthScale
             } else {
                 val rearPull = -frontRearBias
-                outGains[1] += rearPull * 1.15f * depthScale
-                outGains[4] -= rearPull * 0.90f * depthScale
-                outGains[5] -= rearPull * 1.00f * depthScale
-                outGains[6] -= rearPull * 1.05f * depthScale
-                outGains[7] -= rearPull * 0.85f * depthScale
+                outGains[1] += rearPull * 1.35f * depthScale
+                outGains[4] -= rearPull * 1.05f * depthScale
+                outGains[5] -= rearPull * 1.20f * depthScale
+                outGains[6] -= rearPull * 1.35f * depthScale
+                outGains[7] -= rearPull * 1.15f * depthScale
             }
         }
 
         // Full Studio EQ Mastering Edge (active when standalone, auto-yields when Dolby Atmos Synergy is ON):
-        // Tightens sub-bass authority and extends silky 10–20 kHz studio air clarity without sibilant harshness.
+        // Tightens bass authority and extends silky 10–20 kHz studio air clarity without sibilant harshness.
         if (!dolbySynergyActive && (profile.spatializerEnabled || profile.soundSeparationEnabled)) {
             if (isPhoneSpeaker) {
-                outGains[1] += 0.28f
-                outGains[7] += 0.40f
+                outGains[1] += 0.45f
+                outGains[7] += 0.65f
             } else {
-                outGains[0] += 0.35f
-                outGains[7] += 0.48f
+                outGains[0] += 0.45f
+                outGains[7] += 0.62f
             }
         }
 
         if (profile.msImagerEnabled && abs(profile.msImagerWidth - 1.0f) > 0.03f) {
-            val maxMs = if (dolbySynergyActive) 1.08f else if (isPhoneSpeaker) 1.24f else 1.55f
+            val maxMs = if (dolbySynergyActive) 1.08f else if (isPhoneSpeaker) 1.36f else 1.55f
             val msDelta = (sanitizeFloat(profile.msImagerWidth, 1.0f).coerceIn(0.6f, maxMs) - 1.0f)
                 .coerceIn(-0.4f, 0.55f)
             outGains[0] += msDelta * 0.30f
-            outGains[4] += msDelta * 0.25f
-            outGains[5] += msDelta * 0.22f
-            outGains[7] += msDelta * 0.48f
+            outGains[4] += msDelta * 0.28f
+            outGains[5] += msDelta * 0.25f
+            outGains[7] += msDelta * 0.55f
         }
 
         // 4. Upper-mid / sibilance guardrail: preserve crisp clarity while preventing harshness
@@ -2145,7 +2149,8 @@ class HardwareDspController {
             bandCount = bandCount
         )
 
-        val combinedFlowLr = (flowLrDelta + cues.lrPanOffset * 0.55f).coerceIn(-1.0f, 1.0f)
+        val panCoupling = if (effectiveTarget == AudioTarget.PHONE_SPEAKER) 1.35f else 1.22f
+        val combinedFlowLr = (flowLrDelta * panCoupling + cues.lrPanOffset * 1.15f).coerceIn(-1.0f, 1.0f)
         val (leftInDb, rightInDb) = computeConstantPowerChannelInputGains(
             baseInputGainDb = effectivePreamp,
             lrBalance = sanitizeFloat(effectiveProfile.lrBalance, 0f),
