@@ -423,6 +423,7 @@ data class SongMixerBetaState(
     val youtubeError: String? = null,
     val isOffline: Boolean = false,
     val neuralStemsEnabled: Boolean = true,
+    val preferHqMdxModel: Boolean = false,
     val isNeuralModelDownloaded: Boolean = false,
     val isDownloadingNeuralModel: Boolean = false,
     val neuralModelDownloadProgress: Float = 0.0f,

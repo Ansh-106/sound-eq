@@ -4449,24 +4449,73 @@ class SongMixerBetaViewModelLifecycleTest {
         }
         assertTrue("MDX-Net 7680-pt stereo L reconstruction maxErr=$maxErrL must be < 5e-3f", maxErrL < 5e-3f)
         assertTrue("MDX-Net 7680-pt stereo R reconstruction maxErr=$maxErrR must be < 5e-3f", maxErrR < 5e-3f)
+        assertTrue(
+            "MDX ChunkScratchBuffers heap must stay <= 12 MB (actual=${scratch.estimateHeapBytes()})",
+            scratch.estimateHeapBytes() <= 12L * 1024L * 1024L
+        )
 
-        // 3b. Auto-upgrade check: when only Spleeter is cached on >= 600 MB RAM, isModelDownloaded() is true
-        //     but isRecommendedModelDownloaded() is false until MDX-Net model exists.
+        // 3a. Non-multiple-of-16 dimT (140 -> 35 frames/worker -> 16+16+3 partial tile blocks) stays exact
+        val partialScratch = NeuralStemSeparator.ChunkScratchBuffers(
+            dimF = NeuralStemSeparator.MDX_DIM_F,
+            dimT = 140,
+            workerCount = 4,
+            isMdxComplex = true
+        )
+        for (i in 0 until partialScratch.readSamples) {
+            partialScratch.mixPcmL[i] = (kotlin.math.sin(2.0 * kotlin.math.PI * 520.0 * i / sr) * 0.55 * 32767.0)
+                .toInt().coerceIn(-32768, 32767).toShort()
+            partialScratch.mixPcmR[i] = (kotlin.math.sin(2.0 * kotlin.math.PI * 1040.0 * i / sr) * 0.45 * 32767.0)
+                .toInt().coerceIn(-32768, 32767).toShort()
+        }
+        sep.parallelForwardStft(partialScratch)
+        partialScratch.copyOutputDirectInPlaceFrom(partialScratch.inputDirectBuffer)
+        val pStart = partialScratch.marginSamples
+        sep.parallelInverseStft(partialScratch, pStart, pStart + partialScratch.stepSamples)
+        var partialMaxErr = 0f
+        for (idx in 0 until partialScratch.stepSamples) {
+            val expectedL = partialScratch.mixPcmL[pStart + idx] * invShort * NeuralStemSeparator.MDX_KIM_VOCAL_COMPENSATE
+            val expectedR = partialScratch.mixPcmR[pStart + idx] * invShort * NeuralStemSeparator.MDX_KIM_VOCAL_COMPENSATE
+            partialMaxErr = kotlin.math.max(partialMaxErr, kotlin.math.abs(partialScratch.vocL[idx] - expectedL))
+            partialMaxErr = kotlin.math.max(partialMaxErr, kotlin.math.abs(partialScratch.vocR[idx] - expectedR))
+        }
+        assertTrue("MDX partial 16-frame tile roundtrip maxErr=$partialMaxErr must be < 5e-3f", partialMaxErr < 5e-3f)
+
+        // 3b. Fast (default Spleeter) vs HQ (MDX-Net) preference & auto-upgrade detection
+        assertFalse("preferHqMdxModel must default to false (Fast mode)", sep.preferHqMdxModel)
+        assertEquals(NeuralStemSeparator.StemModelTier.SPLEETER_LITE, sep.getRecommendedModelTier())
+
         val modelDir = sep.getModelDirectory().apply { mkdirs() }
         val spleeterFile = sep.getModelFile()
         val mdxFile = sep.getMdxModelFile()
         try {
             spleeterFile.writeBytes(ByteArray(11 * 1024 * 1024) { 0x08 })
             mdxFile.delete()
+            assertTrue("Fast mode must accept cached Spleeter", sep.isRecommendedModelDownloaded())
+
+            sep.preferHqMdxModel = true
             if (sep.getRecommendedModelTier() == NeuralStemSeparator.StemModelTier.MDX_NET_HQ) {
                 assertTrue(sep.isModelDownloaded())
-                assertFalse("Auto-upgrade must detect missing MDX-Net even when Spleeter is cached", sep.isRecommendedModelDownloaded())
+                assertFalse("HQ mode must detect missing MDX-Net even when Spleeter is cached", sep.isRecommendedModelDownloaded())
                 mdxFile.writeBytes(ByteArray(11 * 1024 * 1024) { 0x08 })
                 assertTrue(sep.isRecommendedModelDownloaded())
             }
         } finally {
+            sep.preferHqMdxModel = false
             spleeterFile.delete()
             mdxFile.delete()
+        }
+
+        // 3c. ViewModel Fast / HQ toggle wires through to state & NeuralStemSeparator
+        val vm = com.example.viewmodel.SongMixerBetaViewModel(app)
+        try {
+            vm.onMixerOpened()
+            assertFalse(vm.state.value.preferHqMdxModel)
+            vm.setPreferHqMdxModel(true)
+            assertTrue(vm.state.value.preferHqMdxModel)
+            vm.setPreferHqMdxModel(false)
+            assertFalse(vm.state.value.preferHqMdxModel)
+        } finally {
+            vm.exitAndEraseAllRam()
         }
 
         // 4. End-to-end separatePcmFileToStems in MDX_COMPLEX_STFT mode preserves exact 3-stem conservation
@@ -4535,14 +4584,17 @@ class SongMixerBetaViewModelLifecycleTest {
             assertEquals(totalFrames * 4, vocBytes.size)
             assertEquals(totalFrames * 4, drmBytes.size)
             assertEquals(totalFrames * 4, hrmBytes.size)
+            var drmEnergySum = 0L
             for (f in 0 until totalFrames step 97) {
                 val off = f * 4
                 val mixL = ((pcmBytes[off + 1].toInt() shl 8) or (pcmBytes[off].toInt() and 0xFF)).toShort().toInt()
                 val vL = ((vocBytes[off + 1].toInt() shl 8) or (vocBytes[off].toInt() and 0xFF)).toShort().toInt()
                 val dL = ((drmBytes[off + 1].toInt() shl 8) or (drmBytes[off].toInt() and 0xFF)).toShort().toInt()
                 val hL = ((hrmBytes[off + 1].toInt() shl 8) or (hrmBytes[off].toInt() and 0xFF)).toShort().toInt()
+                drmEnergySum += kotlin.math.abs(dL)
                 assertEquals("MDX 3-stem sum must equal original mix at frame=$f", mixL, vL + dL + hL)
             }
+            assertTrue("MDX InstrumentalSplitter must route 60 Hz sub-bass into DRM", drmEnergySum > 0L)
         } finally {
             sep.closeNativeHandles()
             cacheSubDir.deleteRecursively()

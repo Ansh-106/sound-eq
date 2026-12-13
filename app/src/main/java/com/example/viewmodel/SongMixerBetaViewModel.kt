@@ -108,6 +108,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     @Volatile private var isOffline: Boolean = false
 
     @Volatile private var neuralStemsEnabled: Boolean = true
+    @Volatile private var preferHqMdxModel: Boolean = false
     @Volatile private var isNeuralModelDownloaded: Boolean = false
     @Volatile private var isDownloadingNeuralModel: Boolean = false
     @Volatile private var neuralModelDownloadProgress: Float = 0f
@@ -300,6 +301,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             )
         }
         val sep = neuralSeparator ?: NeuralStemSeparator(app).also { neuralSeparator = it }
+        sep.preferHqMdxModel = preferHqMdxModel
         isNeuralModelDownloaded = sep.isModelDownloaded()
 
         val manifold = remixCopilotManifold ?: RemixCopilotManifold100T(
@@ -506,6 +508,33 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 launchStemSeparationForDeck(MixerDeckId.DECK_B)
             }
         }
+        syncSnapshot()
+    }
+
+    fun setPreferHqMdxModel(enabled: Boolean) {
+        if (preferHqMdxModel == enabled) return
+        preferHqMdxModel = enabled
+        val activeSep = neuralSeparator
+        activeSep?.preferHqMdxModel = enabled
+        isNeuralModelDownloaded = activeSep?.isModelDownloaded() == true
+        if (neuralStemsEnabled) {
+            val snap = engine?.snapshotState()
+            if (snap != null) {
+                if (snap.deckA.isLoaded) {
+                    launchStemSeparationForDeck(MixerDeckId.DECK_A)
+                }
+                if (snap.deckB.isLoaded) {
+                    launchStemSeparationForDeck(MixerDeckId.DECK_B)
+                }
+            }
+        }
+        engine?.setStatusMessage(
+            if (enabled) {
+                "Neural Model: HQ (Kim_Vocal_2 MDX-Net)"
+            } else {
+                "Neural Model: Fast (Upgraded Spleeter)"
+            }
+        )
         syncSnapshot()
     }
 
@@ -3228,6 +3257,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 youtubeError = youtubeError,
                 isOffline = isOffline,
                 neuralStemsEnabled = neuralStemsEnabled,
+                preferHqMdxModel = preferHqMdxModel,
                 isNeuralModelDownloaded = isNeuralModelDownloaded,
                 isDownloadingNeuralModel = isDownloadingNeuralModel,
                 neuralModelDownloadProgress = neuralModelDownloadProgress,
@@ -3266,6 +3296,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             youtubeError = youtubeError,
             isOffline = isOffline,
             neuralStemsEnabled = neuralStemsEnabled,
+            preferHqMdxModel = preferHqMdxModel,
             isNeuralModelDownloaded = isNeuralModelDownloaded,
             isDownloadingNeuralModel = isDownloadingNeuralModel,
             neuralModelDownloadProgress = neuralModelDownloadProgress,

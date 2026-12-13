@@ -4,6 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
+import ai.onnxruntime.providers.NNAPIFlags
 import android.app.ActivityManager
 import android.content.Context
 import com.example.data.YouTubeAudioSearchClient
@@ -35,6 +36,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.security.MessageDigest
 import java.util.Arrays
+import java.util.EnumSet
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -93,6 +95,12 @@ class NeuralStemSeparator(private val context: Context) {
 
     @Volatile
     private var ortRunOptions: OrtSession.RunOptions? = null
+
+    @Volatile
+    private var nnapiRejectedForModelPath: String? = null
+
+    @Volatile
+    private var activeSessionUsesNnapi: Boolean = false
 
     @Volatile
     private var cachedInputName: String = "x"
@@ -174,9 +182,12 @@ class NeuralStemSeparator(private val context: Context) {
         return primaryMdx
     }
 
+    @Volatile
+    var preferHqMdxModel: Boolean = false
+
     fun getRecommendedModelTier(): StemModelTier {
         val (availBytes, lowMem) = getMemoryAvailability()
-        return selectRecommendedModelTier(availBytes, lowMem)
+        return selectRecommendedModelTier(availBytes, lowMem, preferHqMdx = preferHqMdxModel)
     }
 
     fun getActiveModelFile(): File {
@@ -355,6 +366,7 @@ class NeuralStemSeparator(private val context: Context) {
             ortRunOptions = null
             runCatching { ortSession?.close() }
             ortSession = null
+            activeSessionUsesNnapi = false
             runCatching { ortEnv?.close() }
             ortEnv = null
             cachedModelPath = null
@@ -934,10 +946,19 @@ class NeuralStemSeparator(private val context: Context) {
                 val env = synchronized(sessionLock) { ortEnv }
                     ?: throw IllegalStateException("OrtEnvironment unavailable")
                 val runOpts = synchronized(sessionLock) { ortRunOptions }
+                var rejectSlowNnapi = false
                 OnnxTensor.createTensor(env, scratch.inputDirectBuffer, scratch.inputShape).use { inTensor ->
                     val inputs = mapOf(cachedInputName to inTensor)
+                    val runStartNs = System.nanoTime()
                     val res = if (runOpts != null) session.run(inputs, runOpts) else session.run(inputs)
                     res.use { result ->
+                        val runElapsedMs = (System.nanoTime() - runStartNs) / 1_000_000L
+                        if (activeSessionUsesNnapi &&
+                            task.chunksCompleted == 0 &&
+                            runElapsedMs > NNAPI_SLOW_CHUNK_THRESHOLD_MS
+                        ) {
+                            rejectSlowNnapi = true
+                        }
                         val outTensor = result[0] as? OnnxTensor
                             ?: throw IllegalStateException("Unexpected ONNX output tensor type")
                         if (scratch.isMdxComplex) {
@@ -948,6 +969,10 @@ class NeuralStemSeparator(private val context: Context) {
                             scratch.buildMaskInPlaceFrom(outTensor.floatBuffer)
                         }
                     }
+                }
+                if (rejectSlowNnapi) {
+                    nnapiRejectedForModelPath = task.modelFile.absolutePath
+                    closeOrtObjectsLocked()
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -988,9 +1013,24 @@ class NeuralStemSeparator(private val context: Context) {
 
         if (task.cancelled.get()) return false
 
-        // 4B. Parallel 2D STFT HPSS (9-frame horizontal vs vertical median Power-3 Wiener) on the
-        //     vocal-free instrumental spectrum, synthesizing leak-proof DRM directly into vocL/vocR.
-        parallelDrumHpssStft(scratch, validStart, validEnd)
+        // 4B. Split vocal-free instrumental (mix - voc) into DRM + HRM.
+        //     MDX-Net uses zero-allocation frame-wise LR4 + transient InstrumentalSplitter (~2 ms)
+        //     to avoid 776 redundant 7680-pt mixed-radix FFTs per chunk; Spleeter keeps 2D STFT HPSS.
+        if (scratch.isMdxComplex) {
+            val splitter = scratch.mdxInstSplitter
+            splitter.reset()
+            var i = 0
+            while (i < chunkExpectedWrite) {
+                val instL = scratch.mixPcmL[validStart + i] * INV_SHORT_MAX - scratch.vocL[i]
+                val instR = scratch.mixPcmR[validStart + i] * INV_SHORT_MAX - scratch.vocR[i]
+                splitter.processFrame(instL, instR)
+                scratch.vocL[i] = splitter.lastDrmL
+                scratch.vocR[i] = splitter.lastDrmR
+                i++
+            }
+        } else {
+            parallelDrumHpssStft(scratch, validStart, validEnd)
+        }
 
         if (task.cancelled.get()) return false
 
@@ -1066,44 +1106,73 @@ class NeuralStemSeparator(private val context: Context) {
                             if (isMdxComplex) {
                                 val fft7680 = worker.fft7680
                                     ?: throw IllegalStateException("MixedRadix7680Fft unavailable")
+                                val t0 = worker.tileCh0
+                                    ?: throw IllegalStateException("MDX tile buffer unavailable")
+                                val t1 = worker.tileCh1
+                                    ?: throw IllegalStateException("MDX tile buffer unavailable")
+                                val t2 = worker.tileCh2
+                                    ?: throw IllegalStateException("MDX tile buffer unavailable")
+                                val t3 = worker.tileCh3
+                                    ?: throw IllegalStateException("MDX tile buffer unavailable")
                                 val view = directBuf.duplicate()
                                 val ch0Base = 0
                                 val ch1Base = channelStride
                                 val ch2Base = channelStride * 2
                                 val ch3Base = channelStride * 3
-                                var t = tStart
-                                while (t < tEnd) {
-                                    val sOff = t * hop
-                                    var n = 0
-                                    while (n < nFft) {
-                                        val wv = hannWindow[n] * INV_SHORT_MAX
-                                        re[n] = mixPcmL[sOff + n] * wv
-                                        im[n] = mixPcmR[sOff + n] * wv
-                                        n++
+                                var tBlock = tStart
+                                while (tBlock < tEnd) {
+                                    val blockLen = min(MDX_TILE_FRAMES, tEnd - tBlock)
+                                    var dt = 0
+                                    while (dt < blockLen) {
+                                        val t = tBlock + dt
+                                        val sOff = t * hop
+                                        var n = 0
+                                        while (n < nFft) {
+                                            val wv = hannWindow[n] * INV_SHORT_MAX
+                                            re[n] = mixPcmL[sOff + n] * wv
+                                            im[n] = mixPcmR[sOff + n] * wv
+                                            n++
+                                        }
+                                        fft7680.forwardInPlace(re, im)
+
+                                        // DC bin (k = 0): purely real L and R packed in [re[0], im[0]]
+                                        t0[dt] = re[0]
+                                        t1[dt] = 0f
+                                        t2[dt] = im[0]
+                                        t3[dt] = 0f
+
+                                        var k = 1
+                                        while (k < dimF) {
+                                            val kc = nFft - k
+                                            val zrk = re[k]
+                                            val zik = im[k]
+                                            val zrc = re[kc]
+                                            val zic = im[kc]
+                                            val tileIdx = k * MDX_TILE_FRAMES + dt
+                                            t0[tileIdx] = 0.5f * (zrk + zrc)
+                                            t1[tileIdx] = 0.5f * (zik - zic)
+                                            t2[tileIdx] = 0.5f * (zik + zic)
+                                            t3[tileIdx] = 0.5f * (zrc - zrk)
+                                            k++
+                                        }
+                                        dt++
                                     }
-                                    fft7680.forwardInPlace(re, im)
 
-                                    // DC bin (k = 0): purely real L and R packed in [re[0], im[0]]
-                                    view.put(ch0Base + t, re[0])
-                                    view.put(ch1Base + t, 0f)
-                                    view.put(ch2Base + t, im[0])
-                                    view.put(ch3Base + t, 0f)
-
-                                    var k = 1
+                                    var k = 0
                                     while (k < dimF) {
-                                        val kc = nFft - k
-                                        val zrk = re[k]
-                                        val zik = im[k]
-                                        val zrc = re[kc]
-                                        val zic = im[kc]
-                                        val ftIdx = k * dimT + t
-                                        view.put(ch0Base + ftIdx, 0.5f * (zrk + zrc))
-                                        view.put(ch1Base + ftIdx, 0.5f * (zik - zic))
-                                        view.put(ch2Base + ftIdx, 0.5f * (zik + zic))
-                                        view.put(ch3Base + ftIdx, 0.5f * (zrc - zrk))
+                                        val rowOff = k * dimT + tBlock
+                                        val tileRowOff = k * MDX_TILE_FRAMES
+                                        view.position(ch0Base + rowOff)
+                                        view.put(t0, tileRowOff, blockLen)
+                                        view.position(ch1Base + rowOff)
+                                        view.put(t1, tileRowOff, blockLen)
+                                        view.position(ch2Base + rowOff)
+                                        view.put(t2, tileRowOff, blockLen)
+                                        view.position(ch3Base + rowOff)
+                                        view.put(t3, tileRowOff, blockLen)
                                         k++
                                     }
-                                    t++
+                                    tBlock += blockLen
                                 }
                             } else {
                                 val fft4096 = worker.fft
@@ -1223,65 +1292,94 @@ class NeuralStemSeparator(private val context: Context) {
                                 if (isMdxComplex) {
                                     val fft7680 = worker.fft7680
                                         ?: throw IllegalStateException("MixedRadix7680Fft unavailable")
+                                    val t0 = worker.tileCh0
+                                        ?: throw IllegalStateException("MDX tile buffer unavailable")
+                                    val t1 = worker.tileCh1
+                                        ?: throw IllegalStateException("MDX tile buffer unavailable")
+                                    val t2 = worker.tileCh2
+                                        ?: throw IllegalStateException("MDX tile buffer unavailable")
+                                    val t3 = worker.tileCh3
+                                        ?: throw IllegalStateException("MDX tile buffer unavailable")
                                     val specView = directMaskBuf.duplicate()
                                     val ch0Base = 0
                                     val ch1Base = channelStride
                                     val ch2Base = channelStride * 2
                                     val ch3Base = channelStride * 3
 
-                                    var t = tStart
-                                    while (t < tEnd) {
-                                        // DC bin zeroed from VOC to block subsonic DC offset
-                                        re[0] = 0f
-                                        im[0] = 0f
-                                        var k = 1
-                                        while (k < dimF) {
-                                            val ftIdx = k * dimT + t
-                                            val lRe = sanitizeFinite(specView.get(ch0Base + ftIdx))
-                                            val lIm = sanitizeFinite(specView.get(ch1Base + ftIdx))
-                                            val rRe = sanitizeFinite(specView.get(ch2Base + ftIdx))
-                                            val rIm = sanitizeFinite(specView.get(ch3Base + ftIdx))
-                                            val kc = nFft - k
-                                            re[k] = lRe - rIm
-                                            im[k] = lIm + rRe
-                                            re[kc] = lRe + rIm
-                                            im[kc] = -lIm + rRe
-                                            k++
+                                    var tBlock = tStart
+                                    while (tBlock < tEnd) {
+                                        val blockLen = min(MDX_TILE_FRAMES, tEnd - tBlock)
+                                        var kRead = 1
+                                        while (kRead < dimF) {
+                                            val rowOff = kRead * dimT + tBlock
+                                            val tileRowOff = kRead * MDX_TILE_FRAMES
+                                            specView.position(ch0Base + rowOff)
+                                            specView.get(t0, tileRowOff, blockLen)
+                                            specView.position(ch1Base + rowOff)
+                                            specView.get(t1, tileRowOff, blockLen)
+                                            specView.position(ch2Base + rowOff)
+                                            specView.get(t2, tileRowOff, blockLen)
+                                            specView.position(ch3Base + rowOff)
+                                            specView.get(t3, tileRowOff, blockLen)
+                                            kRead++
                                         }
-                                        Arrays.fill(re, dimF, nFft - dimF + 1, 0f)
-                                        Arrays.fill(im, dimF, nFft - dimF + 1, 0f)
 
-                                        fft7680.inverseInPlace(re, im)
+                                        var dt = 0
+                                        while (dt < blockLen) {
+                                            val t = tBlock + dt
+                                            // DC bin zeroed from VOC to block subsonic DC offset
+                                            re[0] = 0f
+                                            im[0] = 0f
+                                            var k = 1
+                                            while (k < dimF) {
+                                                val tileIdx = k * MDX_TILE_FRAMES + dt
+                                                val lRe = sanitizeFinite(t0[tileIdx])
+                                                val lIm = sanitizeFinite(t1[tileIdx])
+                                                val rRe = sanitizeFinite(t2[tileIdx])
+                                                val rIm = sanitizeFinite(t3[tileIdx])
+                                                val kc = nFft - k
+                                                re[k] = lRe - rIm
+                                                im[k] = lIm + rRe
+                                                re[kc] = lRe + rIm
+                                                im[kc] = -lIm + rRe
+                                                k++
+                                            }
+                                            Arrays.fill(re, dimF, nFft - dimF + 1, 0f)
+                                            Arrays.fill(im, dimF, nFft - dimF + 1, 0f)
 
-                                        val sOff = t * hop
-                                        var n = 0
-                                        while (n < nFft) {
-                                            val g = sOff + n
-                                            if (g >= validStart && g < validEnd) {
-                                                val wv = synthWindow[n]
-                                                val vL = re[n] * wv
-                                                val vR = im[n] * wv
-                                                when {
-                                                    g < lSeamEnd -> {
-                                                        val idx = g - sStart
-                                                        leftL[idx] += vL
-                                                        leftR[idx] += vR
-                                                    }
-                                                    g >= rSeamStart -> {
-                                                        val idx = g - rSeamStart
-                                                        rightL[idx] += vL
-                                                        rightR[idx] += vR
-                                                    }
-                                                    else -> {
-                                                        val dst = g - validStart
-                                                        vocL[dst] += vL
-                                                        vocR[dst] += vR
+                                            fft7680.inverseInPlace(re, im)
+
+                                            val sOff = t * hop
+                                            var n = 0
+                                            while (n < nFft) {
+                                                val g = sOff + n
+                                                if (g >= validStart && g < validEnd) {
+                                                    val wv = synthWindow[n]
+                                                    val vL = re[n] * wv
+                                                    val vR = im[n] * wv
+                                                    when {
+                                                        g < lSeamEnd -> {
+                                                            val idx = g - sStart
+                                                            leftL[idx] += vL
+                                                            leftR[idx] += vR
+                                                        }
+                                                        g >= rSeamStart -> {
+                                                            val idx = g - rSeamStart
+                                                            rightL[idx] += vL
+                                                            rightR[idx] += vR
+                                                        }
+                                                        else -> {
+                                                            val dst = g - validStart
+                                                            vocL[dst] += vL
+                                                            vocR[dst] += vR
+                                                        }
                                                     }
                                                 }
+                                                n++
                                             }
-                                            n++
+                                            dt++
                                         }
-                                        t++
+                                        tBlock += blockLen
                                     }
                                 } else {
                                     val fft = worker.fft
@@ -2388,35 +2486,52 @@ class NeuralStemSeparator(private val context: Context) {
                 val availMb = (availMemBytes / (1024L * 1024L)).coerceAtLeast(0L)
                 throw IllegalStateException("Low device RAM ($availMb MB free) — skipping ONNX")
             }
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
             var session: OrtSession? = null
-            var runOpts: OrtSession.RunOptions? = null
+            var usedNnapi = false
             try {
                 val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
 
-                // Tier 1: Pure ARM NEON XNNPACK (4..6 threads, zero NNAPI NPU<->CPU hops)
-                session = buildBaseSessionOptions(threads).use { opts ->
-                    var xnnpackEnabled = false
-                    runCatching {
-                        opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                        xnnpackEnabled = true
+                // Tier 1: Hardware GPU/NPU via Android NNAPI FP16 (skipped if Chunk-1 benchmark rejected it)
+                if (nnapiRejectedForModelPath != modelFile.absolutePath) {
+                    session = buildBaseSessionOptions(threads).use { opts ->
+                        var nnapiEnabled = false
+                        runCatching {
+                            opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+                            nnapiEnabled = true
+                        }
+                        if (nnapiEnabled) {
+                            runCatching { env.createSession(modelFile.absolutePath, opts) }.getOrNull()
+                        } else {
+                            null
+                        }
                     }
-                    if (xnnpackEnabled) {
-                        runCatching { env.createSession(modelFile.absolutePath, opts) }.getOrNull()
-                    } else {
-                        null
+                    if (session != null) {
+                        usedNnapi = true
                     }
                 }
 
-                // Tier 2: Standard CPU fallback with 4..6 intra-op threads
+                // Tier 2: Pure ARM NEON XNNPACK (2..4 threads, zero NNAPI NPU<->CPU hops)
+                if (session == null) {
+                    session = buildBaseSessionOptions(threads).use { opts ->
+                        var xnnpackEnabled = false
+                        runCatching {
+                            opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                            xnnpackEnabled = true
+                        }
+                        if (xnnpackEnabled) {
+                            runCatching { env.createSession(modelFile.absolutePath, opts) }.getOrNull()
+                        } else {
+                            null
+                        }
+                    }
+                }
+
+                // Tier 3: Standard CPU fallback with 2..4 intra-op threads
                 if (session == null) {
                     session = buildBaseSessionOptions(threads).use { opts ->
                         env.createSession(modelFile.absolutePath, opts)
                     }
-                }
-
-                runOpts = OrtSession.RunOptions().apply {
-                    runCatching { addRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0") }
                 }
 
                 val inputName = session.inputNames.firstOrNull() ?: "x"
@@ -2429,13 +2544,15 @@ class NeuralStemSeparator(private val context: Context) {
                 cachedDimF = detected.dimF
                 cachedModelPath = modelFile.absolutePath
                 ortSession = session
-                ortRunOptions = runOpts
+                // Keep ONNX native arena warm across chunks of the same song; closeOrtObjectsLocked() frees 100%.
+                ortRunOptions = null
+                activeSessionUsesNnapi = usedNnapi
                 return session
             } catch (t: Throwable) {
-                runCatching { runOpts?.close() }
                 ortRunOptions = null
                 runCatching { session?.close() }
                 ortSession = null
+                activeSessionUsesNnapi = false
                 runCatching { ortEnv?.close() }
                 ortEnv = null
                 cachedModelPath = null
@@ -2468,6 +2585,11 @@ class NeuralStemSeparator(private val context: Context) {
         // Compact 9-frame x 896-band HPSS ring buffer (31.5 KB/worker) + mask (3.5 KB/worker)
         val hpssRing = Array(HPSS_H_WINDOW) { FloatArray(HPSS_BAND_COUNT) }
         val hpssMask = FloatArray(HPSS_BAND_COUNT)
+        // 16-frame cache-friendly tile buffers for MDX-Net [1, 4, dimF, dimT] bulk FloatBuffer transfers
+        val tileCh0 = if (isMdxComplex) FloatArray(safeDimF * MDX_TILE_FRAMES) else null
+        val tileCh1 = if (isMdxComplex) FloatArray(safeDimF * MDX_TILE_FRAMES) else null
+        val tileCh2 = if (isMdxComplex) FloatArray(safeDimF * MDX_TILE_FRAMES) else null
+        val tileCh3 = if (isMdxComplex) FloatArray(safeDimF * MDX_TILE_FRAMES) else null
         // Tiny seam overlap buffers instead of 1+ MB full-slice OLA arrays
         val leftSeamL = FloatArray(nFft - SPLEETER_HOP_SIZE)
         val leftSeamR = FloatArray(nFft - SPLEETER_HOP_SIZE)
@@ -2545,6 +2667,7 @@ class NeuralStemSeparator(private val context: Context) {
         // Compact vocal/drum output arrays sized strictly to valid stepSamples (reused for DRM)
         val vocL = FloatArray(stepSamples)
         val vocR = FloatArray(stepSamples)
+        val mdxInstSplitter = InstrumentalSplitter(SongMixerBetaEngine.OUTPUT_SAMPLE_RATE)
 
         val tensorElementCount = if (isMdxComplex) 4 * dimF * dimT else 2 * dimT * dimF
         // Single direct buffer reused in-place for ONNX input & output
@@ -2641,11 +2764,15 @@ class NeuralStemSeparator(private val context: Context) {
             val ioBytes = outVocBytes.size.toLong() + outDrmBytes.size.toLong() + outHrmBytes.size.toLong()
             val workerBytes = stftWorkers.sumOf { w ->
                 val ringFloats = w.hpssRing.size.toLong() * HPSS_BAND_COUNT.toLong()
+                val tileFloats = (w.tileCh0?.size?.toLong() ?: 0L) +
+                    (w.tileCh1?.size?.toLong() ?: 0L) +
+                    (w.tileCh2?.size?.toLong() ?: 0L) +
+                    (w.tileCh3?.size?.toLong() ?: 0L)
                 (w.fftRe.size.toLong() + w.fftIm.size.toLong() +
                     w.prevRowL.size.toLong() + w.prevRowR.size.toLong() +
                     w.rowL.size.toLong() + w.rowR.size.toLong() +
                     w.nextRowL.size.toLong() + w.nextRowR.size.toLong() +
-                    ringFloats + w.hpssMask.size.toLong() +
+                    ringFloats + w.hpssMask.size.toLong() + tileFloats +
                     w.leftSeamL.size.toLong() + w.leftSeamR.size.toLong() +
                     w.rightSeamL.size.toLong() + w.rightSeamR.size.toLong()) * 4L
             }
@@ -3582,6 +3709,8 @@ class NeuralStemSeparator(private val context: Context) {
         const val MDX_DIM_F = 3072
         const val MDX_DIM_T = 256
         const val MDX_KIM_VOCAL_COMPENSATE = 1.009f
+        const val MDX_TILE_FRAMES = 16
+        const val NNAPI_SLOW_CHUNK_THRESHOLD_MS = 1_200L
         const val DEFAULT_DIM_F = SPLEETER_DIM_F
         const val DEFAULT_DIM_T = SPLEETER_DIM_T
         private const val INV_SHORT_MAX = 1.0f / 32768.0f
@@ -3636,8 +3765,12 @@ class NeuralStemSeparator(private val context: Context) {
 
         private fun sanitizeFinite(v: Float): Float = if (v.isFinite()) v else 0f
 
-        fun selectRecommendedModelTier(availMemBytes: Long, isLowMem: Boolean): StemModelTier {
-            return if (!isLowMem && availMemBytes >= MDX_HQ_MIN_RAM_BYTES) {
+        fun selectRecommendedModelTier(
+            availMemBytes: Long,
+            isLowMem: Boolean,
+            preferHqMdx: Boolean = true
+        ): StemModelTier {
+            return if (preferHqMdx && !isLowMem && availMemBytes >= MDX_HQ_MIN_RAM_BYTES) {
                 StemModelTier.MDX_NET_HQ
             } else {
                 StemModelTier.SPLEETER_LITE

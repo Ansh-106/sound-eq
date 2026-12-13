@@ -146,6 +146,7 @@ fun SongMixerBetaScreen(
     onClearYouTubeSearch: () -> Unit = {},
     onLoadYouTubeTrack: (MixerDeckId, YouTubeAudioTrack, () -> Unit) -> Unit = { _, _, _ -> },
     onSetNeuralStemsEnabled: (Boolean) -> Unit = {},
+    onSetPreferHqMdxModel: ((Boolean) -> Unit)? = null,
     onClearNeuralAiModel: () -> Unit = {},
     onYouTubeSearchOpened: (() -> Unit)? = null,
     onYouTubeSearchClosed: (() -> Unit)? = null,
@@ -250,6 +251,18 @@ fun SongMixerBetaScreen(
     }
     val handleToggleNeuralStems: () -> Unit = remember {
         { latestOnSetNeuralStemsEnabled(!latestState.neuralStemsEnabled) }
+    }
+    val latestOnSetPreferHqMdxModel by rememberUpdatedState(onSetPreferHqMdxModel)
+    val handleTogglePreferHqMdx: () -> Unit = remember {
+        {
+            val next = !latestState.preferHqMdxModel
+            val cb = latestOnSetPreferHqMdxModel
+            if (cb != null) {
+                cb(next)
+            } else {
+                SongMixerBetaViewModel.activeInstance?.setPreferHqMdxModel(next)
+            }
+        }
     }
     val handleOpenYouTubeOverlay: () -> Unit = remember {
         { showYouTubeOverlay = true }
@@ -362,6 +375,7 @@ fun SongMixerBetaScreen(
                 isUltraNarrow = isUltraNarrow,
                 onSelectMode = handleModeChange,
                 onToggleNeuralStems = handleToggleNeuralStems,
+                onTogglePreferHqMdx = handleTogglePreferHqMdx,
                 onClearNeuralAiModel = onClearNeuralAiModel,
                 onToggleCopilot = handleToggleCopilot,
                 onToggleAiDj = { handleToggleAiDj(!latestState.aiCopilot.aiDjAutonomousEnabled) },
@@ -614,6 +628,7 @@ private fun SlimConsoleTopStrip(
     isUltraNarrow: Boolean,
     onSelectMode: (HybridMixerMode) -> Unit,
     onToggleNeuralStems: () -> Unit,
+    onTogglePreferHqMdx: () -> Unit,
     onClearNeuralAiModel: () -> Unit,
     onToggleCopilot: () -> Unit,
     onToggleAiDj: () -> Unit,
@@ -723,6 +738,35 @@ private fun SlimConsoleTopStrip(
                             fontWeight = FontWeight.Bold
                         ),
                         color = if (state.neuralStemsEnabled) studioColors.liveEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+            }
+            // Compact Fast (Spleeter) / HQ (MDX-Net Kim_Vocal_2) Neural Model pill
+            val hqSelected = state.preferHqMdxModel
+            val qualityAccent = MaterialTheme.colorScheme.primary
+            Surface(
+                color = if (hqSelected) qualityAccent.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(0.6.dp, if (hqSelected) qualityAccent else studioColors.cardBorder),
+                modifier = Modifier
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onTogglePreferHqMdx)
+                    .testTag("neural_ai_quality_toggle")
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (hqSelected) "HQ" else "Fast",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = if (hqSelected) qualityAccent else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1
                     )
                 }
