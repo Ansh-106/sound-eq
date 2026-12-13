@@ -4377,6 +4377,156 @@ class SongMixerBetaViewModelLifecycleTest {
     }
 
     @Test
+    fun byokCloudAi_autoTestsAllAvailableModels_picksBestWorkingModel_andParsesThinkingPartsWithoutLocalFallback() {
+        val app = RuntimeEnvironment.getApplication()
+        val repo = com.example.data.StudioStorageRepository(File(app.filesDir, "studio_eq_data"))
+        val vm = SongMixerBetaViewModel(app)
+        try {
+            repo.clearByokCloudAiConfig()
+            vm.onMixerOpened()
+            val engine = vm.getEngineForTest()!!
+            waitUntil(timeoutMs = 5_000L) { vm.state.value.aiCopilot.isManifoldReady }
+            engine.loadTestPcm(MixerDeckId.DECK_A, synthSimpleToneStereo(110f, 8.0f, 0.45f), "Track A", bpm = 124f)
+            engine.loadTestPcm(MixerDeckId.DECK_B, synthSimpleToneStereo(220f, 8.0f, 0.45f), "Track B", bpm = 124f)
+            vm.setAiFullAccessEnabled(true)
+
+            val attemptedModels = java.util.Collections.synchronizedList(ArrayList<String>())
+            var failFlashLiteWith429 = false
+            val mockClient = okhttp3.OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val url = req.url.toString()
+                    val (code, bodyStr) = when {
+                        // 1. Live /models discovery returns a realistic mix including embedding/audio models to filter out
+                        url.contains("/v1beta/models?") && req.method == "GET" -> {
+                            val listJson = """
+                                {
+                                  "models": [
+                                    {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                                    {"name": "models/gemini-2.5-flash-native-audio", "supportedGenerationMethods": ["generateContent"]},
+                                    {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                                    {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                                    {"name": "models/gemini-2.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                                    {"name": "models/gemini-2.0-flash", "supportedGenerationMethods": ["generateContent"]}
+                                  ]
+                                }
+                            """.trimIndent()
+                            200 to listJson
+                        }
+                        // 2. Simulate gemini-2.5-flash hitting 429 quota and gemini-2.5-pro returning 404
+                        url.contains("/models/gemini-2.5-flash:") -> {
+                            attemptedModels.add("gemini-2.5-flash")
+                            429 to """{"error":{"code":429,"message":"quota exceeded"}}"""
+                        }
+                        url.contains("/models/gemini-2.5-pro:") -> {
+                            attemptedModels.add("gemini-2.5-pro")
+                            404 to """{"error":{"code":404,"message":"not found"}}"""
+                        }
+                        // 3. gemini-2.5-flash-lite works during save-time probe, then fails with 429 on chat to test mid-session cascade!
+                        url.contains("/models/gemini-2.5-flash-lite:") -> {
+                            attemptedModels.add("gemini-2.5-flash-lite")
+                            if (failFlashLiteWith429) {
+                                429 to """{"error":{"code":429,"message":"quota exceeded"}}"""
+                            } else {
+                                val okJson = org.json.JSONObject().put(
+                                    "candidates",
+                                    org.json.JSONArray().put(
+                                        org.json.JSONObject().put(
+                                            "content",
+                                            org.json.JSONObject().put(
+                                                "parts",
+                                                org.json.JSONArray().put(
+                                                    org.json.JSONObject().put("text", """{"ok":true}""")
+                                                )
+                                            )
+                                        )
+                                    )
+                                ).toString()
+                                200 to okJson
+                            }
+                        }
+                        // 4. gemini-2.0-flash returns a Gemini-2.5-style thinking response: parts[0] has thought=true, parts[1] has fenced JSON!
+                        url.contains("/models/gemini-2.0-flash:") -> {
+                            attemptedModels.add("gemini-2.0-flash")
+                            val fencedReply = "```json\n{\"replyText\":\"Auto-cascaded cloud blend ready\",\"archetypeLabel\":\"Cloud Cascade\",\"crossfader\":0.10,\"releaseLoops\":false,\"deckA\":{\"vocalsGain\":1.0,\"vocalsMuted\":false,\"eqLowGain\":0.85,\"filterPosition\":0.0},\"deckB\":{\"vocalsGain\":0.0,\"vocalsMuted\":true,\"eqLowGain\":0.80,\"filterPosition\":0.0}}\n```"
+                            val multiPart = org.json.JSONObject().put(
+                                "candidates",
+                                org.json.JSONArray().put(
+                                    org.json.JSONObject().put(
+                                        "content",
+                                        org.json.JSONObject().put(
+                                            "parts",
+                                            org.json.JSONArray()
+                                                .put(org.json.JSONObject().put("thought", true).put("text", "Thinking about DJ blend..."))
+                                                .put(org.json.JSONObject().put("text", fencedReply))
+                                        )
+                                    )
+                                )
+                            ).toString()
+                            200 to multiPart
+                        }
+                        else -> 404 to """{"error":{"message":"unknown model"}}"""
+                    }
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(code)
+                        .message(if (code == 200) "OK" else "Error")
+                        .body(
+                            with(okhttp3.ResponseBody.Companion) {
+                                bodyStr.toResponseBody("application/json; charset=utf-8".toMediaType())
+                            }
+                        )
+                        .build()
+                }
+                .build()
+
+            vm.testCloudAiClientOverride = mockClient
+            vm.testCloudAiBypassNetworkCheck = true
+
+            // Step A: Saving API key automatically discovers available models, tests in best-first order,
+            // skips non-chat models, skips 429/404 models, and locks onto gemini-2.5-flash-lite!
+            vm.saveByokCloudAiConfig(
+                providerId = "gemini",
+                apiKey = "AIzaAutoProbeKey9999",
+                modelName = "gemini-2.5-flash"
+            )
+            waitUntil(timeoutMs = 5_000L) {
+                !vm.state.value.aiCopilot.isProbingCloudModels &&
+                    vm.state.value.aiCopilot.byokModelName == "gemini-2.5-flash-lite"
+            }
+            assertEquals("gemini-2.5-flash-lite", vm.state.value.aiCopilot.byokModelName)
+            assertEquals("gemini-2.5-flash-lite", repo.loadByokCloudAiConfig().effectiveModelName)
+            assertTrue(
+                "Probe status should confirm verified best model",
+                vm.state.value.aiCopilot.cloudModelStatus?.contains("gemini-2.5-flash-lite") == true
+            )
+            assertFalse("Non-chat embedding/audio models must never be probed", attemptedModels.any { it.contains("embedding") || it.contains("audio") })
+
+            // Step B: If the verified model hits 429 mid-session, chat cascades automatically to gemini-2.0-flash,
+            // extracts non-thought JSON cleanly, replies via Cloud AI (NO local fallback!), and persists gemini-2.0-flash!
+            failFlashLiteWith429 = true
+            vm.sendCopilotChatMessage("smooth vocal mashup transition")
+            waitUntil(timeoutMs = 5_000L) {
+                !vm.state.value.aiCopilot.isCloudReplyLoading &&
+                    vm.state.value.aiCopilot.chatHistory.any { !it.isFromUser && it.text.contains("Cloud (Gemini):") }
+            }
+            assertTrue(
+                "Cloud reply must succeed via cascaded model instead of falling back to local",
+                vm.state.value.aiCopilot.chatHistory.any { !it.isFromUser && it.text.contains("Auto-cascaded cloud blend ready") }
+            )
+            assertNull("Successful cascaded Cloud reply must clear cloudReplyError", vm.state.value.aiCopilot.cloudReplyError)
+            assertEquals("gemini-2.0-flash", vm.state.value.aiCopilot.byokModelName)
+            assertEquals("gemini-2.0-flash", repo.loadByokCloudAiConfig().effectiveModelName)
+        } finally {
+            vm.testCloudAiClientOverride = null
+            vm.testCloudAiBypassNetworkCheck = false
+            vm.exitAndEraseAllRam()
+            repo.clearByokCloudAiConfig()
+        }
+    }
+
+    @Test
     fun mdxNetComplexStft_dualGeometryDetection_andMixedRadix7680Roundtrip() = runBlocking {
         // 1. Verify verified public Kim_Vocal_2 HuggingFace ONNX URLs
         assertEquals(

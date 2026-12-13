@@ -386,6 +386,8 @@ data class MixerAiCopilotState(
     val byokModelName: String = "gemini-2.5-flash",
     val byokEndpointUrl: String = "",
     val isCloudReplyLoading: Boolean = false,
+    val isProbingCloudModels: Boolean = false,
+    val cloudModelStatus: String? = null,
     val cloudReplyError: String? = null
 ) {
     val customAiModel: String get() = byokModelName

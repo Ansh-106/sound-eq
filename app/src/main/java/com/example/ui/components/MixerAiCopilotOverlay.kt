@@ -841,7 +841,7 @@ fun MixerAiCopilotOverlay(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Optional BYOK key saved privately on-device only. Leave empty or offline to use Local 100T automatically.",
+                            text = "Optional BYOK key saved privately on-device. Saving automatically tests available models and locks onto the best working one.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -896,9 +896,9 @@ fun MixerAiCopilotOverlay(
 
                         // Quick model selector chips
                         val modelOptions = if (byokProviderInput == "gemini") {
-                            listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash")
+                            listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite", "gemini-2.0-flash")
                         } else {
-                            listOf("gpt-4o-mini", "gpt-4o")
+                            listOf("gpt-4.1-mini", "gpt-4o-mini", "gpt-4o")
                         }
                         Row(
                             modifier = Modifier
@@ -944,6 +944,22 @@ fun MixerAiCopilotOverlay(
                             )
                         }
 
+                        if (copilotState.isProbingCloudModels) {
+                            Text(
+                                text = "Testing available models to pick the best one...",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        } else {
+                            copilotState.cloudModelStatus?.let { status ->
+                                Text(
+                                    text = status,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = studioColors.liveEmerald
+                                )
+                            }
+                        }
+
                         copilotState.cloudReplyError?.let { err ->
                             Text(
                                 text = err,
@@ -959,7 +975,9 @@ fun MixerAiCopilotOverlay(
                             onSaveByokConfig(
                                 byokProviderInput,
                                 byokKeyInput,
-                                byokModelInput.ifBlank { "gemini-2.5-flash" },
+                                byokModelInput.ifBlank {
+                                    if (byokProviderInput == "gemini") "gemini-2.5-flash" else "gpt-4o-mini"
+                                },
                                 byokEndpointInput
                             )
                             byokKeyInput = ""
@@ -967,7 +985,7 @@ fun MixerAiCopilotOverlay(
                         },
                         modifier = Modifier.testTag("ai_copilot_api_dialog_save_button")
                     ) {
-                        Text("Save")
+                        Text("Save & Auto-Pick")
                     }
                 },
                 dismissButton = {

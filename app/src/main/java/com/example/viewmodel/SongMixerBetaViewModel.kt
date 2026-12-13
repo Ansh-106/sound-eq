@@ -127,9 +127,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     private val cloudAiHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(10L, TimeUnit.SECONDS)
-            .readTimeout(18L, TimeUnit.SECONDS)
+            .readTimeout(24L, TimeUnit.SECONDS)
             .writeTimeout(10L, TimeUnit.SECONDS)
-            .callTimeout(22L, TimeUnit.SECONDS)
+            .callTimeout(28L, TimeUnit.SECONDS)
             .dns(YouTubeAudioSearchClient.safePublicDns)
             .addNetworkInterceptor(YouTubeAudioSearchClient.safeRedirectNetworkInterceptor)
             .followRedirects(false)
@@ -179,6 +179,10 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     private var copilotInitJob: Job? = null
     private var aiDjLoopJob: Job? = null
     private var cloudAiChatJob: Job? = null
+    private var cloudModelProbeJob: Job? = null
+    @Volatile private var cachedCloudModelsCacheKey: String = ""
+    @Volatile private var cachedCloudModels: List<String> = emptyList()
+    @Volatile private var cachedCloudModelsAtMs: Long = 0L
 
     private val audioManager: AudioManager? by lazy {
         application.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -2529,6 +2533,13 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             )
         )
         byokCloudAiConfig = saved
+        cloudModelProbeJob?.cancel()
+        cloudModelProbeJob = null
+        clearCachedCloudModelsInternal()
+        val canProbeNow = saved.hasApiKey &&
+            (testCloudAiClientOverride != null ||
+                testCloudAiBypassNetworkCheck ||
+                YouTubeAudioSearchClient.isNetworkAvailable(getApplication()))
         aiCopilotState = aiCopilotState.copy(
             byokProviderId = saved.provider.id,
             byokProviderLabel = saved.provider.label,
@@ -2536,22 +2547,84 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             byokMaskedKey = saved.maskedKey,
             byokModelName = saved.effectiveModelName,
             byokEndpointUrl = saved.customEndpointUrl,
+            isProbingCloudModels = canProbeNow,
+            cloudModelStatus = if (canProbeNow) "Testing available models..." else null,
             cloudReplyError = null
         )
         StudioEqViewModel.refreshByokFromExternal()
         engine?.setStatusMessage(
-            if (saved.hasApiKey) {
+            if (saved.hasApiKey && canProbeNow) {
+                "Testing ${saved.provider.label} models to pick the best one..."
+            } else if (saved.hasApiKey) {
                 "Cloud AI Brain ready (${saved.provider.label} • ${saved.maskedKey})"
             } else {
                 "Saved AI Brain settings (using Local 100T engine)"
             }
         )
         syncSnapshot()
+        if (canProbeNow) {
+            probeAndSelectBestCloudModelAsync(saved)
+        }
+    }
+
+    private fun clearCachedCloudModelsInternal() {
+        cachedCloudModelsCacheKey = ""
+        cachedCloudModels = emptyList()
+        cachedCloudModelsAtMs = 0L
+    }
+
+    private fun probeAndSelectBestCloudModelAsync(savedCfg: StudioStorageRepository.ByokCloudAiConfig) {
+        val client = testCloudAiClientOverride ?: cloudAiHttpClient
+        cloudModelProbeJob?.cancel()
+        cloudModelProbeJob = viewModelScope.launch {
+            val probeResult = withContext(Dispatchers.IO) {
+                discoverAndProbeBestCloudModel(client, savedCfg)
+            }
+            if (isExitingAndWiping) return@launch
+            // Ignore stale probe results if the user changed or cleared the key meanwhile
+            val currentCfg = byokCloudAiConfig
+            if (!currentCfg.hasApiKey ||
+                currentCfg.provider != savedCfg.provider ||
+                currentCfg.apiKey != savedCfg.apiKey ||
+                currentCfg.customEndpointUrl != savedCfg.customEndpointUrl
+            ) {
+                return@launch
+            }
+            if (probeResult.bestModel != null) {
+                val updated = if (probeResult.bestModel != currentCfg.effectiveModelName) {
+                    storageRepo.saveByokCloudAiConfig(currentCfg.copy(modelName = probeResult.bestModel))
+                } else {
+                    currentCfg
+                }
+                byokCloudAiConfig = updated
+                val statusText = "Verified best model: ${updated.effectiveModelName} (${probeResult.testedCount}/${probeResult.availableCount} tested)"
+                aiCopilotState = aiCopilotState.copy(
+                    byokModelName = updated.effectiveModelName,
+                    isProbingCloudModels = false,
+                    cloudModelStatus = statusText,
+                    cloudReplyError = null
+                )
+                StudioEqViewModel.refreshByokFromExternal()
+                engine?.setStatusMessage("Cloud AI locked on best model: ${updated.effectiveModelName}")
+            } else {
+                val reason = probeResult.failureReason ?: "no working model responded"
+                aiCopilotState = aiCopilotState.copy(
+                    isProbingCloudModels = false,
+                    cloudModelStatus = null,
+                    cloudReplyError = "Auto-test: $reason (will retry on chat)"
+                )
+                engine?.setStatusMessage("Cloud AI auto-test: $reason")
+            }
+            syncSnapshot()
+        }
     }
 
     fun clearByokCloudAiConfig() {
         cloudAiChatJob?.cancel()
         cloudAiChatJob = null
+        cloudModelProbeJob?.cancel()
+        cloudModelProbeJob = null
+        clearCachedCloudModelsInternal()
         storageRepo.clearByokCloudAiConfig()
         val emptyCfg = StudioStorageRepository.ByokCloudAiConfig()
         byokCloudAiConfig = emptyCfg
@@ -2563,6 +2636,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             byokModelName = emptyCfg.effectiveModelName,
             byokEndpointUrl = "",
             isCloudReplyLoading = false,
+            isProbingCloudModels = false,
+            cloudModelStatus = null,
             cloudReplyError = null
         )
         StudioEqViewModel.refreshByokFromExternal()
@@ -2704,10 +2779,19 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 )
             }
             if (isExitingAndWiping || engine !== activeEngine) return@launch
-            val chosen = cloudResult.getOrNull() ?: localResolution
+            val cloudSuccess = cloudResult.getOrNull()
+            val chosen = cloudSuccess?.resolution ?: localResolution
             val currentSnap = activeEngine.snapshotState()
             val autoApply = applyChatResolutionInternal(activeEngine, currentSnap, chosen, System.currentTimeMillis())
-            val prefix = if (cloudResult.isSuccess) "Cloud (${cfg.provider.label}): " else ""
+            if (cloudSuccess != null && cloudSuccess.autoSwitched) {
+                val activeCfg = byokCloudAiConfig
+                if (activeCfg.hasApiKey && activeCfg.provider == cfg.provider && activeCfg.apiKey == cfg.apiKey) {
+                    val persisted = storageRepo.saveByokCloudAiConfig(activeCfg.copy(modelName = cloudSuccess.modelUsed))
+                    byokCloudAiConfig = persisted
+                    StudioEqViewModel.refreshByokFromExternal()
+                }
+            }
+            val prefix = if (cloudSuccess != null) "Cloud (${cfg.provider.label}): " else ""
             val aiMsg = MixerAiChatMessage(
                 id = "a_${++aiChatMsgCounter}",
                 isFromUser = false,
@@ -2715,12 +2799,24 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 plan = chosen.plan,
                 autoApplied = autoApply
             )
-            val errNote = cloudResult.exceptionOrNull()?.let { "Cloud fallback → Local 100T" }
+            val errNote = cloudResult.exceptionOrNull()?.let { ex ->
+                val brief = ex.message?.take(72)?.ifBlank { null }
+                if (brief != null) "Cloud fallback ($brief) → Local 100T" else "Cloud fallback → Local 100T"
+            }
+            val modelStatusNote = when {
+                cloudSuccess != null && cloudSuccess.autoSwitched ->
+                    "Auto-selected best working model: ${cloudSuccess.modelUsed}"
+                cloudSuccess != null ->
+                    aiCopilotState.cloudModelStatus ?: "Active model: ${cloudSuccess.modelUsed}"
+                else -> aiCopilotState.cloudModelStatus
+            }
             aiCopilotState = aiCopilotState.copy(
                 aiDjStyle = aiDjStyle,
                 isFloatingBoxExpanded = true,
                 isChatOpen = true,
                 isCloudReplyLoading = false,
+                byokModelName = cloudSuccess?.modelUsed ?: aiCopilotState.byokModelName,
+                cloudModelStatus = modelStatusNote,
                 cloudReplyError = errNote,
                 activeSuggestion = chosen.plan,
                 lastAppliedSummary = if (autoApply) "Auto-Applied: ${chosen.plan.archetypeLabel}" else aiCopilotState.lastAppliedSummary,
@@ -2728,6 +2824,471 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             )
             syncSnapshot()
         }
+    }
+
+    private data class CloudRemixSuccess(
+        val resolution: RemixCopilotManifold100T.RemixChatResolution,
+        val modelUsed: String,
+        val autoSwitched: Boolean,
+        val modelsTried: Int
+    )
+
+    private data class CloudModelProbeSummary(
+        val bestModel: String?,
+        val testedCount: Int,
+        val availableCount: Int,
+        val failureReason: String?
+    )
+
+    private data class SingleCloudModelCallOutcome(
+        val text: String?,
+        val httpCode: Int,
+        val errorSummary: String?
+    )
+
+    private fun readBoundedResponseBytes(resp: okhttp3.Response): ByteArray {
+        val respBody = resp.body ?: return ByteArray(0)
+        return respBody.byteStream().use { input ->
+            val buffer = ByteArray(4096)
+            val out = java.io.ByteArrayOutputStream()
+            var total = 0
+            while (total < MAX_CLOUD_RESPONSE_BYTES) {
+                val read = input.read(buffer, 0, minOf(buffer.size, MAX_CLOUD_RESPONSE_BYTES - total))
+                if (read <= 0) break
+                out.write(buffer, 0, read)
+                total += read
+            }
+            out.toByteArray()
+        }
+    }
+
+    private fun extractGeminiResponseText(payload: JSONObject): String {
+        val parts = payload.optJSONArray("candidates")
+            ?.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts")
+            ?: return ""
+        val answerBuilder = StringBuilder()
+        val thoughtFallback = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            val text = part.optString("text", "")
+            if (text.isEmpty()) continue
+            if (part.optBoolean("thought", false)) {
+                thoughtFallback.append(text)
+            } else {
+                answerBuilder.append(text)
+            }
+        }
+        return answerBuilder.toString().ifBlank { thoughtFallback.toString() }
+    }
+
+    private fun extractOpenAiResponseText(payload: JSONObject): String {
+        val msg = payload.optJSONArray("choices")
+            ?.optJSONObject(0)
+            ?.optJSONObject("message")
+            ?: return ""
+        val content = msg.opt("content")
+        val direct = when (content) {
+            is String -> content
+            is JSONArray -> buildString {
+                for (i in 0 until content.length()) {
+                    val item = content.optJSONObject(i) ?: continue
+                    val t = item.optString("text", "")
+                    if (t.isNotEmpty()) append(t)
+                }
+            }
+            else -> ""
+        }
+        return direct.ifBlank { msg.optString("reasoning_content", "") }
+    }
+
+    private fun deriveOpenAiModelsEndpointUrl(chatEndpointUrl: String): String? {
+        val base = chatEndpointUrl.trim().ifBlank { "https://api.openai.com/v1/chat/completions" }
+        val normalized = base.substringBefore('?').substringBefore('#').trimEnd('/')
+        val candidate = when {
+            normalized.endsWith("/chat/completions") -> normalized.removeSuffix("/chat/completions") + "/models"
+            normalized.endsWith("/completions") -> normalized.removeSuffix("/completions") + "/models"
+            normalized.endsWith("/v1") -> "$normalized/models"
+            normalized.endsWith("/models") -> normalized
+            else -> "$normalized/models"
+        }
+        return YouTubeAudioSearchClient.validateSafeHttpsUrl(candidate)
+    }
+
+    private fun isEligibleChatModelId(
+        modelId: String,
+        provider: StudioStorageRepository.ByokCloudAiProvider
+    ): Boolean {
+        val lower = modelId.lowercase(Locale.US)
+        if (lower.isBlank()) return false
+        val excludedTokens = listOf(
+            "embedding", "embed-", "imagen", "veo", "tts", "whisper", "transcribe",
+            "moderation", "dall-e", "sora", "babbage", "davinci", "realtime",
+            "native-audio", "-audio", "audio-", "aqa", "bisection", "robotics",
+            "computer-use", "-live", "live-", "image-generation", "image-preview"
+        )
+        if (excludedTokens.any { lower.contains(it) }) return false
+        return when (provider) {
+            StudioStorageRepository.ByokCloudAiProvider.GEMINI -> lower.startsWith("gemini")
+            StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE -> true
+        }
+    }
+
+    internal fun scoreCloudModelForRemix(
+        modelId: String,
+        provider: StudioStorageRepository.ByokCloudAiProvider
+    ): Int {
+        val lower = modelId.lowercase(Locale.US)
+        val isPreviewOrExp = lower.contains("exp") || lower.contains("preview") || lower.contains("beta")
+        val stabilityPenalty = if (isPreviewOrExp) -18 else 0
+        if (provider == StudioStorageRepository.ByokCloudAiProvider.GEMINI) {
+            return when {
+                lower == "gemini-2.5-flash" -> 995
+                lower.startsWith("gemini-3") && lower.contains("flash") && !lower.contains("lite") -> 992 + stabilityPenalty
+                lower.startsWith("gemini-2.5-flash") && !lower.contains("lite") -> 988 + stabilityPenalty
+                lower == "gemini-2.5-pro" -> 975
+                lower.startsWith("gemini-3") && lower.contains("pro") -> 972 + stabilityPenalty
+                lower.startsWith("gemini-2.5-pro") -> 968 + stabilityPenalty
+                lower == "gemini-2.5-flash-lite" -> 955
+                lower.startsWith("gemini-2.5-flash-lite") -> 950 + stabilityPenalty
+                lower == "gemini-2.0-flash" -> 925
+                lower.startsWith("gemini-2.0-flash") && !lower.contains("lite") -> 920 + stabilityPenalty
+                lower == "gemini-2.0-flash-lite" -> 895
+                lower.startsWith("gemini-2.0-flash-lite") -> 890 + stabilityPenalty
+                lower.startsWith("gemini-1.5-pro") -> 860 + stabilityPenalty
+                lower.startsWith("gemini-1.5-flash") -> 840 + stabilityPenalty
+                else -> {
+                    val versionMatch = Regex("gemini-(\\d+)(?:\\.(\\d+))?").find(lower)
+                    val major = versionMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
+                    val minor = versionMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+                    val roleBonus = when {
+                        lower.contains("flash") && !lower.contains("lite") -> 50
+                        lower.contains("pro") -> 40
+                        lower.contains("lite") -> 25
+                        else -> 10
+                    }
+                    (600 + major * 80 + minor * 10 + roleBonus + stabilityPenalty).coerceIn(100, 990)
+                }
+            }
+        }
+        return when {
+            lower == "gpt-4.1" -> 990
+            lower == "gpt-4o" -> 985
+            lower == "gpt-4.1-mini" -> 980
+            lower == "gpt-4o-mini" -> 975
+            lower.contains("claude") && (lower.contains("sonnet-4") || lower.contains("3.7-sonnet") || lower.contains("3-7-sonnet")) -> 978 + stabilityPenalty
+            lower.contains("claude") && (lower.contains("3.5-sonnet") || lower.contains("3-5-sonnet")) -> 968 + stabilityPenalty
+            lower.contains("gemini-2.5-flash") -> 972 + stabilityPenalty
+            lower.contains("deepseek-chat") || lower.contains("deepseek-v3") -> 955 + stabilityPenalty
+            lower.contains("llama-3.3-70b") -> 945 + stabilityPenalty
+            lower.contains("qwen") && (lower.contains("72b") || lower.contains("2.5") || lower.contains("3")) -> 935 + stabilityPenalty
+            lower.contains("gpt-4") -> 915 + stabilityPenalty
+            lower.contains("gpt-3.5") -> 820 + stabilityPenalty
+            lower.contains("mini") || lower.contains("flash") -> 880 + stabilityPenalty
+            else -> 760 + stabilityPenalty
+        }
+    }
+
+    internal fun buildRankedCloudModelCandidates(
+        provider: StudioStorageRepository.ByokCloudAiProvider,
+        discoveredModels: List<String>,
+        preferredModel: String,
+        prioritizePreferred: Boolean,
+        customEndpointUrl: String = ""
+    ): List<String> {
+        val curatedFallbacks = when (provider) {
+            StudioStorageRepository.ByokCloudAiProvider.GEMINI -> listOf(
+                "gemini-2.5-flash",
+                "gemini-2.5-pro",
+                "gemini-2.5-flash-lite",
+                "gemini-2.0-flash",
+                "gemini-2.0-flash-lite",
+                "gemini-1.5-pro",
+                "gemini-1.5-flash"
+            )
+            StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE -> {
+                val isDefaultOpenAi = customEndpointUrl.isBlank() || customEndpointUrl.contains("api.openai.com", ignoreCase = true)
+                if (isDefaultOpenAi) {
+                    listOf("gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1", "gpt-4o", "gpt-3.5-turbo")
+                } else {
+                    emptyList()
+                }
+            }
+        }
+        val cleanPreferred = StudioStorageRepository.sanitizeModelName(preferredModel, provider)
+        val merged = LinkedHashSet<String>()
+        for (m in discoveredModels) {
+            val clean = StudioStorageRepository.sanitizeModelName(m, provider)
+            if (isEligibleChatModelId(clean, provider)) merged.add(clean)
+        }
+        if (discoveredModels.isEmpty() || provider == StudioStorageRepository.ByokCloudAiProvider.GEMINI) {
+            for (m in curatedFallbacks) merged.add(m)
+        }
+        if (cleanPreferred.isNotBlank()) merged.add(cleanPreferred)
+
+        val discoveredSet = discoveredModels.map { StudioStorageRepository.sanitizeModelName(it, provider) }.toSet()
+        val ranked = merged.sortedWith(
+            compareByDescending<String> { model ->
+                // Prefer models confirmed present in the live /models response over static fallbacks
+                val liveBonus = if (discoveredSet.isNotEmpty() && model in discoveredSet) 120 else 0
+                scoreCloudModelForRemix(model, provider) + liveBonus
+            }.thenBy { it }
+        )
+        return if (prioritizePreferred && cleanPreferred.isNotBlank()) {
+            listOf(cleanPreferred) + ranked.filterNot { it == cleanPreferred }
+        } else {
+            ranked
+        }.take(MAX_CLOUD_MODELS_TO_PROBE)
+    }
+
+    private fun getOrFetchAvailableCloudModels(
+        client: OkHttpClient,
+        cfg: StudioStorageRepository.ByokCloudAiConfig,
+        safeApiKey: String
+    ): List<String> {
+        val cacheKey = "${cfg.provider.id}|${cfg.customEndpointUrl.trim()}|${safeApiKey.hashCode()}|${safeApiKey.length}"
+        val now = System.currentTimeMillis()
+        if (cachedCloudModelsCacheKey == cacheKey &&
+            cachedCloudModels.isNotEmpty() &&
+            now - cachedCloudModelsAtMs < CLOUD_MODELS_CACHE_TTL_MS
+        ) {
+            return cachedCloudModels
+        }
+        val fetched = fetchAvailableCloudModels(client, cfg, safeApiKey)
+        if (fetched.isNotEmpty()) {
+            cachedCloudModelsCacheKey = cacheKey
+            cachedCloudModels = fetched
+            cachedCloudModelsAtMs = now
+        }
+        return fetched
+    }
+
+    private fun fetchAvailableCloudModels(
+        client: OkHttpClient,
+        cfg: StudioStorageRepository.ByokCloudAiConfig,
+        safeApiKey: String
+    ): List<String> = runCatching {
+        val request = when (cfg.provider) {
+            StudioStorageRepository.ByokCloudAiProvider.GEMINI -> {
+                val url = YouTubeAudioSearchClient.validateSafeHttpsUrl(
+                    "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100"
+                ) ?: return@runCatching emptyList()
+                Request.Builder()
+                    .url(url)
+                    .header("x-goog-api-key", safeApiKey)
+                    .get()
+                    .build()
+            }
+            StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE -> {
+                val url = deriveOpenAiModelsEndpointUrl(cfg.customEndpointUrl)
+                    ?: return@runCatching emptyList()
+                Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $safeApiKey")
+                    .get()
+                    .build()
+            }
+        }
+        client.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) return@runCatching emptyList()
+            val payload = JSONObject(String(readBoundedResponseBytes(resp), Charsets.UTF_8))
+            val discovered = ArrayList<String>()
+            when (cfg.provider) {
+                StudioStorageRepository.ByokCloudAiProvider.GEMINI -> {
+                    val modelsArr = payload.optJSONArray("models") ?: return@runCatching emptyList()
+                    for (i in 0 until modelsArr.length()) {
+                        val item = modelsArr.optJSONObject(i) ?: continue
+                        val methods = item.optJSONArray("supportedGenerationMethods")
+                        var supportsGenerate = (methods == null)
+                        if (methods != null) {
+                            for (m in 0 until methods.length()) {
+                                if (methods.optString(m) == "generateContent") {
+                                    supportsGenerate = true
+                                    break
+                                }
+                            }
+                        }
+                        if (!supportsGenerate) continue
+                        val rawName = item.optString("name", "").removePrefix("models/").trim()
+                        if (rawName.isNotEmpty() && isEligibleChatModelId(rawName, cfg.provider)) {
+                            discovered.add(rawName)
+                        }
+                    }
+                }
+                StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE -> {
+                    val dataArr = payload.optJSONArray("data") ?: return@runCatching emptyList()
+                    for (i in 0 until dataArr.length()) {
+                        val item = dataArr.optJSONObject(i) ?: continue
+                        val id = item.optString("id", "").trim()
+                        if (id.isNotEmpty() && isEligibleChatModelId(id, cfg.provider)) {
+                            discovered.add(id)
+                        }
+                    }
+                }
+            }
+            discovered
+        }
+    }.getOrDefault(emptyList())
+
+    private fun executeSingleCloudModelCall(
+        client: OkHttpClient,
+        cfg: StudioStorageRepository.ByokCloudAiConfig,
+        safeApiKey: String,
+        modelName: String,
+        systemPrompt: String,
+        userContent: String,
+        maxOutputTokens: Int,
+        enforceJsonMode: Boolean
+    ): SingleCloudModelCallOutcome {
+        val cleanModel = StudioStorageRepository.sanitizeModelName(modelName, cfg.provider)
+        val request = when (cfg.provider) {
+            StudioStorageRepository.ByokCloudAiProvider.GEMINI -> {
+                val safeModel = URLEncoder.encode(cleanModel, "UTF-8")
+                val targetUrl = YouTubeAudioSearchClient.validateSafeHttpsUrl(
+                    "https://generativelanguage.googleapis.com/v1beta/models/$safeModel:generateContent"
+                ) ?: return SingleCloudModelCallOutcome(null, 0, "Invalid Gemini endpoint")
+                val bodyJson = JSONObject().apply {
+                    put("contents", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("parts", JSONArray().apply {
+                                put(JSONObject().put("text", "$systemPrompt\n\n$userContent"))
+                            })
+                        })
+                    })
+                    put("generationConfig", JSONObject().apply {
+                        if (enforceJsonMode) put("responseMimeType", "application/json")
+                        put("temperature", 0.4)
+                        put("maxOutputTokens", maxOutputTokens)
+                    })
+                }.toString()
+                Request.Builder()
+                    .url(targetUrl)
+                    .header("x-goog-api-key", safeApiKey)
+                    .header("Content-Type", "application/json")
+                    .post(bodyJson.toRequestBody(BYOK_JSON_MEDIA_TYPE))
+                    .build()
+            }
+            StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE -> {
+                val rawUrl = cfg.customEndpointUrl.trim()
+                    .ifBlank { "https://api.openai.com/v1/chat/completions" }
+                val targetUrl = YouTubeAudioSearchClient.validateSafeHttpsUrl(rawUrl)
+                    ?: return SingleCloudModelCallOutcome(null, 0, "Blocked invalid/private HTTPS endpoint")
+                val bodyJson = JSONObject().apply {
+                    put("model", cleanModel)
+                    put("temperature", 0.4)
+                    put("max_tokens", maxOutputTokens)
+                    if (enforceJsonMode) {
+                        put("response_format", JSONObject().put("type", "json_object"))
+                    }
+                    put("messages", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("role", "system")
+                            put("content", systemPrompt)
+                        })
+                        put(JSONObject().apply {
+                            put("role", "user")
+                            put("content", userContent)
+                        })
+                    })
+                }.toString()
+                Request.Builder()
+                    .url(targetUrl)
+                    .header("Authorization", "Bearer $safeApiKey")
+                    .header("Content-Type", "application/json")
+                    .post(bodyJson.toRequestBody(BYOK_JSON_MEDIA_TYPE))
+                    .build()
+            }
+        }
+
+        return runCatching {
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@runCatching SingleCloudModelCallOutcome(null, resp.code, "HTTP ${resp.code}")
+                }
+                val rawBytes = readBoundedResponseBytes(resp)
+                if (rawBytes.isEmpty()) {
+                    return@runCatching SingleCloudModelCallOutcome(null, resp.code, "Empty response")
+                }
+                val payload = JSONObject(String(rawBytes, Charsets.UTF_8))
+                val modelText = when (cfg.provider) {
+                    StudioStorageRepository.ByokCloudAiProvider.GEMINI -> extractGeminiResponseText(payload)
+                    StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE -> extractOpenAiResponseText(payload)
+                }
+                if (modelText.isBlank()) {
+                    SingleCloudModelCallOutcome(null, resp.code, "Empty model text")
+                } else {
+                    SingleCloudModelCallOutcome(modelText, resp.code, null)
+                }
+            }
+        }.getOrElse { err ->
+            SingleCloudModelCallOutcome(null, 0, err.javaClass.simpleName)
+        }
+    }
+
+    private fun discoverAndProbeBestCloudModel(
+        client: OkHttpClient,
+        cfg: StudioStorageRepository.ByokCloudAiConfig
+    ): CloudModelProbeSummary {
+        val safeApiKey = StudioStorageRepository.sanitizeHttpHeaderApiKey(cfg.apiKey)
+        if (safeApiKey.isEmpty()) {
+            return CloudModelProbeSummary(null, 0, 0, "Invalid API key")
+        }
+        val discovered = getOrFetchAvailableCloudModels(client, cfg, safeApiKey)
+        val candidates = buildRankedCloudModelCandidates(
+            provider = cfg.provider,
+            discoveredModels = discovered,
+            preferredModel = cfg.effectiveModelName,
+            prioritizePreferred = false,
+            customEndpointUrl = cfg.customEndpointUrl
+        )
+        var tested = 0
+        var lastError: String? = null
+        val probeSystem = "Respond ONLY with JSON {\"ok\":true}."
+        val probeUser = "Ping"
+        for (model in candidates) {
+            tested++
+            var outcome = executeSingleCloudModelCall(
+                client = client,
+                cfg = cfg,
+                safeApiKey = safeApiKey,
+                modelName = model,
+                systemPrompt = probeSystem,
+                userContent = probeUser,
+                maxOutputTokens = 256,
+                enforceJsonMode = true
+            )
+            if (outcome.text == null && outcome.httpCode == 400) {
+                outcome = executeSingleCloudModelCall(
+                    client = client,
+                    cfg = cfg,
+                    safeApiKey = safeApiKey,
+                    modelName = model,
+                    systemPrompt = probeSystem,
+                    userContent = probeUser,
+                    maxOutputTokens = 256,
+                    enforceJsonMode = false
+                )
+            }
+            if (!outcome.text.isNullOrBlank()) {
+                return CloudModelProbeSummary(
+                    bestModel = model,
+                    testedCount = tested,
+                    availableCount = candidates.size,
+                    failureReason = null
+                )
+            }
+            lastError = outcome.errorSummary ?: lastError
+            if (outcome.httpCode == 401) {
+                return CloudModelProbeSummary(null, tested, candidates.size, "Invalid API key (HTTP 401)")
+            }
+        }
+        return CloudModelProbeSummary(
+            bestModel = null,
+            testedCount = tested,
+            availableCount = candidates.size,
+            failureReason = lastError ?: "No reachable model"
+        )
     }
 
     private fun normalizeCloudAiRemixJson(rawText: String): String {
@@ -2760,7 +3321,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         leadDeck: MixerDeckId,
         currentStyle: AiDjStyle,
         allowRiserHpf: Boolean
-    ): Result<RemixCopilotManifold100T.RemixChatResolution> = runCatching {
+    ): Result<CloudRemixSuccess> = runCatching {
         val systemPrompt = "You are a pro Studio AI DJ assistant. Respond ONLY with a compact JSON object " +
             "matching {\"replyText\":string,\"archetypeLabel\":string,\"crossfader\":float(-1..1)|null," +
             "\"releaseLoops\":bool,\"deckA\":{\"vocalsGain\":float(0..1.5),\"drumsGain\":float(0..1.5),\"harmonicsGain\":float(0..1.5)," +
@@ -2784,7 +3345,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             put("filterPosition", d.filterPosition.toDouble())
         }
 
-        val userStateContext = JSONObject().apply {
+        val userStateContext = "Mix state: " + JSONObject().apply {
             put("prompt", prompt.take(360))
             put("leadDeck", leadDeck.name)
             put("style", currentStyle.label)
@@ -2805,117 +3366,93 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             throw IllegalArgumentException("Invalid Cloud AI API key")
         }
 
-        val request: Request = when (cfg.provider) {
-            StudioStorageRepository.ByokCloudAiProvider.GEMINI -> {
-                val cleanModel = StudioStorageRepository.sanitizeModelName(
-                    cfg.effectiveModelName,
-                    StudioStorageRepository.ByokCloudAiProvider.GEMINI
-                )
-                val safeModel = URLEncoder.encode(cleanModel, "UTF-8")
-                val targetUrl = YouTubeAudioSearchClient.validateSafeHttpsUrl(
-                    "https://generativelanguage.googleapis.com/v1beta/models/$safeModel:generateContent"
-                ) ?: throw IllegalArgumentException("Invalid Gemini endpoint")
-                val bodyJson = JSONObject().apply {
-                    put("contents", JSONArray().apply {
-                        put(JSONObject().apply {
-                            put("parts", JSONArray().apply {
-                                put(JSONObject().put("text", "$systemPrompt\n\nMix state: $userStateContext"))
-                            })
-                        })
-                    })
-                    put("generationConfig", JSONObject().apply {
-                        put("responseMimeType", "application/json")
-                        put("temperature", 0.4)
-                        put("maxOutputTokens", 512)
-                    })
-                }.toString()
-                Request.Builder()
-                    .url(targetUrl)
-                    .header("x-goog-api-key", safeApiKey)
-                    .header("Content-Type", "application/json")
-                    .post(bodyJson.toRequestBody(BYOK_JSON_MEDIA_TYPE))
-                    .build()
-            }
+        val primaryModel = StudioStorageRepository.sanitizeModelName(cfg.effectiveModelName, cfg.provider)
+        val maxTokens = if (cfg.provider == StudioStorageRepository.ByokCloudAiProvider.GEMINI) 2048 else 1024
 
-            StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE -> {
-                val rawUrl = cfg.customEndpointUrl.trim()
-                    .ifBlank { "https://api.openai.com/v1/chat/completions" }
-                val targetUrl = YouTubeAudioSearchClient.validateSafeHttpsUrl(rawUrl)
-                    ?: throw IllegalArgumentException("Blocked invalid/private HTTPS endpoint")
-                val cleanModel = StudioStorageRepository.sanitizeModelName(
-                    cfg.effectiveModelName,
-                    StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE
+        fun tryModel(modelId: String): Pair<RemixCopilotManifold100T.RemixChatResolution?, SingleCloudModelCallOutcome> {
+            var outcome = executeSingleCloudModelCall(
+                client = client,
+                cfg = cfg,
+                safeApiKey = safeApiKey,
+                modelName = modelId,
+                systemPrompt = systemPrompt,
+                userContent = userStateContext,
+                maxOutputTokens = maxTokens,
+                enforceJsonMode = true
+            )
+            if (outcome.text == null && outcome.httpCode == 400) {
+                outcome = executeSingleCloudModelCall(
+                    client = client,
+                    cfg = cfg,
+                    safeApiKey = safeApiKey,
+                    modelName = modelId,
+                    systemPrompt = systemPrompt,
+                    userContent = userStateContext,
+                    maxOutputTokens = maxTokens,
+                    enforceJsonMode = false
                 )
-                val bodyJson = JSONObject().apply {
-                    put("model", cleanModel)
-                    put("temperature", 0.4)
-                    put("max_tokens", 512)
-                    put("response_format", JSONObject().put("type", "json_object"))
-                    put("messages", JSONArray().apply {
-                        put(JSONObject().apply {
-                            put("role", "system")
-                            put("content", systemPrompt)
-                        })
-                        put(JSONObject().apply {
-                            put("role", "user")
-                            put("content", userStateContext)
-                        })
-                    })
-                }.toString()
-                Request.Builder()
-                    .url(targetUrl)
-                    .header("Authorization", "Bearer $safeApiKey")
-                    .header("Content-Type", "application/json")
-                    .post(bodyJson.toRequestBody(BYOK_JSON_MEDIA_TYPE))
-                    .build()
             }
+            val parsed = outcome.text?.let { raw ->
+                manifold.parseAndClampCloudAiRemixJson(
+                    rawJson = normalizeCloudAiRemixJson(raw),
+                    deckA = snap.deckA,
+                    deckB = snap.deckB,
+                    crossfader = snap.crossfader,
+                    leadDeck = leadDeck,
+                    allowRiserHpf = allowRiserHpf
+                )
+            }
+            val finalOutcome = if (outcome.text != null && parsed == null) {
+                outcome.copy(errorSummary = "Malformed JSON")
+            } else {
+                outcome
+            }
+            return parsed to finalOutcome
         }
 
-        client.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("HTTP ${resp.code}")
-            }
-            val respBody = resp.body ?: throw IllegalStateException("Empty response body")
-            val rawBytes = respBody.byteStream().use { input ->
-                val buffer = ByteArray(4096)
-                val out = java.io.ByteArrayOutputStream()
-                var total = 0
-                while (total < MAX_CLOUD_RESPONSE_BYTES) {
-                    val read = input.read(buffer, 0, minOf(buffer.size, MAX_CLOUD_RESPONSE_BYTES - total))
-                    if (read <= 0) break
-                    out.write(buffer, 0, read)
-                    total += read
-                }
-                out.toByteArray()
-            }
-            val payload = JSONObject(String(rawBytes, Charsets.UTF_8))
-            val modelText = when (cfg.provider) {
-                StudioStorageRepository.ByokCloudAiProvider.GEMINI -> {
-                    payload.optJSONArray("candidates")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("content")
-                        ?.optJSONArray("parts")
-                        ?.optJSONObject(0)
-                        ?.optString("text", "")
-                        .orEmpty()
-                }
-                StudioStorageRepository.ByokCloudAiProvider.OPENAI_COMPATIBLE -> {
-                    payload.optJSONArray("choices")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("message")
-                        ?.optString("content", "")
-                        .orEmpty()
-                }
-            }
-            manifold.parseAndClampCloudAiRemixJson(
-                rawJson = normalizeCloudAiRemixJson(modelText),
-                deckA = snap.deckA,
-                deckB = snap.deckB,
-                crossfader = snap.crossfader,
-                leadDeck = leadDeck,
-                allowRiserHpf = allowRiserHpf
-            ) ?: throw IllegalStateException("Malformed Cloud AI JSON")
+        // 1. Try the active/verified model first (zero extra round-trips when it works)
+        var attempts = 1
+        val (primaryParsed, primaryOutcome) = tryModel(primaryModel)
+        if (primaryParsed != null) {
+            return@runCatching CloudRemixSuccess(
+                resolution = primaryParsed,
+                modelUsed = primaryModel,
+                autoSwitched = false,
+                modelsTried = attempts
+            )
         }
+        if (primaryOutcome.httpCode == 401) {
+            throw IllegalStateException("Invalid API key (HTTP 401)")
+        }
+
+        // 2. Active model failed -> discover EVERY available model from the provider and test in best-first order!
+        var lastError = primaryOutcome.errorSummary ?: "HTTP ${primaryOutcome.httpCode}"
+        val discovered = getOrFetchAvailableCloudModels(client, cfg, safeApiKey)
+        val fallbackCandidates = buildRankedCloudModelCandidates(
+            provider = cfg.provider,
+            discoveredModels = discovered,
+            preferredModel = primaryModel,
+            prioritizePreferred = false,
+            customEndpointUrl = cfg.customEndpointUrl
+        ).filterNot { it == primaryModel }
+
+        for (candidateModel in fallbackCandidates) {
+            attempts++
+            val (parsed, outcome) = tryModel(candidateModel)
+            if (parsed != null) {
+                return@runCatching CloudRemixSuccess(
+                    resolution = parsed,
+                    modelUsed = candidateModel,
+                    autoSwitched = true,
+                    modelsTried = attempts
+                )
+            }
+            lastError = outcome.errorSummary ?: lastError
+            if (outcome.httpCode == 401) {
+                throw IllegalStateException("Invalid API key (HTTP 401)")
+            }
+        }
+        throw IllegalStateException("tried $attempts models: $lastError")
     }
 
     private fun onStemAdjustedForCopilot(
@@ -3095,6 +3632,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             copilotInitJob = null
             cloudAiChatJob?.cancel()
             cloudAiChatJob = null
+            cloudModelProbeJob?.cancel()
+            cloudModelProbeJob = null
+            clearCachedCloudModelsInternal()
             stopAutonomousAiDjLoopInternal()
             cancelAllSeparationJobs()
             uiTickerJob?.cancel()
@@ -3551,6 +4091,8 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         private const val RECENT_TRACKS_FILE_NAME = "youtube_recent_tracks.json"
         private const val MAX_TRACKS_JSON_BYTES = 256 * 1024L
         private const val MAX_CLOUD_RESPONSE_BYTES = 256 * 1024
+        private const val MAX_CLOUD_MODELS_TO_PROBE = 12
+        private const val CLOUD_MODELS_CACHE_TTL_MS = 10 * 60 * 1000L
         private val BYOK_JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         @Volatile
