@@ -1463,15 +1463,21 @@ class SongIqEngine(
         val invAlpha = 1.0f - alpha
 
         val blendedPositions = if (isMidShift) {
+            val defaultPositions = SpeakerNode.defaultNormalizedPositions()
             buildMap {
                 for (node in SpeakerNode.entries) {
+                    val fallbackPos = defaultPositions[node.key] ?: SpeakerCoordinate(0.5f, 0.5f)
+                    val tgt = targetPositions[node.key] ?: fallbackPos
                     if (lockedNodes.contains(node.key)) {
-                        put(node.key, targetPositions[node.key]!!)
+                        put(node.key, tgt)
                     } else {
-                        val cur = currentProfile.speakerPositions[node.key] ?: targetPositions[node.key]!!
-                        val tgt = targetPositions[node.key]!!
-                        val bx = (invAlpha * cur.x + alpha * tgt.x).coerceIn(0.08f, 0.92f)
-                        val by = (invAlpha * cur.y + alpha * tgt.y).coerceIn(0.08f, 0.92f)
+                        val cur = currentProfile.speakerPositions[node.key] ?: tgt
+                        val curX = if (cur.x.isFinite()) cur.x else fallbackPos.x
+                        val curY = if (cur.y.isFinite()) cur.y else fallbackPos.y
+                        val tgtX = if (tgt.x.isFinite()) tgt.x else fallbackPos.x
+                        val tgtY = if (tgt.y.isFinite()) tgt.y else fallbackPos.y
+                        val bx = (invAlpha * curX + alpha * tgtX).let { if (it.isFinite()) it.coerceIn(0.08f, 0.92f) else 0.50f }
+                        val by = (invAlpha * curY + alpha * tgtY).let { if (it.isFinite()) it.coerceIn(0.08f, 0.92f) else 0.50f }
                         put(node.key, SpeakerCoordinate((bx * 1000f).roundToInt() / 1000f, (by * 1000f).roundToInt() / 1000f))
                     }
                 }

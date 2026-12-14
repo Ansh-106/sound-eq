@@ -311,7 +311,7 @@ fun StudioEqAppShell(
         StudioAudioRuntime.refreshDetectedOutputFromSystem(context)
     }
 
-    var pendingExportText by remember { mutableStateOf("") }
+    var pendingExportText by rememberSaveable { mutableStateOf("") }
     val importApoLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -523,6 +523,12 @@ fun StudioEqAppShell(
                     onResetAiWeights = activeMixerViewModel::resetCopilotWeights,
                     onSaveByokConfig = activeMixerViewModel::saveByokCloudAiConfig,
                     onClearByokConfig = activeMixerViewModel::clearByokCloudAiConfig,
+                    onSetDeckBeatFxType = activeMixerViewModel::setDeckBeatFxType,
+                    onSetDeckBeatFxWet = activeMixerViewModel::setDeckBeatFxWet,
+                    onSetDeckBeatFxDivision = activeMixerViewModel::setDeckBeatFxDivision,
+                    onSetDeckSlipMode = activeMixerViewModel::setDeckSlipMode,
+                    onSetMasterStereoWidth = activeMixerViewModel::setMasterStereoWidth,
+                    onSetMasterClubBoost = activeMixerViewModel::setMasterClubBoost,
                     modifier = Modifier.fillMaxSize()
                 )
             }

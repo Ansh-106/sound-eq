@@ -4752,6 +4752,377 @@ class SongMixerBetaViewModelLifecycleTest {
         }
     }
 
+    @Test
+    fun singleStemSeparation_eliminatesLoFiArtifacts_preservesWarmLowEndAndVocalAir_andZeroAlloc() {
+        val sr = SongMixerBetaEngine.OUTPUT_SAMPLE_RATE
+        // 1. Zero-phase LR4 InstrumentalSplitter: sustained 90 Hz bass stays warm in HRM (>25% RMS)
+        //    with exact drm + hrm == inst conservation and zero 160 Hz phase-comb cancellation.
+        val frames = sr // 1 second
+        val mixL = ShortArray(frames)
+        val mixR = ShortArray(frames)
+        val vocL = FloatArray(frames)
+        val vocR = FloatArray(frames)
+        for (i in 0 until frames) {
+            val t = i.toDouble() / sr
+            val bass = 0.45 * sin(2.0 * PI * 90.0 * t)
+            val chord = 0.25 * sin(2.0 * PI * 330.0 * t)
+            val s = ((bass + chord) * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+            mixL[i] = s
+            mixR[i] = s
+        }
+        val splitter = NeuralStemSeparator.InstrumentalSplitter(sr)
+        val scratchBuf = ByteBuffer.allocateDirect(frames * 2 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        val tileTmpL = FloatArray(4096)
+        val tileTmpR = FloatArray(4096)
+        splitter.splitFromMixAndVocZeroPhaseInPlace(
+            mixPcmL = mixL,
+            mixPcmR = mixR,
+            mixOffset = 0,
+            vocInDrmOutL = vocL,
+            vocInDrmOutR = vocR,
+            frameCount = frames,
+            scratchFloatBuf = scratchBuf,
+            tileTmpL = tileTmpL,
+            tileTmpR = tileTmpR
+        )
+        var instSq = 0.0
+        var hrmSq = 0.0
+        val invShort = 1.0f / 32768.0f
+        for (i in 4000 until frames - 4000) {
+            val instL = mixL[i] * invShort
+            val drmL = vocL[i]
+            val hrmL = instL - drmL
+            assertTrue("Split samples must be finite", drmL.isFinite() && hrmL.isFinite())
+            instSq += (instL * instL).toDouble()
+            hrmSq += (hrmL * hrmL).toDouble()
+        }
+        val instRms = sqrt(instSq / (frames - 8000)).toFloat()
+        val hrmRms = sqrt(hrmSq / (frames - 8000)).toFloat()
+        assertTrue(
+            "Zero-phase InstrumentalSplitter must retain warm low-end body in soloed HRM (hrmRms=$hrmRms, instRms=$instRms)",
+            hrmRms > instRms * 0.40f
+        )
+
+        // 2. Real-time STFT VOC solo preserves full-bandwidth 9 kHz vocal air (previously brickwalled at 6.5 kHz)
+        //    and mixBlockZeroAlloc remains strictly 0-byte heap allocated.
+        val engine = SongMixerBetaEngine()
+        try {
+            val durFrames = sr * 2
+            val airVocalPcm = ShortArray(durFrames * 2)
+            for (i in 0 until durFrames) {
+                val t = i.toDouble() / sr
+                val v = 0.35 * sin(2.0 * PI * 1400.0 * t) + 0.30 * sin(2.0 * PI * 9000.0 * t)
+                val s = (v * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+                airVocalPcm[i * 2] = s
+                airVocalPcm[i * 2 + 1] = s
+            }
+            engine.loadTestPcm(MixerDeckId.DECK_A, airVocalPcm, "Hi-Fi Air Vocal")
+            engine.setCrossfader(-1.0f)
+            engine.setDeckControlMode(MixerDeckId.DECK_A, DeckControlMode.STEMS)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.DRUMS, 0f)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.HARMONICS, 0f)
+            engine.setStemGain(MixerDeckId.DECK_A, SongMixerBetaEngine.StemSlot.VOCALS, 1f)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+
+            val out = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+            repeat(12) { engine.mixBlockZeroAlloc(out) }
+            // Measure 9 kHz Goertzel magnitude in output block to verify vocal air > 6.5 kHz is preserved
+            val n = SongMixerBetaEngine.BLOCK_FRAMES
+            var cosSum = 0.0
+            var sinSum = 0.0
+            val w = 2.0 * PI * 9000.0 / sr
+            for (i in 0 until n) {
+                val x = out[i * 2] / 32768.0
+                cosSum += x * kotlin.math.cos(w * i)
+                sinSum += x * sin(w * i)
+            }
+            val airAmp = (2.0 * sqrt(cosSum * cosSum + sinSum * sinSum) / n).toFloat()
+            assertTrue("Soloed VOC stem must retain crisp 9 kHz vocal air (airAmp=$airAmp)", airAmp > 0.08f)
+
+            val threadMx = ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean
+            if (threadMx != null && threadMx.isThreadAllocatedMemorySupported) {
+                if (!threadMx.isThreadAllocatedMemoryEnabled) threadMx.isThreadAllocatedMemoryEnabled = true
+                repeat(200) { engine.mixBlockZeroAlloc(out) }
+                var minAlloc = Long.MAX_VALUE
+                for (p in 0 until 4) {
+                    val before = threadMx.currentThreadAllocatedBytes
+                    repeat(100) { engine.mixBlockZeroAlloc(out) }
+                    val delta = (threadMx.currentThreadAllocatedBytes - before).coerceAtLeast(0L)
+                    if (delta < minAlloc) minAlloc = delta
+                    if (minAlloc == 0L) break
+                }
+                assertEquals("Upgraded STFT single-stem hot path allocated $minAlloc bytes (must be 0)", 0L, minAlloc)
+            }
+        } finally {
+            engine.release()
+        }
+    }
+
+    @Test
+    fun proDjFeatures_beatFxSlipModeCamelotKeyAndMasterBus_workAndStayZeroAlloc() {
+        val sr = SongMixerBetaEngine.OUTPUT_SAMPLE_RATE
+        val engine = SongMixerBetaEngine()
+        try {
+            // Synthesize a clean A-minor stereo triad (220 Hz, 261.63 Hz, 329.63 Hz) with stereo width
+            val durFrames = sr * 4
+            val pcmA = ShortArray(durFrames * 2)
+            for (i in 0 until durFrames) {
+                val t = i.toDouble() / sr
+                val base = 0.25 * sin(2.0 * PI * 220.0 * t) + 0.22 * sin(2.0 * PI * 261.63 * t) + 0.20 * sin(2.0 * PI * 329.63 * t)
+                val side = 0.14 * sin(2.0 * PI * 660.0 * t)
+                pcmA[i * 2] = ((base + side) * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+                pcmA[i * 2 + 1] = ((base - side) * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+            }
+            engine.loadTestPcm(MixerDeckId.DECK_A, pcmA, "A-Minor Chord")
+            engine.loadTestPcm(MixerDeckId.DECK_B, pcmA, "A-Minor Match")
+
+            // 1. Auto Camelot Key detection + Harmonic Key Match
+            val keyA = engine.snapshotState().deckA.detectedCamelotKey
+            assertTrue("Camelot key must match 1A..12B format, got '$keyA'", Regex("^([1-9]|1[0-2])[AB]$").matches(keyA))
+            assertTrue("Identical tracks must report harmonicKeyMatch=true", engine.snapshotState().harmonicKeyMatch)
+            assertTrue(SongMixerBetaEngine.areCamelotKeysCompatible("8A", "8B"))
+            assertTrue(SongMixerBetaEngine.areCamelotKeysCompatible("12A", "1A"))
+            assertFalse(SongMixerBetaEngine.areCamelotKeysCompatible("8A", "3B"))
+
+            // 2. CDJ Slip Mode: playhead advances onto ghost timeline when loop is turned OFF
+            engine.setCrossfader(-1.0f)
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+            engine.setDeckSlipMode(MixerDeckId.DECK_A, true)
+            engine.seekToMs(MixerDeckId.DECK_A, 500L)
+            engine.toggleAutoLoop(MixerDeckId.DECK_A, 1) // 1-beat loop
+            val out = ShortArray(SongMixerBetaEngine.BLOCK_FRAMES * 2)
+            repeat(120) { engine.mixBlockZeroAlloc(out) } // ~1.28 s elapsed (> 1 beat even at 65 BPM)
+            val loopedFrame = engine.deckA.playheadFrame
+            engine.toggleAutoLoop(MixerDeckId.DECK_A, 1) // Release loop -> snap to slipGhostFrame
+            val snappedFrame = engine.deckA.playheadFrame
+            assertTrue(
+                "Slip Mode must jump ahead to ghost timeline on loop release (snapped=$snappedFrame, looped=$loopedFrame)",
+                snappedFrame > loopedFrame + 4_000
+            )
+
+            // 3. Master Stereo Width & Club Maximizer
+            engine.setDeckSlipMode(MixerDeckId.DECK_A, false)
+            engine.setDeckBeatFx(MixerDeckId.DECK_A, com.example.model.DeckBeatFxType.OFF, 0f, com.example.model.BeatFxDivision.HALF)
+            engine.setMasterStereoWidth(1.0f)
+            engine.setMasterClubBoost(0.0f)
+            repeat(8) { engine.mixBlockZeroAlloc(out) }
+            var sideNormal = 0.0
+            for (i in 0 until SongMixerBetaEngine.BLOCK_FRAMES) {
+                val d = (out[i * 2] - out[i * 2 + 1]) / 65536.0
+                sideNormal += d * d
+            }
+            engine.setMasterStereoWidth(1.45f)
+            repeat(8) { engine.mixBlockZeroAlloc(out) }
+            var sideWide = 0.0
+            for (i in 0 until SongMixerBetaEngine.BLOCK_FRAMES) {
+                val d = (out[i * 2] - out[i * 2 + 1]) / 65536.0
+                sideWide += d * d
+            }
+            assertTrue("Master Stereo Width 1.45x must increase side energy ($sideWide > $sideNormal)", sideWide > sideNormal * 1.4)
+
+            engine.setMasterClubBoost(0.85f)
+            repeat(6) { engine.mixBlockZeroAlloc(out) }
+            assertTrue("Club Maximizer output must remain finite and safe", out.all { it in Short.MIN_VALUE..Short.MAX_VALUE })
+
+            // 4. All 4 Beat FX modes produce valid audio and strictly 0-byte hot-path allocations
+            val allFx = listOf(
+                com.example.model.DeckBeatFxType.DUB_ECHO,
+                com.example.model.DeckBeatFxType.BEAT_REPEAT,
+                com.example.model.DeckBeatFxType.HALL_REVERB,
+                com.example.model.DeckBeatFxType.JET_FLANGER
+            )
+            val threadMx = ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean
+            if (threadMx != null && threadMx.isThreadAllocatedMemorySupported && !threadMx.isThreadAllocatedMemoryEnabled) {
+                threadMx.isThreadAllocatedMemoryEnabled = true
+            }
+            for (fx in allFx) {
+                engine.setDeckBeatFx(MixerDeckId.DECK_A, fx, 0.65f, com.example.model.BeatFxDivision.HALF)
+                repeat(40) { engine.mixBlockZeroAlloc(out) }
+                var energy = 0.0
+                for (s in out) energy += (s.toDouble() / 32768.0) * (s.toDouble() / 32768.0)
+                assertTrue("Beat FX $fx must emit audible finite signal (energy=$energy)", energy > 0.001)
+            }
+            if (threadMx != null && threadMx.isThreadAllocatedMemorySupported) {
+                engine.setDeckBeatFx(MixerDeckId.DECK_A, com.example.model.DeckBeatFxType.HALL_REVERB, 0.70f, com.example.model.BeatFxDivision.HALF)
+                repeat(150) { engine.mixBlockZeroAlloc(out) }
+                var minAlloc = Long.MAX_VALUE
+                for (p in 0 until 4) {
+                    val before = threadMx.currentThreadAllocatedBytes
+                    repeat(100) { engine.mixBlockZeroAlloc(out) }
+                    val delta = (threadMx.currentThreadAllocatedBytes - before).coerceAtLeast(0L)
+                    if (delta < minAlloc) minAlloc = delta
+                    if (minAlloc == 0L) break
+                }
+                assertEquals(
+                    "Pro DJ Beat FX + Slip Mode + Master Width/Maximizer hot path allocated $minAlloc bytes (must be 0)",
+                    0L,
+                    minAlloc
+                )
+            }
+        } finally {
+            engine.release()
+        }
+    }
+
+    @Test
+    fun cloudAiActive_autoGrantsFullMixerAccess_routesQuickActionsAndAutonomousDj_andControlsNewProFeatures() {
+        val app = RuntimeEnvironment.getApplication()
+        val repo = com.example.data.StudioStorageRepository(File(app.filesDir, "studio_eq_data"))
+        val vm = SongMixerBetaViewModel(app)
+        try {
+            repo.clearByokCloudAiConfig()
+            vm.onMixerOpened()
+            val engine = vm.getEngineForTest()!!
+            val sr = SongMixerBetaEngine.OUTPUT_SAMPLE_RATE
+            val pcm = ShortArray(sr * 6 * 2) { idx -> (sin(idx * 0.04) * 14_000.0).toInt().toShort() }
+            engine.loadTestPcm(MixerDeckId.DECK_A, pcm, "Cloud Deck A")
+            engine.loadTestPcm(MixerDeckId.DECK_B, pcm, "Cloud Deck B")
+            engine.setPlayingForTest(MixerDeckId.DECK_A, true)
+            engine.setPlayingForTest(MixerDeckId.DECK_B, true)
+
+            // 1. Parser test: Cloud AI JSON supports & safely clamps all new Pro DJ fields
+            val tempManifoldDir = java.nio.file.Files.createTempDirectory("cloud_full_access_test").toFile()
+            val manifold = com.example.dsp.RemixCopilotManifold100T(tempManifoldDir)
+            try {
+                val snap = engine.snapshotState()
+                val parsed = manifold.parseAndClampCloudAiRemixJson(
+                    rawJson = """
+                    {
+                      "reply": "Cloud Pro FX drop ready",
+                      "deckA": {
+                        "vocals": 1.0, "harmonics": 0.9, "drums": 0.95,
+                        "beatFxType": "dub_echo", "beatFxWet": 1.8, "beatFxDivision": "3/4",
+                        "slipMode": true, "loopBeats": 4, "tempoPercent": 22.0
+                      },
+                      "deckB": {
+                        "vocals": 1.0, "harmonics": 0.85, "drums": 0.6,
+                        "beatFxType": "hall_reverb", "beatFxWet": 0.5, "beatFxDivision": "1/2"
+                      },
+                      "crossfader": 0.0,
+                      "crossfaderCurve": "bass_swap",
+                      "masterStereoWidth": 2.4,
+                      "masterClubBoost": 1.5
+                    }
+                    """.trimIndent(),
+                    deckA = snap.deckA,
+                    deckB = snap.deckB,
+                    crossfader = snap.crossfader
+                )
+                assertNotNull("Cloud AI Pro DJ JSON must parse cleanly", parsed)
+                assertEquals(com.example.model.DeckBeatFxType.DUB_ECHO, parsed!!.plan.deckATarget.beatFxType)
+                assertEquals(1.0f, parsed.plan.deckATarget.beatFxWet!!, 0.001f)
+                assertEquals(com.example.model.BeatFxDivision.THREE_QUARTER, parsed.plan.deckATarget.beatFxDivision)
+                assertEquals(true, parsed.plan.deckATarget.slipModeEnabled)
+                assertEquals(4, parsed.plan.deckATarget.loopBeats)
+                assertEquals(SongMixerBetaEngine.MAX_TEMPO_PERCENT, parsed.plan.deckATarget.tempoPercent!!, 0.01f)
+                assertEquals(CrossfaderCurve.BASS_SWAP, parsed.plan.crossfaderCurveTarget)
+                assertEquals(1.50f, parsed.plan.masterStereoWidthTarget!!, 0.001f)
+                assertEquals(1.0f, parsed.plan.masterClubBoostTarget!!, 0.001f)
+                // 1-Vocal rule must still enforce muting secondary vocals
+                assertEquals(0.0f, parsed.plan.deckBTarget.vocalsGain, 0.001f)
+            } finally {
+                manifold.close()
+                tempManifoldDir.deleteRecursively()
+            }
+
+            // 2. Mock Cloud AI server returning Pro DJ controls for Quick Actions & Autonomous AI DJ
+            var cloudRequestCount = 0
+            val mockClient = okhttp3.OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val bodyStr = if (req.method == "GET") {
+                        """{"models":[{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}]}"""
+                    } else {
+                        cloudRequestCount++
+                        org.json.JSONObject().put(
+                            "candidates",
+                            org.json.JSONArray().put(
+                                org.json.JSONObject().put(
+                                    "content",
+                                    org.json.JSONObject().put(
+                                        "parts",
+                                        org.json.JSONArray().put(
+                                            org.json.JSONObject().put(
+                                                "text",
+                                                """{"reply":"Cloud DJ applied Dub Echo, Slip Mode, and Wide Club Master.","deckA":{"vocals":1.0,"harmonics":0.95,"drums":1.0,"beatFxType":"dub_echo","beatFxWet":0.55,"beatFxDivision":"3/4","slipMode":true},"deckB":{"vocals":0.0,"harmonics":0.85,"drums":0.35,"beatFxType":"hall_reverb","beatFxWet":0.40,"beatFxDivision":"1/2"},"crossfader":-0.15,"crossfaderCurve":"bass_swap","masterStereoWidth":1.35,"masterClubBoost":0.65}"""
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        ).toString()
+                    }
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            with(okhttp3.ResponseBody.Companion) {
+                                bodyStr.toResponseBody("application/json; charset=utf-8".toMediaType())
+                            }
+                        )
+                        .build()
+                }
+                .build()
+
+            vm.testCloudAiClientOverride = mockClient
+            vm.testCloudAiBypassNetworkCheck = true
+
+            // Saving a Cloud AI key automatically grants FULL mixer access from Local AI to Cloud AI
+            vm.saveByokCloudAiConfig(
+                providerId = com.example.data.StudioStorageRepository.ByokCloudAiProvider.GEMINI.id,
+                apiKey = "AIzaFullControlKey9999",
+                modelName = "gemini-2.5-flash",
+                endpointUrl = ""
+            )
+            assertTrue("Saving Cloud AI key must auto-grant aiFullAccessEnabled", vm.state.value.aiCopilot.aiFullAccessEnabled)
+            assertTrue("Saving Cloud AI key must activate isCloudAiControlling", vm.state.value.aiCopilot.isCloudAiControlling)
+
+            // Wait for initial auto-probe to settle before firing quick action
+            waitUntil(timeoutMs = 5_000L) { !vm.state.value.aiCopilot.isProbingCloudModels }
+
+            // Quick Action routes to Cloud AI and applies Beat FX, Slip Mode, Crossfader Curve & Master Bus
+            val beforeCalls = cloudRequestCount
+            vm.applyCopilotQuickAction(
+                com.example.model.RemixQuickAction(
+                    id = "bass_drop_build",
+                    label = "Bass Drop Build",
+                    shortSummary = "Dub Echo + Bass Swap drop",
+                    deckATarget = com.example.model.RemixDeckSettings(),
+                    deckBTarget = com.example.model.RemixDeckSettings()
+                )
+            )
+            waitUntil(timeoutMs = 5_000L) {
+                cloudRequestCount > beforeCalls &&
+                    !vm.state.value.aiCopilot.isCloudReplyLoading &&
+                    vm.state.value.deckA.beatFxType == com.example.model.DeckBeatFxType.DUB_ECHO
+            }
+            assertEquals(com.example.model.DeckBeatFxType.DUB_ECHO, vm.state.value.deckA.beatFxType)
+            assertEquals(com.example.model.BeatFxDivision.THREE_QUARTER, vm.state.value.deckA.beatFxDivision)
+            assertTrue("Cloud AI must control Slip Mode", vm.state.value.deckA.slipModeEnabled)
+            assertEquals(com.example.model.DeckBeatFxType.HALL_REVERB, vm.state.value.deckB.beatFxType)
+            assertEquals(CrossfaderCurve.BASS_SWAP, vm.state.value.crossfaderCurve)
+            assertEquals(1.35f, vm.state.value.masterStereoWidth, 0.02f)
+            assertEquals(0.65f, vm.state.value.masterClubBoost, 0.02f)
+
+            // Autonomous AI DJ also routes to Cloud AI when enabled
+            val beforeDjCalls = cloudRequestCount
+            vm.setAiDjAutonomousEnabled(true)
+            waitUntil(timeoutMs = 5_000L) { cloudRequestCount > beforeDjCalls }
+            assertTrue("Autonomous AI DJ must invoke Cloud AI when active", cloudRequestCount > beforeDjCalls)
+
+            // Clearing Cloud AI key returns control cleanly
+            vm.clearByokCloudAiConfig()
+            assertFalse("Clearing Cloud AI key must clear isCloudAiControlling", vm.state.value.aiCopilot.isCloudAiControlling)
+        } finally {
+            vm.testCloudAiClientOverride = null
+            vm.testCloudAiBypassNetworkCheck = false
+            vm.exitAndEraseAllRam()
+            repo.clearByokCloudAiConfig()
+        }
+    }
+
     private fun waitUntil(timeoutMs: Long, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {

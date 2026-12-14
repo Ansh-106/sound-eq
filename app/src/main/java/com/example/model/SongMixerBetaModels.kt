@@ -76,6 +76,42 @@ enum class CrossfaderCurve(val id: String, val label: String) {
     }
 }
 
+enum class DeckBeatFxType(val id: String, val label: String, val shortLabel: String) {
+    OFF("off", "Off", "OFF"),
+    DUB_ECHO("dub_echo", "Dub Echo", "ECHO"),
+    BEAT_REPEAT("beat_repeat", "Beat Roll", "ROLL"),
+    HALL_REVERB("hall_reverb", "Hall Verb", "VERB"),
+    JET_FLANGER("jet_flanger", "Jet Flanger", "FLNG");
+
+    companion object {
+        fun fromId(id: String?): DeckBeatFxType {
+            val clean = id?.trim()?.lowercase(java.util.Locale.US) ?: return OFF
+            return when {
+                clean == "off" || clean == "none" || clean.isEmpty() -> OFF
+                clean.contains("echo") || clean.contains("delay") || clean.contains("dub") -> DUB_ECHO
+                clean.contains("roll") || clean.contains("repeat") || clean.contains("stutter") -> BEAT_REPEAT
+                clean.contains("verb") || clean.contains("space") || clean.contains("hall") -> HALL_REVERB
+                clean.contains("flang") || clean.contains("jet") || clean.contains("flng") -> JET_FLANGER
+                else -> entries.firstOrNull { it.id == clean } ?: OFF
+            }
+        }
+    }
+}
+
+enum class BeatFxDivision(val beats: Float, val label: String) {
+    QUARTER(0.25f, "1/4"),
+    HALF(0.50f, "1/2"),
+    THREE_QUARTER(0.75f, "3/4"),
+    ONE_BEAT(1.00f, "1B");
+
+    companion object {
+        fun fromBeats(beats: Float): BeatFxDivision {
+            if (!beats.isFinite()) return HALF
+            return entries.minByOrNull { kotlin.math.abs(it.beats - beats) } ?: HALF
+        }
+    }
+}
+
 enum class YouTubeSearchTab(val id: String, val label: String) {
     FOR_YOU("for_you", "For You"),
     TRENDING("trending", "Trending"),
@@ -125,7 +161,12 @@ data class DeckUiState(
     val isSeparatingStems: Boolean = false,
     val stemSeparationProgress: Float = 0.0f,
     val stemSeparationLabel: String? = null,
-    val waveformPreview: FloatArray = EMPTY_WAVEFORM
+    val waveformPreview: FloatArray = EMPTY_WAVEFORM,
+    val detectedCamelotKey: String = "",
+    val slipModeEnabled: Boolean = false,
+    val beatFxType: DeckBeatFxType = DeckBeatFxType.OFF,
+    val beatFxWet: Float = 0.0f,
+    val beatFxDivision: BeatFxDivision = BeatFxDivision.HALF
 ) {
     val effectiveBpm: Float
         get() = (detectedBpm * (1.0f + tempoPercent / 100.0f)).coerceIn(50f, 220f)
@@ -168,7 +209,12 @@ data class DeckUiState(
             isSeparatingStems == other.isSeparatingStems &&
             stemSeparationProgress == other.stemSeparationProgress &&
             stemSeparationLabel == other.stemSeparationLabel &&
-            waveformPreview.contentEquals(other.waveformPreview)
+            waveformPreview.contentEquals(other.waveformPreview) &&
+            detectedCamelotKey == other.detectedCamelotKey &&
+            slipModeEnabled == other.slipModeEnabled &&
+            beatFxType == other.beatFxType &&
+            beatFxWet == other.beatFxWet &&
+            beatFxDivision == other.beatFxDivision
     }
 
     override fun hashCode(): Int {
@@ -208,6 +254,11 @@ data class DeckUiState(
         result = 31 * result + stemSeparationProgress.hashCode()
         result = 31 * result + (stemSeparationLabel?.hashCode() ?: 0)
         result = 31 * result + waveformPreview.contentHashCode()
+        result = 31 * result + detectedCamelotKey.hashCode()
+        result = 31 * result + slipModeEnabled.hashCode()
+        result = 31 * result + beatFxType.hashCode()
+        result = 31 * result + beatFxWet.hashCode()
+        result = 31 * result + beatFxDivision.hashCode()
         return result
     }
 
@@ -285,7 +336,16 @@ data class RemixDeckSettings(
     val eqLowGain: Float = 1.0f,
     val eqMidGain: Float = 1.0f,
     val eqHighGain: Float = 1.0f,
-    val filterPosition: Float = 0.0f
+    val filterPosition: Float = 0.0f,
+    val beatFxType: DeckBeatFxType? = null,
+    val beatFxWet: Float? = null,
+    val beatFxDivision: BeatFxDivision? = null,
+    val slipModeEnabled: Boolean? = null,
+    val loopBeats: Int? = null,
+    val triggerHotCueSlot: Int? = null,
+    val vinylBrakeActive: Boolean? = null,
+    val tempoPercent: Float? = null,
+    val playState: Boolean? = null
 )
 
 @Immutable
@@ -311,7 +371,10 @@ data class RemixSuggestionPlan(
     val deckBTarget: RemixDeckSettings = RemixDeckSettings(),
     val crossfaderTarget: Float? = null,
     val syncBpmTargetDeck: MixerDeckId? = null,
-    val quickActions: List<RemixQuickAction> = emptyList()
+    val quickActions: List<RemixQuickAction> = emptyList(),
+    val crossfaderCurveTarget: CrossfaderCurve? = null,
+    val masterStereoWidthTarget: Float? = null,
+    val masterClubBoostTarget: Float? = null
 )
 
 @Immutable
@@ -388,7 +451,8 @@ data class MixerAiCopilotState(
     val isCloudReplyLoading: Boolean = false,
     val isProbingCloudModels: Boolean = false,
     val cloudModelStatus: String? = null,
-    val cloudReplyError: String? = null
+    val cloudReplyError: String? = null,
+    val isCloudAiControlling: Boolean = false
 ) {
     val customAiModel: String get() = byokModelName
     val apiButtonLabel: String get() = if (hasByokKey) "Cloud AI" else "API"
@@ -407,6 +471,9 @@ data class SongMixerBetaState(
     val automixTargetDeck: MixerDeckId? = null,
     val automixProgress: Float = 0.0f,
     val masterPeakLevel: Float = 0.0f,
+    val masterStereoWidth: Float = 1.0f,
+    val masterClubBoost: Float = 0.0f,
+    val harmonicKeyMatch: Boolean = false,
     val audioSessionId: Int = 0,
     val statusMessage: String? = null,
     val youtubeQuery: String = "",

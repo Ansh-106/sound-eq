@@ -35,6 +35,8 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -503,6 +505,7 @@ private fun KillBandColumn(
             )
         }
 
+        val latestOnMomentaryChange by rememberUpdatedState(onMomentaryChange)
         Surface(
             color = if (momentary) MaterialTheme.colorScheme.error.copy(alpha = 0.28f)
             else MaterialTheme.colorScheme.surfaceVariant,
@@ -518,11 +521,11 @@ private fun KillBandColumn(
                 .pointerInput(holdTag) {
                     detectTapGestures(
                         onPress = {
-                            onMomentaryChange(true)
+                            latestOnMomentaryChange(true)
                             try {
                                 tryAwaitRelease()
                             } finally {
-                                onMomentaryChange(false)
+                                latestOnMomentaryChange(false)
                             }
                         }
                     )
@@ -629,7 +632,7 @@ private fun LiveStemIsolatorCard(
 }
 
 private fun formatLiveFilterReadout(sweep: Float): String {
-    if (abs(sweep) < HardwareDspController.LIVE_DJ_FX_FILTER_DEADZONE) return "NEUTRAL (0.0)"
+    if (!sweep.isFinite() || abs(sweep) < HardwareDspController.LIVE_DJ_FX_FILTER_DEADZONE) return "NEUTRAL (0.0)"
     return if (sweep < 0f) {
         val norm = ((-sweep - HardwareDspController.LIVE_DJ_FX_FILTER_DEADZONE) / (1f - HardwareDspController.LIVE_DJ_FX_FILTER_DEADZONE)).coerceIn(0f, 1f)
         val hz = (18000.0 * (140.0 / 18000.0).pow(norm.toDouble())).roundToInt()

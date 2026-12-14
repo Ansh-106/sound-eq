@@ -296,6 +296,18 @@ object StudioEqPipeline {
         }
     }
 
+    /**
+     * Cancels any queued trailing slider-coalescing flush without dispatching it,
+     * preventing a delayed flush from re-attaching hardware DSP after teardown.
+     */
+    fun cancelPendingProfileFlush() {
+        synchronized(dspSyncLock) {
+            pendingFlushFuture?.cancel(false)
+            pendingFlushFuture = null
+            pendingProfileDispatch = null
+        }
+    }
+
     /** Flushes any coalesced trailing slider update immediately (used by trailing timer and deterministic tests). */
     fun flushPendingProfileUpdateForTest(nowUptimeMs: Long = safeUptimeMillis()): Boolean {
         synchronized(dspSyncLock) {

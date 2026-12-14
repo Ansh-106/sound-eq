@@ -577,7 +577,8 @@ class CentroidBankEngine(private val bankDir: File) : Closeable {
             centroidsBuf[off + 6] = devVal.toByte()
         }
 
-        FileOutputStream(tmp).use { fos ->
+        try {
+            FileOutputStream(tmp).use { fos ->
             val header = ByteArray(HEADER_BYTES)
             for (i in 0 until 4) header[i] = DSP_MAGIC[i].code.toByte()
             header[4] = 1
@@ -646,8 +647,16 @@ class CentroidBankEngine(private val bankDir: File) : Closeable {
                 fos.write(clusterBuf)
             }
         }
-        if (targetFile.exists()) targetFile.delete()
-        tmp.renameTo(targetFile)
+            if (!tmp.renameTo(targetFile)) {
+                if (targetFile.exists()) targetFile.delete()
+                if (!tmp.renameTo(targetFile)) {
+                    tmp.copyTo(targetFile, overwrite = true)
+                    tmp.delete()
+                }
+            }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
     }
 
     private fun buildEqLutStreaming(targetFile: File) {
@@ -667,7 +676,8 @@ class CentroidBankEngine(private val bankDir: File) : Closeable {
             }
         }
 
-        FileOutputStream(tmp).use { fos ->
+        try {
+            FileOutputStream(tmp).use { fos ->
             val header = ByteArray(HEADER_BYTES)
             for (i in 0 until 4) header[i] = EQ_MAGIC[i].code.toByte()
             header[4] = 1
@@ -700,8 +710,16 @@ class CentroidBankEngine(private val bankDir: File) : Closeable {
                 fos.write(clusterBuf)
             }
         }
-        if (targetFile.exists()) targetFile.delete()
-        tmp.renameTo(targetFile)
+            if (!tmp.renameTo(targetFile)) {
+                if (targetFile.exists()) targetFile.delete()
+                if (!tmp.renameTo(targetFile)) {
+                    tmp.copyTo(targetFile, overwrite = true)
+                    tmp.delete()
+                }
+            }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
     }
 
     private fun buildStereoPreLayoutBankStreaming(targetFile: File) {
@@ -727,7 +745,8 @@ class CentroidBankEngine(private val bankDir: File) : Closeable {
             centroidsBuf[off + 6] = devVal.toByte()
         }
 
-        FileOutputStream(tmp).use { fos ->
+        try {
+            FileOutputStream(tmp).use { fos ->
             val header = ByteArray(HEADER_BYTES)
             for (i in 0 until 4) header[i] = STEREO_MAGIC[i].code.toByte()
             header[4] = 1
@@ -779,8 +798,16 @@ class CentroidBankEngine(private val bankDir: File) : Closeable {
                 fos.write(clusterBuf)
             }
         }
-        if (targetFile.exists()) targetFile.delete()
-        tmp.renameTo(targetFile)
+            if (!tmp.renameTo(targetFile)) {
+                if (targetFile.exists()) targetFile.delete()
+                if (!tmp.renameTo(targetFile)) {
+                    tmp.copyTo(targetFile, overwrite = true)
+                    tmp.delete()
+                }
+            }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
     }
 
     @Synchronized

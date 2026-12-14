@@ -730,7 +730,9 @@ class CoreTenBandDspEngine(
             } else {
                 customRoute
             }
-            val master = masterOverride ?: positions[SpeakerNode.MASTER.key] ?: SpeakerCoordinate(0.5f, 0.5f)
+            val rawMaster = masterOverride ?: positions[SpeakerNode.MASTER.key] ?: SpeakerCoordinate(0.5f, 0.5f)
+            val masterX = if (rawMaster.x.isFinite()) rawMaster.x.coerceIn(0f, 1f) else 0.5f
+            val masterY = if (rawMaster.y.isFinite()) rawMaster.y.coerceIn(0f, 1f) else 0.5f
             var sumX = 0f
             var sumWeight = 0f
             var sumDist = 0f
@@ -741,26 +743,29 @@ class CoreTenBandDspEngine(
             for (key in activeKeys) {
                 if (key == SpeakerNode.MASTER.key) continue
                 val coord = positions[key] ?: continue
+                if (!coord.x.isFinite() || !coord.y.isFinite()) continue
+                val safeX = coord.x.coerceIn(0f, 1f)
+                val safeY = coord.y.coerceIn(0f, 1f)
                 val rawBasePct = nodePercentages[key] ?: (nodeGains[key]?.let {
                     if (it.isFinite()) (it * 100f).roundToInt().coerceIn(0, 100) else 100
                 } ?: 100)
                 val livePct = Master360MotionEngine.computeProximityNodePercentage(
                     nodeKey = key,
-                    masterX = master.x,
-                    masterY = master.y,
-                    speakerX = coord.x,
-                    speakerY = coord.y,
+                    masterX = masterX,
+                    masterY = masterY,
+                    speakerX = safeX,
+                    speakerY = safeY,
                     basePct = rawBasePct,
                     isRouted = true,
                     isLocked = lockedNodes.contains(key)
                 )
                 val gainWeight = livePct / 100f
                 if (gainWeight <= 0.001f) continue
-                val dx = coord.x - master.x
-                val dy = coord.y - master.y
+                val dx = safeX - masterX
+                val dy = safeY - masterY
                 val dist = (hypot(dx, dy) / 0.45f).coerceIn(0f, 1.2f)
                 val az = computeAzimuthDegrees(dx, dy)
-                sumX += ((coord.x - 0.50f) / 0.42f).coerceIn(-1f, 1f) * gainWeight
+                sumX += ((safeX - 0.50f) / 0.42f).coerceIn(-1f, 1f) * gainWeight
                 sumWeight += gainWeight
                 sumDist += dist
                 if (az < minAz) minAz = az
@@ -770,9 +775,9 @@ class CoreTenBandDspEngine(
             if (count == 0 || sumWeight <= 0f) {
                 return SpatialGeometryMetrics(0f, 0f, 0f, 0)
             }
-            val balance = (sumX / sumWeight).coerceIn(-1f, 1f)
-            val spread = (maxAz - minAz).coerceIn(0f, 360f)
-            val meanDist = (sumDist / count).coerceIn(0f, 1f)
+            val balance = (sumX / sumWeight).let { if (it.isFinite()) it.coerceIn(-1f, 1f) else 0f }
+            val spread = (maxAz - minAz).let { if (it.isFinite()) it.coerceIn(0f, 360f) else 0f }
+            val meanDist = (sumDist / count).let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
             return SpatialGeometryMetrics(
                 stageBalance = balance,
                 azimuthSpreadDeg = spread,
@@ -796,7 +801,8 @@ class CoreTenBandDspEngine(
          * relative to the nominal reference ring radius (`0.40`).
          */
         fun computeDistanceGainDb(normalizedDistFromCenter: Float): Float {
-            val safeDist = normalizedDistFromCenter.coerceIn(0.08f, 1.2f)
+            val finiteDist = if (normalizedDistFromCenter.isFinite()) normalizedDistFromCenter else 0.40f
+            val safeDist = finiteDist.coerceIn(0.08f, 1.2f)
             val delta = (0.40f - safeDist) * 7.5f
             return ((delta.coerceIn(-4.5f, 3.0f)) * 10f).roundToInt() / 10f
         }
@@ -815,39 +821,47 @@ class CoreTenBandDspEngine(
             }
             val entryBuf = ByteBuffer.allocate(FLOATS_PER_ENTRY * 4).order(ByteOrder.LITTLE_ENDIAN)
 
-            FileOutputStream(tmp).use { out ->
-                out.write(header.array())
-                for (band in 0 until BAND_COUNT) {
-                    val freq = BAND_FREQUENCIES[band].toDouble().coerceAtMost(sampleRate * 0.45)
-                    val w0 = 2.0 * PI * freq / sampleRate.toDouble()
-                    val cosW0 = cos(w0)
-                    val sinW0 = sin(w0)
-                    val alpha = sinW0 / (2.0 * PEAKING_Q.toDouble())
+            try {
+                FileOutputStream(tmp).use { out ->
+                    out.write(header.array())
+                    for (band in 0 until BAND_COUNT) {
+                        val freq = BAND_FREQUENCIES[band].toDouble().coerceAtMost(sampleRate * 0.45)
+                        val w0 = 2.0 * PI * freq / sampleRate.toDouble()
+                        val cosW0 = cos(w0)
+                        val sinW0 = sin(w0)
+                        val alpha = sinW0 / (2.0 * PEAKING_Q.toDouble())
 
-                    for (step in 0 until GAIN_STEPS) {
-                        val gainDb = -12.0 + step * 0.5
-                        val aAmp = 10.0.pow(gainDb / 40.0)
-                        val rawB0 = 1.0 + alpha * aAmp
-                        val rawB1 = -2.0 * cosW0
-                        val rawB2 = 1.0 - alpha * aAmp
-                        val rawA0 = 1.0 + alpha / aAmp
-                        val rawA1 = -2.0 * cosW0
-                        val rawA2 = 1.0 - alpha / aAmp
+                        for (step in 0 until GAIN_STEPS) {
+                            val gainDb = -12.0 + step * 0.5
+                            val aAmp = 10.0.pow(gainDb / 40.0)
+                            val rawB0 = 1.0 + alpha * aAmp
+                            val rawB1 = -2.0 * cosW0
+                            val rawB2 = 1.0 - alpha * aAmp
+                            val rawA0 = 1.0 + alpha / aAmp
+                            val rawA1 = -2.0 * cosW0
+                            val rawA2 = 1.0 - alpha / aAmp
 
-                        val invA0 = 1.0 / rawA0
-                        entryBuf.clear()
-                        entryBuf.putFloat((rawB0 * invA0).toFloat())
-                        entryBuf.putFloat((rawB1 * invA0).toFloat())
-                        entryBuf.putFloat((rawB2 * invA0).toFloat())
-                        entryBuf.putFloat((rawA1 * invA0).toFloat())
-                        entryBuf.putFloat((rawA2 * invA0).toFloat())
-                        out.write(entryBuf.array())
+                            val invA0 = 1.0 / rawA0
+                            entryBuf.clear()
+                            entryBuf.putFloat((rawB0 * invA0).toFloat())
+                            entryBuf.putFloat((rawB1 * invA0).toFloat())
+                            entryBuf.putFloat((rawB2 * invA0).toFloat())
+                            entryBuf.putFloat((rawA1 * invA0).toFloat())
+                            entryBuf.putFloat((rawA2 * invA0).toFloat())
+                            out.write(entryBuf.array())
+                        }
+                    }
+                    out.flush()
+                }
+                if (!tmp.renameTo(file)) {
+                    if (file.exists()) file.delete()
+                    if (!tmp.renameTo(file)) {
+                        tmp.copyTo(file, overwrite = true)
                     }
                 }
-                out.flush()
+            } finally {
+                if (tmp.exists()) runCatching { tmp.delete() }
             }
-            if (file.exists()) file.delete()
-            tmp.renameTo(file)
         }
 
         /**

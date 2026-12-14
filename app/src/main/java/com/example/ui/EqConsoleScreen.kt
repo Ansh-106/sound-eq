@@ -58,6 +58,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -187,7 +188,8 @@ fun EqConsoleScreen(
             List(10) { 0f }
         } else {
             List(10) { idx ->
-                var g = profile.bands.getOrElse(idx) { 0f }
+                val rawBand = profile.bands.getOrElse(idx) { 0f }
+                var g = if (rawBand.isFinite()) rawBand else 0f
                 if (profile.bassBoost && idx == 0) g += 3.2f
                 if (profile.bassBoost && idx == 1) g += 4.5f
                 if (profile.bassBoost && idx == 2) g += 1.6f
@@ -214,7 +216,8 @@ fun EqConsoleScreen(
             List(15) { 0f }
         } else {
             List(15) { idx ->
-                var g = profile.bands15.getOrElse(idx) { 0f }
+                val rawBand = profile.bands15.getOrElse(idx) { 0f }
+                var g = if (rawBand.isFinite()) rawBand else 0f
                 if (profile.bassBoost) {
                     g += when (idx) {
                         0 -> 2.8f
@@ -1791,6 +1794,8 @@ private fun VerticalEqFader(
     modifier: Modifier = Modifier
 ) {
     var trackHeightPx by remember { mutableFloatStateOf(148f) }
+    val latestOnGainChange by rememberUpdatedState(onGainChange)
+    val latestOnDoubleTapReset by rememberUpdatedState(onDoubleTapReset)
 
     Column(
         modifier = modifier.testTag("${testTagPrefix}_$bandIndex"),
@@ -1817,13 +1822,13 @@ private fun VerticalEqFader(
                 .onSizeChanged { trackHeightPx = it.height.toFloat().coerceAtLeast(1f) }
                 .pointerInput(bandIndex, testTagPrefix) {
                     detectTapGestures(
-                        onDoubleTap = { onDoubleTapReset() },
+                        onDoubleTap = { latestOnDoubleTapReset() },
                         onTap = { offset ->
                             val safeH = trackHeightPx.coerceAtLeast(1f)
                             val rawNorm = 1f - (offset.y / safeH)
                             val norm = if (rawNorm.isFinite()) rawNorm.coerceIn(0f, 1f) else 0.5f
                             val db = ((norm * 24f - 12f) * 2f).roundToInt() / 2f
-                            onGainChange(db)
+                            latestOnGainChange(db)
                         }
                     )
                 }
@@ -1834,7 +1839,7 @@ private fun VerticalEqFader(
                         val rawNorm = 1f - (change.position.y / safeH)
                         val norm = if (rawNorm.isFinite()) rawNorm.coerceIn(0f, 1f) else 0.5f
                         val db = ((norm * 24f - 12f) * 10f).roundToInt() / 10f
-                        onGainChange(db)
+                        latestOnGainChange(db)
                     }
                 },
             contentAlignment = Alignment.Center
@@ -2140,7 +2145,8 @@ private fun ParametricEqEditor(
                     MatteStudioSlider(
                         value = logNorm,
                         onValueChange = { norm ->
-                            val hz = (20.0 * 1000.0.pow(norm.coerceIn(0f, 1f).toDouble())).roundToInt().coerceIn(20, 20000)
+                            val safeNorm = if (norm.isFinite()) norm.coerceIn(0f, 1f) else 0.5f
+                            val hz = (20.0 * 1000.0.pow(safeNorm.toDouble())).roundToInt().coerceIn(20, 20000)
                             onUpdatePeqBand(safeIdx, hz, null, null, null, null)
                         },
                         enabled = band.enabled,
@@ -2159,14 +2165,14 @@ private fun ParametricEqEditor(
                     ) {
                         Text("Gain", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(
-                            text = String.format(Locale.US, "%+.1f dB", band.gainDb),
+                            text = String.format(Locale.US, "%+.1f dB", if (band.gainDb.isFinite()) band.gainDb else 0f),
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = accentColor
                         )
                     }
                     MatteStudioSlider(
-                        value = band.gainDb.coerceIn(-12f, 12f),
+                        value = (if (band.gainDb.isFinite()) band.gainDb else 0f).coerceIn(-12f, 12f),
                         onValueChange = { g -> onUpdatePeqBand(safeIdx, null, g, null, null, null) },
                         enabled = band.enabled,
                         valueRange = -12f..12f,
@@ -2184,14 +2190,14 @@ private fun ParametricEqEditor(
                     ) {
                         Text("Q Bandwidth", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(
-                            text = String.format(Locale.US, "Q %.2f", band.q),
+                            text = String.format(Locale.US, "Q %.2f", if (band.q.isFinite()) band.q else 1.41f),
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = accentColor
                         )
                     }
                     MatteStudioSlider(
-                        value = band.q.coerceIn(0.30f, 8.0f),
+                        value = (if (band.q.isFinite()) band.q else 1.41f).coerceIn(0.30f, 8.0f),
                         onValueChange = { q -> onUpdatePeqBand(safeIdx, null, null, q, null, null) },
                         enabled = band.enabled,
                         valueRange = 0.30f..8.0f,

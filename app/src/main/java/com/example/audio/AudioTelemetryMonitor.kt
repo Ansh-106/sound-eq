@@ -29,6 +29,7 @@ import kotlin.math.sin
 class AudioTelemetryMonitor(private val context: Context) {
 
     private var visualizer: Visualizer? = null
+    @Volatile
     private var attachedSessionId: Int = -1
     private var consecutiveSilentFrames: Int = 0
     private var silentFallbackSessionId: Int = -1

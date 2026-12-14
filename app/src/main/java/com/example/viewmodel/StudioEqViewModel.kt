@@ -2992,12 +2992,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             val canAiSpeed = s.aiAccessEnabled && s.aiOrbitSpeedEnabled && !s.userOverrodeOrbitSpeed
             val canAiRadius = s.aiAccessEnabled && s.aiOrbitRadiusEnabled && !s.userOverrodeOrbitRadius
             val nextSpeed = if (canAiSpeed && s.master360OrbitEnabled && s.masterOrbitMode != MasterOrbitMode.STATIC_CENTER) {
-                ((decision.recommendedSpeed.coerceIn(0.15f, 1.50f)) * 100f).roundToInt() / 100f
+                val safeSpeed = if (decision.recommendedSpeed.isFinite()) decision.recommendedSpeed else s.masterOrbitSpeed
+                ((safeSpeed.coerceIn(0.15f, 1.50f)) * 100f).roundToInt() / 100f
             } else {
                 s.masterOrbitSpeed
             }
             val nextRadius = if (canAiRadius && s.master360OrbitEnabled && s.masterOrbitMode != MasterOrbitMode.STATIC_CENTER) {
-                ((decision.recommendedRadius.coerceIn(0.08f, 0.34f)) * 100f).roundToInt() / 100f
+                val safeRadius = if (decision.recommendedRadius.isFinite()) decision.recommendedRadius else s.masterOrbitRadius
+                ((safeRadius.coerceIn(0.08f, 0.34f)) * 100f).roundToInt() / 100f
             } else {
                 s.masterOrbitRadius
             }
@@ -3155,13 +3157,20 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
             val liveState = _uiState.value
             if (!liveState.aiAccessEnabled) return@launch
             if (expectAiOn && !liveState.aiAutoEqEnabled) return@launch
+            val runtimeTrack = StudioAudioRuntime.currentTrack.value
+            val effectiveTrack = if (runtimeTrack != liveState.currentTrack) {
+                _uiState.update { it.copy(currentTrack = runtimeTrack) }
+                runtimeTrack
+            } else {
+                liveState.currentTrack
+            }
             val target = effectiveTarget(liveState)
             val allowFlowAi = liveState.aiAccessEnabled && liveState.aiFlowMapEnabled && liveState.flowAiMode && !liveState.userOverrodeFlowMap
             val result = songIqEngine.synthesizeForTrack(
-                track = liveState.currentTrack,
+                track = effectiveTrack,
                 effectiveTarget = target,
                 currentProfile = liveState.profile,
-                fft7 = currentLiveFftOrDefault(liveState.currentTrack),
+                fft7 = currentLiveFftOrDefault(effectiveTrack),
                 sensitivity = liveState.midShiftSensitivity,
                 userOverrodeMaster = liveState.userOverrodeMasterDsp,
                 userOverrodeBeta = liveState.userOverrodeBetaDsp,
@@ -3216,7 +3225,7 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                 expectedGenToken = genToken
             )
             if (!isActive || aiGenerationSeq.get() != genToken || !_uiState.value.aiAccessEnabled) return@launch
-            val cacheKey = "${target.id}::${liveState.currentTrack.displayTitle.ifBlank { "live_stream" }}"
+            val cacheKey = "${target.id}::${effectiveTrack.displayTitle.ifBlank { "live_stream" }}"
             storage.putCachedSongProfile(
                 cacheKey,
                 StudioStorageRepository.CachedSongProfile(
@@ -3645,12 +3654,14 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                     }
                     deviceMemory[s.activeTarget] = merged
                     val nextSpeed = if (canAiSpeed && s.master360OrbitEnabled && s.masterOrbitMode != MasterOrbitMode.STATIC_CENTER) {
-                        ((cached.recommendedOrbitSpeed.coerceIn(0.15f, 1.50f)) * 100f).roundToInt() / 100f
+                        val safeSpeed = if (cached.recommendedOrbitSpeed.isFinite()) cached.recommendedOrbitSpeed else s.masterOrbitSpeed
+                        ((safeSpeed.coerceIn(0.15f, 1.50f)) * 100f).roundToInt() / 100f
                     } else {
                         s.masterOrbitSpeed
                     }
                     val nextRadius = if (canAiRadius && s.master360OrbitEnabled && s.masterOrbitMode != MasterOrbitMode.STATIC_CENTER) {
-                        ((cached.recommendedOrbitRadius.coerceIn(0.08f, 0.34f)) * 100f).roundToInt() / 100f
+                        val safeRadius = if (cached.recommendedOrbitRadius.isFinite()) cached.recommendedOrbitRadius else s.masterOrbitRadius
+                        ((safeRadius.coerceIn(0.08f, 0.34f)) * 100f).roundToInt() / 100f
                     } else {
                         s.masterOrbitRadius
                     }
@@ -3817,12 +3828,16 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                         val p = s.profile
                         val bandCap = if (s.isDolbySynergyActive) 3.5f else 8.5f
                         val candidate10 = List(10) { idx ->
-                            val cur = p.bands.getOrElse(idx) { 0f }
+                            val rawCur = p.bands.getOrElse(idx) { 0f }
+                            val cur = if (rawCur.isFinite()) rawCur else 0f
                             if (idx in s.userLockedBands10) {
                                 cur
                             } else {
-                                val delta = selfProposal.bandMicroDeltas10.getOrElse(idx) { 0f }
-                                (((cur + delta).coerceIn(-bandCap, bandCap)) * 100f).roundToInt() / 100f
+                                val rawDelta = selfProposal.bandMicroDeltas10.getOrElse(idx) { 0f }
+                                val delta = if (rawDelta.isFinite()) rawDelta else 0f
+                                val nextVal = cur + delta
+                                val safeNext = if (nextVal.isFinite()) nextVal.coerceIn(-bandCap, bandCap) else 0f
+                                (safeNext * 100f).roundToInt() / 100f
                             }
                         }
                         val refined10 = if (s.aiTenBandEnabled) candidate10 else p.bands
@@ -3847,18 +3862,20 @@ class StudioEqViewModel(application: Application) : AndroidViewModel(application
                             effectiveTarget(s) == AudioTarget.PHONE_SPEAKER -> 1.24f
                             else -> 1.48f
                         }
-                        val refinedWidth = if (canWidth && kotlin.math.abs(selfProposal.spatialWidthMicroDelta) >= 0.005f) {
+                        val refinedWidth = if (canWidth && selfProposal.spatialWidthMicroDelta.isFinite() && kotlin.math.abs(selfProposal.spatialWidthMicroDelta) >= 0.005f) {
                             val stepDelta = if (s.isDolbySynergyActive) {
                                 selfProposal.spatialWidthMicroDelta * 0.45f
                             } else {
                                 selfProposal.spatialWidthMicroDelta
                             }
-                            val baseW = if (s.isDolbySynergyActive && p.spatialWidth !in 0.88f..1.08f) {
+                            val rawBaseW = if (s.isDolbySynergyActive && p.spatialWidth !in 0.88f..1.08f) {
                                 com.example.dsp.HardwareDspController.remapDolbyWidth(p.spatialWidth)
                             } else {
                                 p.spatialWidth
                             }
-                            (((baseW + stepDelta).coerceIn(minW, maxW)) * 100f).roundToInt() / 100f
+                            val baseW = if (rawBaseW.isFinite()) rawBaseW else 1.0f
+                            val nextW = (baseW + stepDelta).let { if (it.isFinite()) it.coerceIn(minW, maxW) else 1.0f }
+                            (nextW * 100f).roundToInt() / 100f
                         } else {
                             p.spatialWidth
                         }

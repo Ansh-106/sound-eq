@@ -656,14 +656,9 @@ object StudioAudioRuntime {
             } else {
                 null
             }
-            val resolvedProfile = when {
-                matchedPreferredProfile != null ->
-                    matchedPreferredProfile
-                memory.containsKey(resolvedTarget) ->
-                    memory[resolvedTarget]!!
-                else ->
-                    DeviceProfile.defaultForKind(detected.kind, detected.deviceName)
-            }
+            val resolvedProfile = matchedPreferredProfile
+                ?: memory[resolvedTarget]
+                ?: DeviceProfile.defaultForKind(detected.kind, detected.deviceName)
             activeProfileSnapshot = resolvedProfile
             activeEffectiveTarget = resolvedTarget
             activeBypass = persisted.bypass
@@ -1849,6 +1844,7 @@ object StudioAudioRuntime {
     }
 
     fun releaseHardwareAndBanks() {
+        StudioEqPipeline.cancelPendingProfileFlush()
         instrumentDecoder.reset()
         hardwareDsp.release()
         _isHardwareDspAttached.value = false

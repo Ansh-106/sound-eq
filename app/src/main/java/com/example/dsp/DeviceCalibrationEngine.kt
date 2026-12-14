@@ -393,14 +393,15 @@ object DeviceCalibrationEngine {
             if (idx in lockedPeqBands) {
                 band
             } else {
+                val safeBaseGain = if (band.gainDb.isFinite()) band.gainDb else 0f
                 val adjGain = when {
                     spec.hardwareClass == HardwareClass.PHONE_SPEAKER && idx == 0 ->
-                        (band.gainDb - 1.4f).coerceIn(-gainCap, 0.5f)
+                        (safeBaseGain - 1.4f).coerceIn(-gainCap, 0.5f)
                     spec.hardwareClass == HardwareClass.PHONE_SPEAKER && idx == 4 ->
-                        (band.gainDb + spec.resonanceCutDb * 0.45f).coerceIn(-gainCap, gainCap)
+                        (safeBaseGain + spec.resonanceCutDb * 0.45f).coerceIn(-gainCap, gainCap)
                     spec.hardwareClass == HardwareClass.CAR_AUDIO && idx == 2 ->
-                        (band.gainDb + spec.resonanceCutDb * 0.40f).coerceIn(-gainCap, gainCap)
-                    else -> band.gainDb.coerceIn(-gainCap, gainCap)
+                        (safeBaseGain + spec.resonanceCutDb * 0.40f).coerceIn(-gainCap, gainCap)
+                    else -> safeBaseGain.coerceIn(-gainCap, gainCap)
                 }
                 val filterType = when (idx) {
                     0 -> PeqFilterType.LOW_SHELF
@@ -414,12 +415,14 @@ object DeviceCalibrationEngine {
             }
         }.let { EqBandHelper.enforceAscendingFrequencies(it) }
 
+        val safeLimiter = if (profile.limiterCeilingDb.isFinite()) profile.limiterCeilingDb else spec.limiterCeilingDb
+        val safePreamp = if (profile.preampDb.isFinite()) profile.preampDb else -1.0f
         return profile.copy(
             peqBands = calibratedPeq,
             subMonoCutoffHz = spec.subMonoCutoffHz,
             spatialDeHarshAmount = spec.spatialDeHarshAmount,
-            limiterCeilingDb = minOf(profile.limiterCeilingDb, spec.limiterCeilingDb).coerceIn(-2.0f, -0.3f),
-            preampDb = profile.preampDb.coerceIn(-2.0f, 0.0f),
+            limiterCeilingDb = minOf(safeLimiter, spec.limiterCeilingDb).coerceIn(-2.0f, -0.3f),
+            preampDb = safePreamp.coerceIn(-2.0f, 0.0f),
             bassBoost = if (userPinnedBassBoost) true else profile.bassBoost,
             vocalClarity = if (userPinnedVocalClarity) true else profile.vocalClarity,
             trebleAir = if (userPinnedTrebleAir) true else profile.trebleAir,

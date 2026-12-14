@@ -71,7 +71,9 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.YouTubeAudioTrack
 import com.example.dsp.SongMixerBetaEngine
+import com.example.model.BeatFxDivision
 import com.example.model.CrossfaderCurve
+import com.example.model.DeckBeatFxType
 import com.example.model.DeckControlMode
 import com.example.model.DeckUiState
 import com.example.model.HybridMixerMode
@@ -164,7 +166,13 @@ fun SongMixerBetaScreen(
     onCalibrateAiWeights: (() -> Unit)? = null,
     onResetAiWeights: (() -> Unit)? = null,
     onSaveByokConfig: ((String, String, String, String) -> Unit)? = null,
-    onClearByokConfig: (() -> Unit)? = null
+    onClearByokConfig: (() -> Unit)? = null,
+    onSetDeckBeatFxType: ((MixerDeckId, DeckBeatFxType) -> Unit)? = null,
+    onSetDeckBeatFxWet: ((MixerDeckId, Float) -> Unit)? = null,
+    onSetDeckBeatFxDivision: ((MixerDeckId, BeatFxDivision) -> Unit)? = null,
+    onSetDeckSlipMode: ((MixerDeckId, Boolean) -> Unit)? = null,
+    onSetMasterStereoWidth: ((Float) -> Unit)? = null,
+    onSetMasterClubBoost: ((Float) -> Unit)? = null
 ) {
     // Preserve hybrid mode, deck mode & curve toggles across configuration changes via rememberSaveable
     var savedHybridModeId by rememberSaveable { mutableStateOf(state.mode.id) }
@@ -173,6 +181,8 @@ fun SongMixerBetaScreen(
     var savedCurveId by rememberSaveable { mutableStateOf(state.crossfaderCurve.id) }
     var savedAutomixOn by rememberSaveable { mutableStateOf(state.automixEnabled) }
     var showYouTubeOverlay by rememberSaveable { mutableStateOf(false) }
+
+    var hasRestoredSaveableState by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         val restoredMode = HybridMixerMode.fromId(savedHybridModeId)
@@ -184,6 +194,24 @@ fun SongMixerBetaScreen(
         if (restoredB != state.deckB.controlMode) onSetDeckControlMode(MixerDeckId.DECK_B, restoredB)
         if (restoredCurve != state.crossfaderCurve) onSetCrossfaderCurve(restoredCurve)
         if (savedAutomixOn != state.automixEnabled) onSetAutomixEnabled(savedAutomixOn)
+        hasRestoredSaveableState = true
+    }
+
+    LaunchedEffect(
+        hasRestoredSaveableState,
+        state.mode,
+        state.deckA.controlMode,
+        state.deckB.controlMode,
+        state.crossfaderCurve,
+        state.automixEnabled
+    ) {
+        if (hasRestoredSaveableState) {
+            savedHybridModeId = state.mode.id
+            savedDeckAModeId = state.deckA.controlMode.id
+            savedDeckBModeId = state.deckB.controlMode.id
+            savedCurveId = state.crossfaderCurve.id
+            savedAutomixOn = state.automixEnabled
+        }
     }
 
     val latestState by rememberUpdatedState(state)
@@ -253,6 +281,12 @@ fun SongMixerBetaScreen(
         { latestOnSetNeuralStemsEnabled(!latestState.neuralStemsEnabled) }
     }
     val latestOnSetPreferHqMdxModel by rememberUpdatedState(onSetPreferHqMdxModel)
+    val latestOnSetDeckBeatFxType by rememberUpdatedState(onSetDeckBeatFxType)
+    val latestOnSetDeckBeatFxWet by rememberUpdatedState(onSetDeckBeatFxWet)
+    val latestOnSetDeckBeatFxDivision by rememberUpdatedState(onSetDeckBeatFxDivision)
+    val latestOnSetDeckSlipMode by rememberUpdatedState(onSetDeckSlipMode)
+    val latestOnSetMasterStereoWidth by rememberUpdatedState(onSetMasterStereoWidth)
+    val latestOnSetMasterClubBoost by rememberUpdatedState(onSetMasterClubBoost)
     val handleTogglePreferHqMdx: () -> Unit = remember {
         {
             val next = !latestState.preferHqMdxModel
@@ -262,6 +296,69 @@ fun SongMixerBetaScreen(
             } else {
                 SongMixerBetaViewModel.activeInstance?.setPreferHqMdxModel(next)
             }
+        }
+    }
+    val handleSetDeckBeatFxType: (MixerDeckId, DeckBeatFxType) -> Unit = remember {
+        { deck, type ->
+            val cb = latestOnSetDeckBeatFxType
+            if (cb != null) cb(deck, type) else SongMixerBetaViewModel.activeInstance?.setDeckBeatFxType(deck, type)
+        }
+    }
+    val handleCycleDeckBeatFxDivision: (MixerDeckId) -> Unit = remember {
+        { deck ->
+            val current = if (deck == MixerDeckId.DECK_A) latestState.deckA.beatFxDivision else latestState.deckB.beatFxDivision
+            val next = when (current) {
+                BeatFxDivision.QUARTER -> BeatFxDivision.HALF
+                BeatFxDivision.HALF -> BeatFxDivision.THREE_QUARTER
+                BeatFxDivision.THREE_QUARTER -> BeatFxDivision.ONE_BEAT
+                BeatFxDivision.ONE_BEAT -> BeatFxDivision.QUARTER
+            }
+            val cb = latestOnSetDeckBeatFxDivision
+            if (cb != null) cb(deck, next) else SongMixerBetaViewModel.activeInstance?.setDeckBeatFxDivision(deck, next)
+        }
+    }
+    val handleCycleDeckBeatFxWet: (MixerDeckId) -> Unit = remember {
+        { deck ->
+            val current = if (deck == MixerDeckId.DECK_A) latestState.deckA.beatFxWet else latestState.deckB.beatFxWet
+            val next = when {
+                current < 0.45f -> 0.55f
+                current < 0.70f -> 0.80f
+                else -> 0.35f
+            }
+            val cb = latestOnSetDeckBeatFxWet
+            if (cb != null) cb(deck, next) else SongMixerBetaViewModel.activeInstance?.setDeckBeatFxWet(deck, next)
+        }
+    }
+    val handleToggleDeckSlipMode: (MixerDeckId) -> Unit = remember {
+        { deck ->
+            val current = if (deck == MixerDeckId.DECK_A) latestState.deckA.slipModeEnabled else latestState.deckB.slipModeEnabled
+            val cb = latestOnSetDeckSlipMode
+            if (cb != null) cb(deck, !current) else SongMixerBetaViewModel.activeInstance?.setDeckSlipMode(deck, !current)
+        }
+    }
+    val handleCycleMasterStereoWidth: () -> Unit = remember {
+        {
+            val cur = latestState.masterStereoWidth
+            val next = when {
+                cur < 0.95f -> 1.00f
+                cur < 1.15f -> 1.25f
+                cur < 1.35f -> 1.45f
+                else -> 0.85f
+            }
+            val cb = latestOnSetMasterStereoWidth
+            if (cb != null) cb(next) else SongMixerBetaViewModel.activeInstance?.setMasterStereoWidth(next)
+        }
+    }
+    val handleCycleMasterClubBoost: () -> Unit = remember {
+        {
+            val cur = latestState.masterClubBoost
+            val next = when {
+                cur < 0.25f -> 0.50f
+                cur < 0.70f -> 0.85f
+                else -> 0.0f
+            }
+            val cb = latestOnSetMasterClubBoost
+            if (cb != null) cb(next) else SongMixerBetaViewModel.activeInstance?.setMasterClubBoost(next)
         }
     }
     val handleOpenYouTubeOverlay: () -> Unit = remember {
@@ -304,7 +401,11 @@ fun SongMixerBetaScreen(
             onSyncBpm = { latestOnSyncDeckBpm(MixerDeckId.DECK_A) },
             onTriggerCue = { latestOnTriggerHotCue(MixerDeckId.DECK_A, it) },
             onClearCue = { latestOnClearHotCue(MixerDeckId.DECK_A, it) },
-            onToggleLoop = { latestOnToggleAutoLoop(MixerDeckId.DECK_A, it) }
+            onToggleLoop = { latestOnToggleAutoLoop(MixerDeckId.DECK_A, it) },
+            onSetBeatFxType = { handleSetDeckBeatFxType(MixerDeckId.DECK_A, it) },
+            onCycleBeatFxDivision = { handleCycleDeckBeatFxDivision(MixerDeckId.DECK_A) },
+            onCycleBeatFxWet = { handleCycleDeckBeatFxWet(MixerDeckId.DECK_A) },
+            onToggleSlipMode = { handleToggleDeckSlipMode(MixerDeckId.DECK_A) }
         )
     }
     val deckBActions = remember {
@@ -328,7 +429,11 @@ fun SongMixerBetaScreen(
             onSyncBpm = { latestOnSyncDeckBpm(MixerDeckId.DECK_B) },
             onTriggerCue = { latestOnTriggerHotCue(MixerDeckId.DECK_B, it) },
             onClearCue = { latestOnClearHotCue(MixerDeckId.DECK_B, it) },
-            onToggleLoop = { latestOnToggleAutoLoop(MixerDeckId.DECK_B, it) }
+            onToggleLoop = { latestOnToggleAutoLoop(MixerDeckId.DECK_B, it) },
+            onSetBeatFxType = { handleSetDeckBeatFxType(MixerDeckId.DECK_B, it) },
+            onCycleBeatFxDivision = { handleCycleDeckBeatFxDivision(MixerDeckId.DECK_B) },
+            onCycleBeatFxWet = { handleCycleDeckBeatFxWet(MixerDeckId.DECK_B) },
+            onToggleSlipMode = { handleToggleDeckSlipMode(MixerDeckId.DECK_B) }
         )
     }
 
@@ -430,6 +535,7 @@ fun SongMixerBetaScreen(
                             accentColor = deck1Accent,
                             discOnLeft = true,
                             compactStacked = false,
+                            harmonicKeyMatch = staticState.harmonicKeyMatch,
                             actions = deckAActions,
                             progressProvider = deckAProgressProvider,
                             peakLevelProvider = deckAPeakProvider,
@@ -450,6 +556,7 @@ fun SongMixerBetaScreen(
                             accentColor = deck2Accent,
                             discOnLeft = false,
                             compactStacked = false,
+                            harmonicKeyMatch = staticState.harmonicKeyMatch,
                             actions = deckBActions,
                             progressProvider = deckBProgressProvider,
                             peakLevelProvider = deckBPeakProvider,
@@ -473,6 +580,7 @@ fun SongMixerBetaScreen(
                             accentColor = deck1Accent,
                             discOnLeft = true,
                             compactStacked = true,
+                            harmonicKeyMatch = staticState.harmonicKeyMatch,
                             actions = deckAActions,
                             progressProvider = deckAProgressProvider,
                             peakLevelProvider = deckAPeakProvider,
@@ -486,6 +594,7 @@ fun SongMixerBetaScreen(
                             accentColor = deck2Accent,
                             discOnLeft = false,
                             compactStacked = true,
+                            harmonicKeyMatch = staticState.harmonicKeyMatch,
                             actions = deckBActions,
                             progressProvider = deckBProgressProvider,
                             peakLevelProvider = deckBPeakProvider,
@@ -503,7 +612,9 @@ fun SongMixerBetaScreen(
                     onSetCrossfader = onSetCrossfader,
                     onSetCurve = handleCurveChange,
                     onSetAutomixEnabled = handleAutomixChange,
-                    onTriggerMixNow = onTriggerMixNow
+                    onTriggerMixNow = onTriggerMixNow,
+                    onCycleMasterStereoWidth = handleCycleMasterStereoWidth,
+                    onCycleMasterClubBoost = handleCycleMasterClubBoost
                 )
             }
         }
@@ -797,7 +908,11 @@ private fun SlimConsoleTopStrip(
                         modifier = Modifier.size(12.dp)
                     )
                     Text(
-                        text = if (copilotAccessOn) "100T ON" else "100T AI",
+                        text = when {
+                            state.aiCopilot.isCloudAiControlling -> "CLOUD ON"
+                            copilotAccessOn -> "100T ON"
+                            else -> "100T AI"
+                        },
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 9.sp,
@@ -808,7 +923,7 @@ private fun SlimConsoleTopStrip(
                     )
                 }
             }
-            // Dedicated Autonomous 100T AI DJ toggle chip in top bar
+            // Dedicated Autonomous 100T / Cloud AI DJ toggle chip in top bar
             val aiDjOn = state.aiCopilot.aiDjAutonomousEnabled
             Surface(
                 color = if (aiDjOn) studioColors.bypassAmber.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceVariant,
@@ -825,7 +940,11 @@ private fun SlimConsoleTopStrip(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = if (aiDjOn) "AI DJ ON" else "AI DJ",
+                        text = when {
+                            aiDjOn && state.aiCopilot.isCloudAiControlling -> "CLOUD DJ"
+                            aiDjOn -> "AI DJ ON"
+                            else -> "AI DJ"
+                        },
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 9.sp,
@@ -944,7 +1063,11 @@ private class DeckConsoleActions(
     val onSyncBpm: () -> Unit,
     val onTriggerCue: (Int) -> Unit,
     val onClearCue: (Int) -> Unit,
-    val onToggleLoop: (Int) -> Unit
+    val onToggleLoop: (Int) -> Unit,
+    val onSetBeatFxType: (DeckBeatFxType) -> Unit,
+    val onCycleBeatFxDivision: () -> Unit,
+    val onCycleBeatFxWet: () -> Unit,
+    val onToggleSlipMode: () -> Unit
 )
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -954,6 +1077,7 @@ private fun DeckHalfConsole(
     accentColor: Color,
     discOnLeft: Boolean,
     compactStacked: Boolean,
+    harmonicKeyMatch: Boolean,
     actions: DeckConsoleActions,
     progressProvider: () -> Float,
     peakLevelProvider: () -> Float,
@@ -995,6 +1119,27 @@ private fun DeckHalfConsole(
                         color = accentColor,
                         modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                     )
+                }
+
+                if (deck.isLoaded && deck.detectedCamelotKey.isNotBlank()) {
+                    val keyAccent = if (harmonicKeyMatch) studioColors.liveEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                    Surface(
+                        color = if (harmonicKeyMatch) studioColors.liveEmerald.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(5.dp),
+                        border = BorderStroke(0.5.dp, if (harmonicKeyMatch) studioColors.liveEmerald else studioColors.cardBorder),
+                        modifier = Modifier.testTag("${tagPrefix}_camelot_key_badge")
+                    ) {
+                        Text(
+                            text = deck.detectedCamelotKey,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 9.sp
+                            ),
+                            color = keyAccent,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                        )
+                    }
                 }
 
                 Text(
@@ -1060,6 +1205,33 @@ private fun DeckHalfConsole(
                             contentDescription = stringResource(R.string.cd_mixer_play_pause, deck.deckId.label),
                             tint = if (deck.isPlaying) MaterialTheme.colorScheme.onPrimary else accentColor,
                             modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                // CDJ Slip Mode toggle chip (ghost timeline tracking during loops & Beat Repeat)
+                Surface(
+                    color = if (deck.slipModeEnabled) studioColors.bypassAmber.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(0.5.dp, if (deck.slipModeEnabled) studioColors.bypassAmber else studioColors.cardBorder),
+                    modifier = Modifier
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = deck.isLoaded) { actions.onToggleSlipMode() }
+                        .testTag("${tagPrefix}_slip_toggle")
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 5.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "SLIP",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = if (deck.slipModeEnabled) studioColors.bypassAmber else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -1394,6 +1566,103 @@ private fun DeckHalfConsole(
                             }
                         }
                     }
+
+                    // Row F: Pro DJ BPM-Synced Beat FX Unit (ECHO / ROLL / VERB / FLNG + Beat Div & Wet)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val fxChoices = listOf(
+                            DeckBeatFxType.DUB_ECHO,
+                            DeckBeatFxType.BEAT_REPEAT,
+                            DeckBeatFxType.HALL_REVERB,
+                            DeckBeatFxType.JET_FLANGER
+                        )
+                        for (fx in fxChoices) {
+                            val selected = deck.beatFxType == fx
+                            Surface(
+                                color = if (selected) studioColors.betaViolet.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(5.dp),
+                                border = BorderStroke(0.6.dp, if (selected) studioColors.betaViolet else studioColors.cardBorder),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(21.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .clickable(enabled = deck.isLoaded) {
+                                        actions.onSetBeatFxType(if (selected) DeckBeatFxType.OFF else fx)
+                                    }
+                                    .testTag("${tagPrefix}_beat_fx_${fx.id}")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = fx.shortLabel,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 8.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                        ),
+                                        color = if (selected) studioColors.betaViolet else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                        if (deck.beatFxType != DeckBeatFxType.OFF) {
+                            Surface(
+                                color = studioColors.bypassAmber.copy(alpha = 0.18f),
+                                shape = RoundedCornerShape(5.dp),
+                                border = BorderStroke(0.6.dp, studioColors.bypassAmber),
+                                modifier = Modifier
+                                    .height(21.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .clickable { actions.onCycleBeatFxDivision() }
+                                    .testTag("${tagPrefix}_beat_fx_division")
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = deck.beatFxDivision.label,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = studioColors.bypassAmber,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            Surface(
+                                color = accentColor.copy(alpha = 0.18f),
+                                shape = RoundedCornerShape(5.dp),
+                                border = BorderStroke(0.6.dp, accentColor),
+                                modifier = Modifier
+                                    .height(21.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .clickable { actions.onCycleBeatFxWet() }
+                                    .testTag("${tagPrefix}_beat_fx_wet")
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "${(deck.beatFxWet * 100f).toInt()}%",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = accentColor,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if (!discOnLeft) {
@@ -1643,7 +1912,9 @@ private fun BottomMasterCrossfaderBar(
     onSetCrossfader: (Float) -> Unit,
     onSetCurve: (CrossfaderCurve) -> Unit,
     onSetAutomixEnabled: (Boolean) -> Unit,
-    onTriggerMixNow: () -> Unit
+    onTriggerMixNow: () -> Unit,
+    onCycleMasterStereoWidth: () -> Unit,
+    onCycleMasterClubBoost: () -> Unit
 ) {
     val studioColors = LocalStudioColors.current
     val deck1Accent = MaterialTheme.colorScheme.primary
@@ -1708,7 +1979,7 @@ private fun BottomMasterCrossfaderBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
                         CrossfaderCurve.entries.forEach { curve ->
                             val selected = state.crossfaderCurve == curve
                             CompactModePill(
@@ -1721,6 +1992,26 @@ private fun BottomMasterCrossfaderBar(
                                     .testTag("crossfader_curve_${curve.id}")
                             )
                         }
+                        val wideActive = abs(state.masterStereoWidth - 1.0f) > 0.04f
+                        CompactModePill(
+                            label = if (wideActive) String.format(Locale.US, "W%.1f", state.masterStereoWidth) else "WIDE",
+                            selected = wideActive,
+                            accent = studioColors.liveEmerald,
+                            onClick = onCycleMasterStereoWidth,
+                            modifier = Modifier
+                                .height(26.dp)
+                                .testTag("master_stereo_width_toggle")
+                        )
+                        val maxActive = state.masterClubBoost > 0.05f
+                        CompactModePill(
+                            label = if (maxActive) "M${(state.masterClubBoost * 100f).toInt()}" else "MAX",
+                            selected = maxActive,
+                            accent = studioColors.bypassAmber,
+                            onClick = onCycleMasterClubBoost,
+                            modifier = Modifier
+                                .height(26.dp)
+                                .testTag("master_club_boost_toggle")
+                        )
                     }
 
                     Row(
@@ -1778,8 +2069,11 @@ private fun BottomMasterCrossfaderBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Left: Crossfader Curve Selector (Smooth / Cut / Bass-Swap)
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                // Left: Crossfader Curve Selector + Pro Master Bus (WIDE / MAX / KEY MATCH)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     CrossfaderCurve.entries.forEach { curve ->
                         val selected = state.crossfaderCurve == curve
                         CompactModePill(
@@ -1791,6 +2085,52 @@ private fun BottomMasterCrossfaderBar(
                                 .height(28.dp)
                                 .testTag("crossfader_curve_${curve.id}")
                         )
+                    }
+                    val wideActive = abs(state.masterStereoWidth - 1.0f) > 0.04f
+                    CompactModePill(
+                        label = if (wideActive) String.format(Locale.US, "W %.2fx", state.masterStereoWidth) else "WIDE",
+                        selected = wideActive,
+                        accent = studioColors.liveEmerald,
+                        onClick = onCycleMasterStereoWidth,
+                        modifier = Modifier
+                            .height(28.dp)
+                            .testTag("master_stereo_width_toggle")
+                    )
+                    val maxActive = state.masterClubBoost > 0.05f
+                    CompactModePill(
+                        label = if (maxActive) "MAX ${(state.masterClubBoost * 100f).toInt()}%" else "MAX",
+                        selected = maxActive,
+                        accent = studioColors.bypassAmber,
+                        onClick = onCycleMasterClubBoost,
+                        modifier = Modifier
+                            .height(28.dp)
+                            .testTag("master_club_boost_toggle")
+                    )
+                    if (state.harmonicKeyMatch) {
+                        Surface(
+                            color = studioColors.liveEmerald.copy(alpha = 0.18f),
+                            shape = RoundedCornerShape(5.dp),
+                            border = BorderStroke(0.5.dp, studioColors.liveEmerald),
+                            modifier = Modifier
+                                .height(28.dp)
+                                .testTag("harmonic_key_match_badge")
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "KEY MATCH",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 8.sp,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = studioColors.liveEmerald,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     }
                 }
 

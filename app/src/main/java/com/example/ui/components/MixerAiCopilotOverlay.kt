@@ -177,10 +177,13 @@ fun MixerAiCopilotOverlay(
     val dragModifier = Modifier.pointerInput(Unit) {
         detectDragGestures { change, dragAmount ->
             change.consume()
+            if (!dragAmount.x.isFinite() || !dragAmount.y.isFinite()) return@detectDragGestures
             val maxX = (latestContainerSize.width - latestOverlaySize.width).coerceAtLeast(0).toFloat()
             val maxY = (latestContainerSize.height - latestOverlaySize.height).coerceAtLeast(0).toFloat()
-            offsetX = (offsetX + dragAmount.x).coerceIn(0f, maxX)
-            offsetY = (offsetY + dragAmount.y).coerceIn(0f, maxY)
+            val curX = if (offsetX.isFinite()) offsetX else 0f
+            val curY = if (offsetY.isFinite()) offsetY else 0f
+            offsetX = (curX + dragAmount.x).coerceIn(0f, maxX)
+            offsetY = (curY + dragAmount.y).coerceIn(0f, maxY)
         }
     }
 
@@ -203,7 +206,12 @@ fun MixerAiCopilotOverlay(
                 border = BorderStroke(1.dp, pillAccent),
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                    .offset {
+                        IntOffset(
+                            if (offsetX.isFinite()) offsetX.roundToInt() else 0,
+                            if (offsetY.isFinite()) offsetY.roundToInt() else 0
+                        )
+                    }
                     .onSizeChanged { overlaySize = it }
                     .then(dragModifier)
                     .clip(RoundedCornerShape(10.dp))
@@ -228,7 +236,11 @@ fun MixerAiCopilotOverlay(
                             )
                     )
                     Text(
-                        text = if (copilotState.aiDjAutonomousEnabled) "AI DJ • 100T" else "AI Remix • 100T",
+                        text = if (copilotState.isCloudAiControlling) {
+                            if (copilotState.aiDjAutonomousEnabled) "Cloud AI • DJ" else "Cloud AI • Mix"
+                        } else {
+                            if (copilotState.aiDjAutonomousEnabled) "AI DJ • 100T" else "AI Remix • 100T"
+                        },
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.sp,
@@ -269,7 +281,12 @@ fun MixerAiCopilotOverlay(
             ),
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                .offset {
+                    IntOffset(
+                        if (offsetX.isFinite()) offsetX.roundToInt() else 0,
+                        if (offsetY.isFinite()) offsetY.roundToInt() else 0
+                    )
+                }
                 .onSizeChanged { overlaySize = it }
                 .widthIn(min = 264.dp, max = expandedWidth)
                 .heightIn(max = maxBoxHeight)
@@ -294,13 +311,13 @@ fun MixerAiCopilotOverlay(
                     )
 
                     Text(
-                        text = "AI 100T",
+                        text = if (copilotState.isCloudAiControlling) "Cloud AI" else "AI 100T",
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold
                         ),
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = if (copilotState.isCloudAiControlling) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
@@ -480,6 +497,37 @@ fun MixerAiCopilotOverlay(
                 }
 
                 HorizontalDivider(thickness = 1.dp, color = studioColors.cardBorder)
+
+                if (copilotState.isCloudAiControlling) {
+                    val activeModel = copilotState.byokModelName.ifBlank { copilotState.byokProviderLabel }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.10f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                            .testTag("ai_copilot_cloud_control_banner"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary)
+                        )
+                        Text(
+                            text = "Cloud AI Full Access • $activeModel",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
 
                 // 2. Live 1-Line "AI Thinking" & Audio Ears Strip (visible when AI DJ is ON or active clash)
                 val ears = copilotState.earsTelemetry

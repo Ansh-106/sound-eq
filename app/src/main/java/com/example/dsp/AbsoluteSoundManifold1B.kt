@@ -795,9 +795,11 @@ class AbsoluteSoundManifold1B(
     }
 
     private fun buildUnifiedBankStreaming(file: File) {
+        val tmpFile = File(file.parentFile, "${file.name}.tmp")
         val rowBuf = ByteArray(RECORD_BYTES)
         val keyBuf = ByteArray(CENTROID_KEY_BYTES)
-        BufferedOutputStream(FileOutputStream(file), 16 * 1024).use { out ->
+        try {
+            BufferedOutputStream(FileOutputStream(tmpFile), 16 * 1024).use { out ->
             // 32-byte header ("AS1B", version=1, centroids=128, bases=256, subStates=30518, recBytes=48)
             val hdr = ByteArray(HEADER_BYTES)
             hdr[0] = 'A'.code.toByte(); hdr[1] = 'S'.code.toByte()
@@ -959,6 +961,19 @@ class AbsoluteSoundManifold1B(
 
                     out.write(rowBuf)
                 }
+            }
+            out.flush()
+        }
+            if (!tmpFile.renameTo(file)) {
+                if (file.exists()) file.delete()
+                if (!tmpFile.renameTo(file)) {
+                    tmpFile.copyTo(file, overwrite = true)
+                    tmpFile.delete()
+                }
+            }
+        } finally {
+            if (tmpFile.exists()) {
+                runCatching { tmpFile.delete() }
             }
         }
     }

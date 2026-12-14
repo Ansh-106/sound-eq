@@ -442,7 +442,7 @@ class StudioStorageRepository(private val rootDir: File) {
             put("soundSeparationEnabled", settings.soundSeparationEnabled)
             put("soundSeparationMode", settings.soundSeparationMode.id)
             put("userOverrodeSoundSeparationMode", settings.userOverrodeSoundSeparationMode)
-            put("soundSeparationStrength", settings.soundSeparationStrength.coerceIn(0.50f, 1.35f).toDouble())
+            put("soundSeparationStrength", safeJsonDouble(settings.soundSeparationStrength, 0.50f, 1.35f, 1.0f))
             put("userOverrodeSoundSeparationStrength", settings.userOverrodeSoundSeparationStrength)
             put("aiAutoEqEnabled", settings.aiAutoEqEnabled)
             put("autoTuneEnabled", settings.autoTuneEnabled)
@@ -480,8 +480,8 @@ class StudioStorageRepository(private val rootDir: File) {
             put("hiddenBuiltInPresetIds", JSONArray(settings.hiddenBuiltInPresetIds.take(100)))
             put("master360OrbitEnabled", settings.master360OrbitEnabled)
             put("masterOrbitMode", settings.masterOrbitMode.id)
-            put("masterOrbitSpeed", settings.masterOrbitSpeed.coerceIn(0.15f, 1.50f).toDouble())
-            put("masterOrbitRadius", settings.masterOrbitRadius.coerceIn(0.08f, 0.34f).toDouble())
+            put("masterOrbitSpeed", safeJsonDouble(settings.masterOrbitSpeed, 0.15f, 1.50f, 0.55f))
+            put("masterOrbitRadius", safeJsonDouble(settings.masterOrbitRadius, 0.08f, 0.34f, 0.24f))
             put("loudnessMatchedBypass", settings.loudnessMatchedBypass)
             put("showRtaOverlay", settings.showRtaOverlay)
             put("perAppAutoProfilesEnabled", settings.perAppAutoProfilesEnabled)
@@ -547,7 +547,7 @@ class StudioStorageRepository(private val rootDir: File) {
                     put("title", p.title.take(40))
                     put("subtitle", p.subtitle.take(80))
                     put("bands", floatListToJsonArray(p.bands))
-                    put("preampDb", p.preampDb.coerceIn(-2.0f, 0.0f).toDouble())
+                    put("preampDb", safeJsonDouble(p.preampDb, -2.0f, 0.0f, -1.0f))
                     put("bassBoost", p.bassBoost)
                     put("vocalClarity", p.vocalClarity)
                     put("trebleAir", p.trebleAir)
@@ -555,11 +555,11 @@ class StudioStorageRepository(private val rootDir: File) {
                     put("masterDsp", p.masterDsp.id)
                     put("betaDsp", p.betaDsp.id)
                     p.spatialMode?.let { put("spatialMode", it.id) }
-                    p.spatialWidth?.let { put("spatialWidth", it.coerceIn(0.5f, 2.0f).toDouble()) }
-                    p.spatialDepth?.let { put("spatialDepth", it.coerceIn(0f, 1f).toDouble()) }
-                    p.spatialRoomSize?.let { put("spatialRoomSize", it.coerceIn(0f, 1f).toDouble()) }
-                    p.msImagerWidth?.let { put("msImagerWidth", it.coerceIn(0.5f, 2.0f).toDouble()) }
-                    p.stereoVocalCenterFocus?.let { put("stereoVocalCenterFocus", it.coerceIn(0f, 1f).toDouble()) }
+                    p.spatialWidth?.let { put("spatialWidth", safeJsonDouble(it, 0.5f, 2.0f, 1.18f)) }
+                    p.spatialDepth?.let { put("spatialDepth", safeJsonDouble(it, 0f, 1f, 0.45f)) }
+                    p.spatialRoomSize?.let { put("spatialRoomSize", safeJsonDouble(it, 0f, 1f, 0.24f)) }
+                    p.msImagerWidth?.let { put("msImagerWidth", safeJsonDouble(it, 0.5f, 2.0f, 1.12f)) }
+                    p.stereoVocalCenterFocus?.let { put("stereoVocalCenterFocus", safeJsonDouble(it, 0f, 1f, 0.68f)) }
                     p.stereoLayoutName?.let { put("stereoLayoutName", it.take(64)) }
                     p.eqMode?.let { put("eqMode", it.id) }
                     p.bands15?.let { put("bands15", floatListToJsonArraySized(it, 15)) }
@@ -667,28 +667,28 @@ class StudioStorageRepository(private val rootDir: File) {
             JSONObject().apply {
                 put("updatedAt", nowMs)
                 put("bands", floatListToJsonArray(profile.bands))
-                put("preampDb", profile.preampDb.coerceIn(-2.0f, 0.0f).toDouble())
+                put("preampDb", safeJsonDouble(profile.preampDb, -2.0f, 0.0f, -1.0f))
                 put("masterDsp", profile.masterDsp.id)
                 put("betaDsp", profile.betaDsp.id)
                 put("dspSource", profile.dspSource.id)
                 put("label", profile.label.take(64))
                 profile.matchedPresetTitle?.let { put("matchedPresetTitle", it.take(48)) }
                 put("stereoLayoutName", profile.stereoLayoutName.take(64))
-                put("stereoVocalCenterFocus", profile.stereoVocalCenterFocus.coerceIn(0f, 1f).toDouble())
+                put("stereoVocalCenterFocus", safeJsonDouble(profile.stereoVocalCenterFocus, 0f, 1f, 0.68f))
                 put("spatialMode", profile.spatialMode.id)
-                put("spatialWidth", profile.spatialWidth.coerceIn(0.5f, 2.0f).toDouble())
-                put("spatialDepth", profile.spatialDepth.coerceIn(0f, 1f).toDouble())
-                put("spatialRoomSize", profile.spatialRoomSize.coerceIn(0f, 1f).toDouble())
-                put("msImagerWidth", profile.msImagerWidth.coerceIn(0.6f, 1.5f).toDouble())
-                put("spatialDeHarshAmount", profile.spatialDeHarshAmount.coerceIn(0f, 1f).toDouble())
+                put("spatialWidth", safeJsonDouble(profile.spatialWidth, 0.5f, 2.0f, 1.20f))
+                put("spatialDepth", safeJsonDouble(profile.spatialDepth, 0f, 1f, 0.45f))
+                put("spatialRoomSize", safeJsonDouble(profile.spatialRoomSize, 0f, 1f, 0.24f))
+                put("msImagerWidth", safeJsonDouble(profile.msImagerWidth, 0.6f, 1.5f, 1.00f))
+                put("spatialDeHarshAmount", safeJsonDouble(profile.spatialDeHarshAmount, 0f, 1f, 0.60f))
                 put("subExciterEnabled", profile.subExciterEnabled)
-                put("subExciterAmount", profile.subExciterAmount.coerceIn(0f, 1f).toDouble())
+                put("subExciterAmount", safeJsonDouble(profile.subExciterAmount, 0f, 1f, 0.50f))
                 put("multibandGlueEnabled", profile.multibandGlueEnabled)
-                put("multibandGlueAmount", profile.multibandGlueAmount.coerceIn(0f, 1f).toDouble())
-                put("transientPunchAmount", profile.transientPunchAmount.coerceIn(0f, 1f).toDouble())
+                put("multibandGlueAmount", safeJsonDouble(profile.multibandGlueAmount, 0f, 1f, 0.45f))
+                put("transientPunchAmount", safeJsonDouble(profile.transientPunchAmount, 0f, 1f, 0.50f))
                 put("truePeakLimiterEnabled", profile.truePeakLimiterEnabled)
-                put("limiterCeilingDb", profile.limiterCeilingDb.coerceIn(-2.0f, -0.1f).toDouble())
-                put("lrBalance", profile.lrBalance.coerceIn(-0.06f, 0.06f).toDouble())
+                put("limiterCeilingDb", safeJsonDouble(profile.limiterCeilingDb, -2.0f, -0.1f, -0.5f))
+                put("lrBalance", safeJsonDouble(profile.lrBalance, -0.06f, 0.06f, 0.0f))
                 profile.bassBoost?.let { put("bassBoost", it) }
                 profile.vocalClarity?.let { put("vocalClarity", it) }
                 profile.trebleAir?.let { put("trebleAir", it) }
@@ -697,10 +697,10 @@ class StudioStorageRepository(private val rootDir: File) {
                 profile.speakerPositions?.let { put("speakerPositions", serializeSpeakerPositions(it)) }
                 profile.speakerNodeGains?.let { put("speakerNodeGains", serializeSpeakerNodeGains(it)) }
                 profile.speakerNodePercentages?.let { put("speakerNodePercentages", serializeSpeakerNodePercentages(it)) }
-                put("microHaasDelayMs", profile.microHaasDelayMs.coerceIn(0.35f, 1.15f).toDouble())
+                put("microHaasDelayMs", safeJsonDouble(profile.microHaasDelayMs, 0.35f, 1.15f, 0.68f))
                 profile.phoneManifold5MPresetId?.let { put("phoneManifold5MPresetId", it) }
-                put("recommendedOrbitSpeed", profile.recommendedOrbitSpeed.coerceIn(0.15f, 1.50f).toDouble())
-                put("recommendedOrbitRadius", profile.recommendedOrbitRadius.coerceIn(0.08f, 0.34f).toDouble())
+                put("recommendedOrbitSpeed", safeJsonDouble(profile.recommendedOrbitSpeed, 0.15f, 1.50f, 0.55f))
+                put("recommendedOrbitRadius", safeJsonDouble(profile.recommendedOrbitRadius, 0.08f, 0.34f, 0.24f))
                 profile.peqBands?.takeIf { it.isNotEmpty() }?.let { put("peqBands", serializePeqBands(it)) }
                 profile.soundSeparationMode?.let { put("soundSeparationMode", it.id) }
                 profile.soundSeparationStrength?.let {
@@ -716,37 +716,37 @@ class StudioStorageRepository(private val rootDir: File) {
     private fun deviceProfileToJson(p: DeviceProfile): JSONObject = JSONObject().apply {
         put("profileName", p.profileName.take(64))
         put("bands", floatListToJsonArray(p.bands))
-        put("preampDb", p.preampDb.coerceIn(-2.0f, 0.0f).toDouble())
+        put("preampDb", safeJsonDouble(p.preampDb, -2.0f, 0.0f, -1.0f))
         put("bassBoost", p.bassBoost)
         put("vocalClarity", p.vocalClarity)
         put("trebleAir", p.trebleAir)
         put("speakerProtection", p.speakerProtection)
         put("spatializerEnabled", p.spatializerEnabled)
-        put("spatialWidth", p.spatialWidth.coerceIn(0.5f, 2.0f).toDouble())
-        put("spatialDepth", p.spatialDepth.coerceIn(0f, 1f).toDouble())
-        put("spatialRoomSize", p.spatialRoomSize.coerceIn(0f, 1f).toDouble())
+        put("spatialWidth", safeJsonDouble(p.spatialWidth, 0.5f, 2.0f, 1.18f))
+        put("spatialDepth", safeJsonDouble(p.spatialDepth, 0f, 1f, 0.45f))
+        put("spatialRoomSize", safeJsonDouble(p.spatialRoomSize, 0f, 1f, 0.24f))
         put("spatialMode", p.spatialMode.id)
         put("stereoLayoutName", p.stereoLayoutName.take(64))
-        put("stereoVocalCenterFocus", p.stereoVocalCenterFocus.coerceIn(0f, 1f).toDouble())
+        put("stereoVocalCenterFocus", safeJsonDouble(p.stereoVocalCenterFocus, 0f, 1f, 0.68f))
         put("subMonoCutoffHz", p.subMonoCutoffHz.coerceIn(120, 150))
-        put("spatialDeHarshAmount", p.spatialDeHarshAmount.coerceIn(0f, 1f).toDouble())
+        put("spatialDeHarshAmount", safeJsonDouble(p.spatialDeHarshAmount, 0f, 1f, 0.60f))
         put("masterDsp", p.masterDsp.id)
         put("betaDsp", p.betaDsp.id)
         put("msImagerEnabled", p.msImagerEnabled)
-        put("msImagerWidth", p.msImagerWidth.coerceIn(0.6f, 1.5f).toDouble())
+        put("msImagerWidth", safeJsonDouble(p.msImagerWidth, 0.6f, 1.5f, 1.00f))
         put("subExciterEnabled", p.subExciterEnabled)
-        put("subExciterAmount", p.subExciterAmount.coerceIn(0f, 1f).toDouble())
+        put("subExciterAmount", safeJsonDouble(p.subExciterAmount, 0f, 1f, 0.50f))
         put("multibandGlueEnabled", p.multibandGlueEnabled)
-        put("multibandGlueAmount", p.multibandGlueAmount.coerceIn(0f, 1f).toDouble())
-        put("transientPunchAmount", p.transientPunchAmount.coerceIn(0f, 1f).toDouble())
+        put("multibandGlueAmount", safeJsonDouble(p.multibandGlueAmount, 0f, 1f, 0.45f))
+        put("transientPunchAmount", safeJsonDouble(p.transientPunchAmount, 0f, 1f, 0.50f))
         put("truePeakLimiterEnabled", p.truePeakLimiterEnabled)
-        put("limiterCeilingDb", p.limiterCeilingDb.coerceIn(-2.0f, -0.1f).toDouble())
-        put("lrBalance", p.lrBalance.coerceIn(-1f, 1f).toDouble())
+        put("limiterCeilingDb", safeJsonDouble(p.limiterCeilingDb, -2.0f, -0.1f, -0.5f))
+        put("lrBalance", safeJsonDouble(p.lrBalance, -1f, 1f, 0f))
         put("customRoute", JSONArray(p.customRoute.take(16)))
         put("speakerPositions", serializeSpeakerPositions(p.speakerPositions))
         put("speakerNodeGains", serializeSpeakerNodeGains(p.speakerNodeGains))
         put("speakerNodePercentages", serializeSpeakerNodePercentages(p.speakerNodePercentages))
-        put("microHaasDelayMs", p.microHaasDelayMs.coerceIn(0.35f, 1.15f).toDouble())
+        put("microHaasDelayMs", safeJsonDouble(p.microHaasDelayMs, 0.35f, 1.15f, 0.68f))
         p.phoneManifold5MPresetId?.let { put("phoneManifold5MPresetId", it) }
         put("eqMode", p.eqMode.id)
         put("bands15", floatListToJsonArraySized(p.bands15, 15))
@@ -754,7 +754,7 @@ class StudioStorageRepository(private val rootDir: File) {
         put("soundSeparationEnabled", p.soundSeparationEnabled)
         put("soundSeparationMode", p.soundSeparationMode.id)
         put("resolvedAutoSeparationMode", p.resolvedAutoSeparationMode.id)
-        put("soundSeparationStrength", p.soundSeparationStrength.coerceIn(0.50f, 1.35f).toDouble())
+        put("soundSeparationStrength", safeJsonDouble(p.soundSeparationStrength, 0.50f, 1.35f, 1.0f))
     }
 
     private fun jsonToDeviceProfile(o: JSONObject, fallback: DeviceProfile): DeviceProfile {
@@ -839,8 +839,8 @@ class StudioStorageRepository(private val rootDir: File) {
             put(
                 node.key,
                 JSONArray().apply {
-                    put(coord.x.coerceIn(0.08f, 0.92f).toDouble())
-                    put(coord.y.coerceIn(0.08f, 0.92f).toDouble())
+                    put(safeJsonDouble(coord.x, 0.08f, 0.92f, 0.50f))
+                    put(safeJsonDouble(coord.y, 0.08f, 0.92f, 0.50f))
                 }
             )
         }
@@ -898,6 +898,9 @@ class StudioStorageRepository(private val rootDir: File) {
 
     private fun safeFloat(v: Double, fallback: Float): Float =
         if (v.isFinite()) v.toFloat() else fallback
+
+    private fun safeJsonDouble(v: Float, minV: Float, maxV: Float, fallback: Float): Double =
+        (if (v.isFinite()) v else fallback).coerceIn(minV, maxV).toDouble()
 
     private fun floatListToJsonArray(list: List<Float>): JSONArray = JSONArray().apply {
         for (i in 0 until 10) {
@@ -1253,8 +1256,13 @@ class StudioStorageRepository(private val rootDir: File) {
     private fun writeAtomically(file: File, content: String, ownerOnlyPermissions: Boolean = false) {
         val bytes = content.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_JSON_BYTES) return
+        val tmp = safeChild("${file.name}.tmp")
         runCatching {
-            val tmp = safeChild("${file.name}.tmp")
+            if (ownerOnlyPermissions) {
+                if (tmp.exists()) tmp.delete()
+                tmp.createNewFile()
+                applyOwnerOnlyPermissions(tmp)
+            }
             tmp.writeBytes(bytes)
             if (ownerOnlyPermissions) {
                 applyOwnerOnlyPermissions(tmp)
@@ -1266,6 +1274,9 @@ class StudioStorageRepository(private val rootDir: File) {
             if (ownerOnlyPermissions) {
                 applyOwnerOnlyPermissions(file)
             }
+        }
+        runCatching {
+            if (tmp.exists()) tmp.delete()
         }
     }
 

@@ -369,37 +369,42 @@ fun InteractiveSpeakerMapCanvas(
                         localPositions[hitKey] ?: SpeakerCoordinate(0.5f, 0.5f)
                     }
 
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) {
-                            change.consume()
-                            if (isDragging) {
-                                draggingNodeKey = null
-                                latestOnCommit(hitKey, lastCoord.x, lastCoord.y)
-                            } else {
-                                latestOnToggle(hitKey)
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                if (isDragging) {
+                                    draggingNodeKey = null
+                                    latestOnCommit(hitKey, lastCoord.x, lastCoord.y)
+                                } else {
+                                    latestOnToggle(hitKey)
+                                }
+                                break
                             }
-                            break
-                        }
 
-                        val deltaFromStart = change.position - startPos
-                        if (!isDragging && hypot(deltaFromStart.x, deltaFromStart.y) > slop) {
-                            isDragging = true
-                            draggingNodeKey = hitKey
-                        }
+                            val deltaFromStart = change.position - startPos
+                            if (!isDragging && hypot(deltaFromStart.x, deltaFromStart.y) > slop) {
+                                isDragging = true
+                                draggingNodeKey = hitKey
+                            }
 
-                        if (isDragging) {
-                            change.consume()
-                            val w = canvasSize.width.toFloat().coerceAtLeast(1f)
-                            val h = canvasSize.height.toFloat().coerceAtLeast(1f)
-                            val nx = (change.position.x / w).coerceIn(0.08f, 0.92f)
-                            val ny = (change.position.y / h).coerceIn(0.08f, 0.92f)
-                            lastCoord = SpeakerCoordinate(nx, ny)
-                            localPositions[hitKey] = lastCoord
+                            if (isDragging) {
+                                change.consume()
+                                val w = canvasSize.width.toFloat().coerceAtLeast(1f)
+                                val h = canvasSize.height.toFloat().coerceAtLeast(1f)
+                                val nx = (change.position.x / w).coerceIn(0.08f, 0.92f)
+                                val ny = (change.position.y / h).coerceIn(0.08f, 0.92f)
+                                lastCoord = SpeakerCoordinate(nx, ny)
+                                localPositions[hitKey] = lastCoord
+                            }
+                        }
+                    } finally {
+                        if (draggingNodeKey == hitKey) {
+                            draggingNodeKey = null
                         }
                     }
-                    draggingNodeKey = null
                 }
             }
     ) {

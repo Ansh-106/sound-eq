@@ -66,10 +66,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -145,7 +146,7 @@ fun YouTubeSearchModalOverlay(
 
     // Live binding fallback to SongMixerBetaViewModel when caller doesn't pass explicit playlist params
     val activeVm = SongMixerBetaViewModel.activeInstance
-    val liveVmState = activeVm?.state?.collectAsState()?.value
+    val liveVmState = activeVm?.state?.collectAsStateWithLifecycle()?.value
     val effectiveExpandedPlaylistId = expandedPlaylistId ?: liveVmState?.expandedPlaylistId
     val effectiveExpandedTracks = if (expandedPlaylistTracks.isNotEmpty()) {
         expandedPlaylistTracks
@@ -161,18 +162,29 @@ fun YouTubeSearchModalOverlay(
         activeVm?.togglePlaylistExpand(item)
     }
 
+    val latestOnOverlayOpened by rememberUpdatedState(onOverlayOpened)
+    val latestOnOverlayClosed by rememberUpdatedState(onOverlayClosed)
+    val closeNotifiedRef = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val notifyClosedOnce: () -> Unit = remember {
+        {
+            if (closeNotifiedRef.compareAndSet(false, true)) {
+                latestOnOverlayClosed()
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
-        onOverlayOpened()
+        latestOnOverlayOpened()
     }
     DisposableEffect(Unit) {
         onDispose {
-            onOverlayClosed()
+            notifyClosedOnce()
         }
     }
 
     Dialog(
         onDismissRequest = {
-            onOverlayClosed()
+            notifyClosedOnce()
             onDismiss()
         },
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -238,7 +250,7 @@ fun YouTubeSearchModalOverlay(
                     }
                     IconButton(
                         onClick = {
-                            onOverlayClosed()
+                            notifyClosedOnce()
                             onDismiss()
                         },
                         modifier = Modifier.testTag("youtube_search_close_button")

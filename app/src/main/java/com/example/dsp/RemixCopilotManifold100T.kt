@@ -1,6 +1,9 @@
 package com.example.dsp
 
 import com.example.model.AiDjStyle
+import com.example.model.BeatFxDivision
+import com.example.model.CrossfaderCurve
+import com.example.model.DeckBeatFxType
 import com.example.model.DeckUiState
 import com.example.model.MixerAudioEarsTelemetry
 import com.example.model.MixerDeckId
@@ -107,28 +110,33 @@ class RemixCopilotManifold100T(
         fun saveToDisk(): Boolean {
             return runCatching {
                 weightsFile.parentFile?.mkdirs()
+                val safeScore = if (lastQualityScore.isFinite()) lastQualityScore.coerceIn(0f, 1f) else 0f
                 val json = JSONObject().apply {
                     put("version", 1)
-                    put("bassCarveWeight", bassCarveWeight.toDouble())
-                    put("vocalDuckWeight", vocalDuckWeight.toDouble())
-                    put("midPocketWeight", midPocketWeight.toDouble())
-                    put("hpfDepthWeight", hpfDepthWeight.toDouble())
-                    put("lpfWarmthWeight", lpfWarmthWeight.toDouble())
-                    put("crossfadeSmoothWeight", crossfadeSmoothWeight.toDouble())
-                    put("trainingEpisodes", trainingEpisodes)
-                    put("lastQualityScore", lastQualityScore.toDouble())
+                    put("bassCarveWeight", clampWeight(bassCarveWeight).toDouble())
+                    put("vocalDuckWeight", clampWeight(vocalDuckWeight).toDouble())
+                    put("midPocketWeight", clampWeight(midPocketWeight).toDouble())
+                    put("hpfDepthWeight", clampWeight(hpfDepthWeight).toDouble())
+                    put("lpfWarmthWeight", clampWeight(lpfWarmthWeight).toDouble())
+                    put("crossfadeSmoothWeight", clampWeight(crossfadeSmoothWeight).toDouble())
+                    put("trainingEpisodes", trainingEpisodes.coerceIn(0, 1_000_000))
+                    put("lastQualityScore", safeScore.toDouble())
                 }.toString()
                 val bytes = json.toByteArray(Charsets.UTF_8)
                 if (bytes.size <= MAX_WEIGHTS_FILE_BYTES) {
                     val tmpFile = File(weightsFile.parentFile, "${weightsFile.name}.tmp")
-                    FileOutputStream(tmpFile).use { fos ->
-                        fos.write(bytes)
-                        fos.flush()
-                        runCatching { fos.fd.sync() }
-                    }
-                    if (!tmpFile.renameTo(weightsFile)) {
-                        tmpFile.copyTo(weightsFile, overwrite = true)
-                        tmpFile.delete()
+                    try {
+                        FileOutputStream(tmpFile).use { fos ->
+                            fos.write(bytes)
+                            fos.flush()
+                            runCatching { fos.fd.sync() }
+                        }
+                        if (!tmpFile.renameTo(weightsFile)) {
+                            tmpFile.copyTo(weightsFile, overwrite = true)
+                            tmpFile.delete()
+                        }
+                    } finally {
+                        if (tmpFile.exists()) runCatching { tmpFile.delete() }
                     }
                     true
                 } else {
@@ -322,7 +330,8 @@ class RemixCopilotManifold100T(
 
         val rowBuf = ByteArray(ROW_STRIDE_BYTES)
 
-        FileOutputStream(tmpFile).use { fos ->
+        try {
+            FileOutputStream(tmpFile).use { fos ->
             BufferedOutputStream(fos, 8192).use { out ->
                 out.write(headerBuf.array())
 
@@ -436,9 +445,15 @@ class RemixCopilotManifold100T(
             }
         }
 
-        if (!tmpFile.renameTo(file)) {
-            tmpFile.copyTo(file, overwrite = true)
-            tmpFile.delete()
+            if (!tmpFile.renameTo(file)) {
+                if (file.exists()) file.delete()
+                if (!tmpFile.renameTo(file)) {
+                    tmpFile.copyTo(file, overwrite = true)
+                    tmpFile.delete()
+                }
+            }
+        } finally {
+            if (tmpFile.exists()) runCatching { tmpFile.delete() }
         }
     }
 
@@ -1035,29 +1050,144 @@ class RemixCopilotManifold100T(
         val d2Name = deckB.trackTitle.ifBlank { "Deck 2" }.take(20)
 
         return when {
-            containsAny(text, "reset", "flat", "neutral", "default", "clear fx", "undo") -> {
-                val flatA = RemixDeckSettings()
-                val flatB = RemixDeckSettings()
+            containsAny(text, "reset", "flat", "neutral", "default", "clear fx", "fx off", "undo") -> {
+                val flatA = RemixDeckSettings(
+                    beatFxType = DeckBeatFxType.OFF,
+                    beatFxWet = 0.0f,
+                    slipModeEnabled = false,
+                    vinylBrakeActive = false
+                )
+                val flatB = RemixDeckSettings(
+                    beatFxType = DeckBeatFxType.OFF,
+                    beatFxWet = 0.0f,
+                    slipModeEnabled = false,
+                    vinylBrakeActive = false
+                )
                 val plan = RemixSuggestionPlan(
                     presetId100T = presetId,
                     archetypeLabel = "Flat Studio Neutral",
-                    summary = "Deck 1: VOC 100%, DRM 100%, EQ 0.0 dB • Deck 2: VOC 100%, DRM 100%, EQ 0.0 dB",
+                    summary = "Deck 1: VOC 100%, DRM 100%, FX OFF • Deck 2: VOC 100%, DRM 100%, FX OFF",
                     deltaLines = listOf(
-                        "Deck 1: Stems 100%, EQ 0.0 dB, Filter OFF",
-                        "Deck 2: Stems 100%, EQ 0.0 dB, Filter OFF",
-                        "Crossfader: Center (0%)"
+                        "Deck 1: Stems 100%, EQ 0.0 dB, Filter & Beat FX OFF",
+                        "Deck 2: Stems 100%, EQ 0.0 dB, Filter & Beat FX OFF",
+                        "Master: Crossfader 0%, Width 100%, Maximizer OFF"
                     ),
                     deckATarget = flatA,
                     deckBTarget = flatB,
                     crossfaderTarget = 0.0f,
                     syncBpmTargetDeck = null,
+                    masterStereoWidthTarget = 1.0f,
+                    masterClubBoostTarget = 0.0f,
                     quickActions = basePlan.quickActions
                 )
                 RemixChatResolution(
-                    replyText = "Resetting both decks to neutral unity (VOC/DRM/HRM 100%, EQ 0.0 dB, LPF/HPF off, loops released, crossfader centered).",
+                    replyText = "Resetting both decks to neutral unity (VOC/DRM/HRM 100%, EQ 0.0 dB, Filter & Beat FX off, Slip off, Master Width 100%, loops released).",
                     plan = plan,
                     requestedStyle = AiDjStyle.VOCAL_MASHUP,
                     releaseLoops = true
+                )
+            }
+
+            containsAny(text, "dub echo", "echo", "delay", "reverb", "hall", "flanger", "jet", "beat repeat", "beat roll", "stutter") -> {
+                val targetDeck = when {
+                    containsAny(text, "deck 2", "d2", "song 2") -> MixerDeckId.DECK_B
+                    containsAny(text, "deck 1", "d1", "song 1") -> MixerDeckId.DECK_A
+                    else -> leadDeck
+                }
+                val fxType = when {
+                    containsAny(text, "beat repeat", "beat roll", "stutter") -> DeckBeatFxType.BEAT_REPEAT
+                    containsAny(text, "reverb", "hall") -> DeckBeatFxType.HALL_REVERB
+                    containsAny(text, "flanger", "jet") -> DeckBeatFxType.JET_FLANGER
+                    else -> DeckBeatFxType.DUB_ECHO
+                }
+                val fxDiv = when {
+                    containsAny(text, "1/4", "quarter") -> BeatFxDivision.QUARTER
+                    containsAny(text, "3/4", "dotted") -> BeatFxDivision.THREE_QUARTER
+                    containsAny(text, "1 beat", "1b") -> BeatFxDivision.ONE_BEAT
+                    else -> BeatFxDivision.HALF
+                }
+                val wet = if (fxType == DeckBeatFxType.BEAT_REPEAT) 0.85f else 0.48f
+                val aBase = deckStateToSettings(deckA)
+                val bBase = deckStateToSettings(deckB)
+                val aTarget = if (targetDeck == MixerDeckId.DECK_A) {
+                    aBase.copy(beatFxType = fxType, beatFxWet = wet, beatFxDivision = fxDiv)
+                } else {
+                    aBase
+                }
+                val bTarget = if (targetDeck == MixerDeckId.DECK_B) {
+                    bBase.copy(beatFxType = fxType, beatFxWet = wet, beatFxDivision = fxDiv)
+                } else {
+                    bBase
+                }
+                val plan = RemixSuggestionPlan(
+                    presetId100T = presetId,
+                    archetypeLabel = "Beat FX • ${fxType.label}",
+                    summary = buildCompactReadout(aTarget, bTarget),
+                    deltaLines = listOf(
+                        "${targetDeck.label}: Beat FX ${fxType.label} (${(wet * 100f).roundToInt()}% wet, ${fxDiv.label} BPM-synced)"
+                    ),
+                    deckATarget = aTarget,
+                    deckBTarget = bTarget,
+                    crossfaderTarget = null,
+                    syncBpmTargetDeck = null,
+                    quickActions = basePlan.quickActions
+                )
+                RemixChatResolution(
+                    replyText = "Engaged BPM-synced ${fxType.label} (${fxDiv.label}, ${(wet * 100f).roundToInt()}% wet) on ${targetDeck.label}.",
+                    plan = plan
+                )
+            }
+
+            containsAny(text, "slip mode", "slip on", "slip off", "cdj slip") -> {
+                val enableSlip = !containsAny(text, "slip off", "disable slip")
+                val aTarget = deckStateToSettings(deckA).copy(slipModeEnabled = enableSlip)
+                val bTarget = deckStateToSettings(deckB).copy(slipModeEnabled = enableSlip)
+                val plan = RemixSuggestionPlan(
+                    presetId100T = presetId,
+                    archetypeLabel = if (enableSlip) "CDJ Slip Mode ON" else "CDJ Slip Mode OFF",
+                    summary = buildCompactReadout(aTarget, bTarget),
+                    deltaLines = listOf(
+                        "Both Decks: CDJ Slip Mode ${if (enableSlip) "ON (loops/rolls return on phrase)" else "OFF"}"
+                    ),
+                    deckATarget = aTarget,
+                    deckBTarget = bTarget,
+                    crossfaderTarget = null,
+                    syncBpmTargetDeck = null,
+                    quickActions = basePlan.quickActions
+                )
+                RemixChatResolution(
+                    replyText = if (enableSlip) {
+                        "CDJ Slip Mode enabled on both decks — loops and Beat Rolls keep tracking silently underneath and snap back on phrase."
+                    } else {
+                        "CDJ Slip Mode disabled on both decks."
+                    },
+                    plan = plan
+                )
+            }
+
+            containsAny(text, "wider", "stereo width", "wide sound", "club boost", "maximizer", "louder", "club punch") -> {
+                val wantWide = containsAny(text, "wider", "stereo width", "wide")
+                val wantBoost = containsAny(text, "club boost", "maximizer", "louder", "club punch")
+                val widthTarget = if (wantWide) 1.35f else 1.20f
+                val boostTarget = if (wantBoost) 0.65f else 0.35f
+                val plan = RemixSuggestionPlan(
+                    presetId100T = presetId,
+                    archetypeLabel = "Master Club Stage",
+                    summary = "Master Width ${(widthTarget * 100f).roundToInt()}% • Club Maximizer ${(boostTarget * 100f).roundToInt()}%",
+                    deltaLines = listOf(
+                        "Master Bus: Stereo Width ${(widthTarget * 100f).roundToInt()}%, Club Maximizer ${(boostTarget * 100f).roundToInt()}%"
+                    ),
+                    deckATarget = deckStateToSettings(deckA),
+                    deckBTarget = deckStateToSettings(deckB),
+                    crossfaderTarget = null,
+                    syncBpmTargetDeck = null,
+                    masterStereoWidthTarget = widthTarget,
+                    masterClubBoostTarget = boostTarget,
+                    quickActions = basePlan.quickActions
+                )
+                RemixChatResolution(
+                    replyText = "Dialed in Master Club Stage: Stereo Width ${(widthTarget * 100f).roundToInt()}% + Club Maximizer ${(boostTarget * 100f).roundToInt()}%.",
+                    plan = plan
                 )
             }
 
@@ -1540,8 +1670,21 @@ class RemixCopilotManifold100T(
         return "Deck 1: ${formatDeckBrief(a)} • Deck 2: ${formatDeckBrief(b)}"
     }
 
+    private fun deckStateToSettings(d: DeckUiState): RemixDeckSettings = RemixDeckSettings(
+        vocalsGain = d.vocalsGain,
+        drumsGain = d.drumsGain,
+        harmonicsGain = d.harmonicsGain,
+        vocalsMuted = d.vocalsMuted,
+        drumsMuted = d.drumsMuted,
+        harmonicsMuted = d.harmonicsMuted,
+        eqLowGain = d.eqLowGain,
+        eqMidGain = d.eqMidGain,
+        eqHighGain = d.eqHighGain,
+        filterPosition = d.filterPosition
+    )
+
     private fun formatDeckBrief(t: RemixDeckSettings): String {
-        val parts = ArrayList<String>(4)
+        val parts = ArrayList<String>(6)
         parts.add("VOC ${(t.vocalsGain * 100f).roundToInt()}%")
         if (t.drumsGain < 0.85f || t.drumsGain > 1.05f || t.drumsMuted) {
             parts.add("DRM ${(t.drumsGain * 100f).roundToInt()}%")
@@ -1558,6 +1701,14 @@ class RemixCopilotManifold100T(
             parts.add("HPF +$fltPct%")
         } else if (fltPct <= -5) {
             parts.add("LPF $fltPct%")
+        }
+        val fx = t.beatFxType
+        if (fx != null && fx != DeckBeatFxType.OFF) {
+            val wetPct = ((t.beatFxWet ?: 0.45f) * 100f).roundToInt()
+            parts.add("${fx.shortLabel} $wetPct%")
+        }
+        if (t.slipModeEnabled == true) {
+            parts.add("SLIP")
         }
         return parts.joinToString(", ")
     }
@@ -1798,7 +1949,8 @@ class RemixCopilotManifold100T(
 
     /**
      * Parses structured JSON returned by an optional BYOK Cloud AI DJ model and enforces strict
-     * safety bounds (`LOW >= 0.70f`, `HPF <= +14%`, valid crossfader, NaN-safe floats, and 1-Vocal Rule).
+     * safety bounds (`LOW >= 0.70f`, `HPF <= +14%`, valid crossfader, Beat FX, Slip Mode, loops,
+     * hot cues, tempo, crossfader curve, master width/maximizer, NaN-safe floats, and 1-Vocal Rule).
      */
     fun parseAndClampCloudAiRemixJson(
         rawJson: String,
@@ -1822,71 +1974,232 @@ class RemixCopilotManifold100T(
             val archetype = obj.optString("archetypeLabel").trim()
                 .ifBlank { "Cloud AI Blend" }
                 .take(40)
-            val hasCf = obj.has("crossfaderTarget") && !obj.isNull("crossfaderTarget")
-            val cfTarget = if (hasCf) {
-                val rawCf = obj.optDouble("crossfaderTarget", crossfader.toDouble()).toFloat()
+            val cfKey = when {
+                obj.has("crossfaderTarget") && !obj.isNull("crossfaderTarget") -> "crossfaderTarget"
+                obj.has("crossfader") && !obj.isNull("crossfader") -> "crossfader"
+                else -> null
+            }
+            val cfTarget = if (cfKey != null) {
+                val rawCf = obj.optDouble(cfKey, crossfader.toDouble()).toFloat()
                 if (rawCf.isFinite()) rawCf.coerceIn(-1f, 1f) else null
             } else {
                 null
             }
 
-            fun parseDeckObj(key: String, fallback: DeckUiState): RemixDeckSettings {
-                val d = obj.optJSONObject(key)
+            fun parseCrossfaderCurve(): CrossfaderCurve? {
+                val key = when {
+                    obj.has("crossfaderCurveTarget") && !obj.isNull("crossfaderCurveTarget") -> "crossfaderCurveTarget"
+                    obj.has("crossfaderCurve") && !obj.isNull("crossfaderCurve") -> "crossfaderCurve"
+                    else -> return null
+                }
+                val raw = obj.optString(key, "").trim().uppercase(Locale.US)
+                return when {
+                    raw.contains("BASS") -> CrossfaderCurve.BASS_SWAP
+                    raw.contains("FAST") || raw.contains("CUT") || raw.contains("SCRATCH") -> CrossfaderCurve.FAST_CUT
+                    raw.contains("POWER") || raw.contains("SMOOTH") || raw.contains("CONSTANT") -> CrossfaderCurve.CONSTANT_POWER
+                    else -> null
+                }
+            }
+
+            fun parseSyncDeck(fallback: MixerDeckId?): MixerDeckId? {
+                if (!obj.has("syncBpmTargetDeck")) return fallback
+                if (obj.isNull("syncBpmTargetDeck")) return null
+                val raw = obj.optString("syncBpmTargetDeck", "").trim().uppercase(Locale.US)
+                return when (raw) {
+                    "DECK_A", "A", "1", "DECK_1", "DECK 1" -> MixerDeckId.DECK_A
+                    "DECK_B", "B", "2", "DECK_2", "DECK 2" -> MixerDeckId.DECK_B
+                    "NONE", "OFF", "" -> null
+                    else -> fallback
+                }
+            }
+
+            fun parseMasterWidth(): Float? {
+                val key = when {
+                    obj.has("masterStereoWidthTarget") && !obj.isNull("masterStereoWidthTarget") -> "masterStereoWidthTarget"
+                    obj.has("masterStereoWidth") && !obj.isNull("masterStereoWidth") -> "masterStereoWidth"
+                    else -> return null
+                }
+                val v = obj.optDouble(key, Double.NaN).toFloat()
+                return if (v.isFinite()) {
+                    v.coerceIn(
+                        SongMixerBetaEngine.MIN_MASTER_STEREO_WIDTH,
+                        SongMixerBetaEngine.MAX_MASTER_STEREO_WIDTH
+                    )
+                } else {
+                    null
+                }
+            }
+
+            fun parseMasterClubBoost(): Float? {
+                val key = when {
+                    obj.has("masterClubBoostTarget") && !obj.isNull("masterClubBoostTarget") -> "masterClubBoostTarget"
+                    obj.has("masterClubBoost") && !obj.isNull("masterClubBoost") -> "masterClubBoost"
+                    else -> return null
+                }
+                val v = obj.optDouble(key, Double.NaN).toFloat()
+                return if (v.isFinite()) v.coerceIn(0.0f, 1.0f) else null
+            }
+
+            fun parseRequestedStyle(): AiDjStyle? {
+                if (!obj.has("requestedStyle") || obj.isNull("requestedStyle")) return null
+                val raw = obj.optString("requestedStyle", "").trim().uppercase(Locale.US)
+                if (raw.isEmpty()) return null
+                return AiDjStyle.entries.firstOrNull {
+                    it.name.equals(raw, ignoreCase = true) || it.label.equals(raw, ignoreCase = true)
+                }
+            }
+
+            fun parseBeatFxDivision(d: JSONObject): BeatFxDivision? {
+                if (!d.has("beatFxDivision") || d.isNull("beatFxDivision")) return null
+                val rawVal = d.opt("beatFxDivision")
+                return when (rawVal) {
+                    is Number -> BeatFxDivision.fromBeats(rawVal.toFloat())
+                    is String -> {
+                        val s = rawVal.trim().uppercase(Locale.US)
+                        when {
+                            s.contains("1/4") || s == "QUARTER" || s == "0.25" -> BeatFxDivision.QUARTER
+                            s.contains("3/4") || s == "THREE_QUARTER" || s == "0.75" -> BeatFxDivision.THREE_QUARTER
+                            s == "1B" || s == "1" || s == "1.0" || s == "ONE_BEAT" -> BeatFxDivision.ONE_BEAT
+                            s.contains("1/2") || s == "HALF" || s == "0.5" -> BeatFxDivision.HALF
+                            else -> s.toFloatOrNull()?.let { BeatFxDivision.fromBeats(it) }
+                        }
+                    }
+                    else -> null
+                }
+            }
+
+            fun parseDeckObj(primaryKey: String, aliasKey: String, fallback: DeckUiState): RemixDeckSettings {
+                val d = obj.optJSONObject(primaryKey) ?: obj.optJSONObject(aliasKey)
                 if (d == null) {
                     return sanitizeRoutineRemixSettings(
-                        RemixDeckSettings(
-                            vocalsGain = fallback.vocalsGain,
-                            drumsGain = fallback.drumsGain,
-                            harmonicsGain = fallback.harmonicsGain,
-                            vocalsMuted = fallback.vocalsMuted,
-                            drumsMuted = fallback.drumsMuted,
-                            harmonicsMuted = fallback.harmonicsMuted,
-                            eqLowGain = fallback.eqLowGain,
-                            eqMidGain = fallback.eqMidGain,
-                            eqHighGain = fallback.eqHighGain,
-                            filterPosition = fallback.filterPosition
-                        ),
+                        deckStateToSettings(fallback),
                         allowRiserHpf = allowRiserHpf
                     )
                 }
+                val beatFxType = if (d.has("beatFxType") && !d.isNull("beatFxType")) {
+                    DeckBeatFxType.fromId(d.optString("beatFxType", "OFF"))
+                } else {
+                    null
+                }
+                val beatFxWet = if (d.has("beatFxWet") && !d.isNull("beatFxWet")) {
+                    val w = d.optDouble("beatFxWet", Double.NaN).toFloat()
+                    if (w.isFinite()) w.coerceIn(0.0f, 1.0f) else null
+                } else {
+                    null
+                }
+                val beatFxDivision = parseBeatFxDivision(d)
+                val slipMode = when {
+                    d.has("slipModeEnabled") && !d.isNull("slipModeEnabled") -> d.optBoolean("slipModeEnabled")
+                    d.has("slipMode") && !d.isNull("slipMode") -> d.optBoolean("slipMode")
+                    else -> null
+                }
+                val loopBeats = if (d.has("loopBeats") && !d.isNull("loopBeats")) {
+                    val lb = d.optInt("loopBeats", -1)
+                    when {
+                        lb == 0 -> 0
+                        lb in intArrayOf(1, 2, 4, 8) -> lb
+                        else -> null
+                    }
+                } else {
+                    null
+                }
+                val hotCueSlot = when {
+                    d.has("triggerHotCueSlot") && !d.isNull("triggerHotCueSlot") ->
+                        d.optInt("triggerHotCueSlot", -1).takeIf { it in 0..3 }
+                    d.has("hotCueSlot") && !d.isNull("hotCueSlot") ->
+                        d.optInt("hotCueSlot", -1).takeIf { it in 0..3 }
+                    else -> null
+                }
+                val vinylBrake = when {
+                    d.has("vinylBrakeActive") && !d.isNull("vinylBrakeActive") -> d.optBoolean("vinylBrakeActive")
+                    d.has("vinylBrake") && !d.isNull("vinylBrake") -> d.optBoolean("vinylBrake")
+                    else -> null
+                }
+                val tempoPercent = if (d.has("tempoPercent") && !d.isNull("tempoPercent")) {
+                    val tp = d.optDouble("tempoPercent", Double.NaN).toFloat()
+                    if (tp.isFinite()) tp.coerceIn(-SongMixerBetaEngine.MAX_TEMPO_PERCENT, SongMixerBetaEngine.MAX_TEMPO_PERCENT) else null
+                } else {
+                    null
+                }
+                val playState = when {
+                    d.has("playState") && !d.isNull("playState") -> d.optBoolean("playState")
+                    d.has("play") && !d.isNull("play") -> d.optBoolean("play")
+                    else -> null
+                }
+
+                fun optFloatAlias(primary: String, alias: String, defaultVal: Float): Float {
+                    val k = when {
+                        d.has(primary) && !d.isNull(primary) -> primary
+                        d.has(alias) && !d.isNull(alias) -> alias
+                        else -> return defaultVal
+                    }
+                    val v = d.optDouble(k, defaultVal.toDouble()).toFloat()
+                    return if (v.isFinite()) v else defaultVal
+                }
+
                 val raw = RemixDeckSettings(
-                    vocalsGain = d.optDouble("vocalsGain", fallback.vocalsGain.toDouble()).toFloat(),
-                    drumsGain = d.optDouble("drumsGain", fallback.drumsGain.toDouble()).toFloat(),
-                    harmonicsGain = d.optDouble("harmonicsGain", fallback.harmonicsGain.toDouble()).toFloat(),
+                    vocalsGain = optFloatAlias("vocalsGain", "vocals", fallback.vocalsGain),
+                    drumsGain = optFloatAlias("drumsGain", "drums", fallback.drumsGain),
+                    harmonicsGain = optFloatAlias("harmonicsGain", "harmonics", fallback.harmonicsGain),
                     vocalsMuted = d.optBoolean("vocalsMuted", fallback.vocalsMuted),
                     drumsMuted = d.optBoolean("drumsMuted", fallback.drumsMuted),
                     harmonicsMuted = d.optBoolean("harmonicsMuted", fallback.harmonicsMuted),
-                    eqLowGain = d.optDouble("eqLowGain", fallback.eqLowGain.toDouble()).toFloat(),
-                    eqMidGain = d.optDouble("eqMidGain", fallback.eqMidGain.toDouble()).toFloat(),
-                    eqHighGain = d.optDouble("eqHighGain", fallback.eqHighGain.toDouble()).toFloat(),
-                    filterPosition = d.optDouble("filterPosition", fallback.filterPosition.toDouble()).toFloat()
+                    eqLowGain = optFloatAlias("eqLowGain", "eqLow", fallback.eqLowGain),
+                    eqMidGain = optFloatAlias("eqMidGain", "eqMid", fallback.eqMidGain),
+                    eqHighGain = optFloatAlias("eqHighGain", "eqHigh", fallback.eqHighGain),
+                    filterPosition = optFloatAlias("filterPosition", "filter", fallback.filterPosition),
+                    beatFxType = beatFxType,
+                    beatFxWet = beatFxWet,
+                    beatFxDivision = beatFxDivision,
+                    slipModeEnabled = slipMode,
+                    loopBeats = loopBeats,
+                    triggerHotCueSlot = hotCueSlot,
+                    vinylBrakeActive = vinylBrake,
+                    tempoPercent = tempoPercent,
+                    playState = playState
                 )
                 return sanitizeRoutineRemixSettings(raw, allowRiserHpf = allowRiserHpf)
             }
 
-            val aRaw = parseDeckObj("deckATarget", deckA)
-            val bRaw = parseDeckObj("deckBTarget", deckB)
+            val aRaw = parseDeckObj("deckATarget", "deckA", deckA)
+            val bRaw = parseDeckObj("deckBTarget", "deckB", deckB)
             val effectiveXf = cfTarget ?: crossfader
             val (aSafe, bSafe) = enforceOneVocalRule(leadDeck, aRaw, bRaw, effectiveXf)
 
             val base = solveRemixPlan(deckA, deckB, effectiveXf)
+            val curveTarget = parseCrossfaderCurve()
+            val widthTarget = parseMasterWidth()
+            val boostTarget = parseMasterClubBoost()
+            val syncDeckTarget = parseSyncDeck(base.syncBpmTargetDeck)
+            val deltaList = ArrayList<String>(3).apply {
+                add("D1: ${formatDeckBrief(aSafe)}")
+                add("D2: ${formatDeckBrief(bSafe)}")
+                if (widthTarget != null || boostTarget != null || curveTarget != null) {
+                    val mParts = ArrayList<String>(3)
+                    curveTarget?.let { mParts.add("XF ${it.label}") }
+                    widthTarget?.let { mParts.add("Width ${(it * 100f).roundToInt()}%") }
+                    boostTarget?.let { mParts.add("Max ${(it * 100f).roundToInt()}%") }
+                    add("Master: ${mParts.joinToString(", ")}")
+                }
+            }
             val plan = RemixSuggestionPlan(
                 presetId100T = base.presetId100T,
                 archetypeLabel = archetype,
                 summary = buildCompactReadout(aSafe, bSafe),
-                deltaLines = listOf(
-                    "D1: ${formatDeckBrief(aSafe)}",
-                    "D2: ${formatDeckBrief(bSafe)}"
-                ),
+                deltaLines = deltaList,
                 deckATarget = aSafe,
                 deckBTarget = bSafe,
                 crossfaderTarget = cfTarget,
-                syncBpmTargetDeck = base.syncBpmTargetDeck,
+                crossfaderCurveTarget = curveTarget,
+                syncBpmTargetDeck = syncDeckTarget,
+                masterStereoWidthTarget = widthTarget,
+                masterClubBoostTarget = boostTarget,
                 quickActions = base.quickActions
             )
             RemixChatResolution(
                 replyText = replyText,
                 plan = plan,
+                requestedStyle = parseRequestedStyle(),
                 releaseLoops = obj.optBoolean("releaseLoops", false)
             )
         }.getOrNull()

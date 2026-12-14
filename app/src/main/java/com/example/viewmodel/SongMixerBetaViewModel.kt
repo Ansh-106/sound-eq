@@ -24,7 +24,9 @@ import com.example.dsp.RemixCopilotManifold100T
 import com.example.dsp.SongMixerBetaEngine
 import com.example.model.AiDjPhase
 import com.example.model.AiDjStyle
+import com.example.model.BeatFxDivision
 import com.example.model.CrossfaderCurve
+import com.example.model.DeckBeatFxType
 import com.example.model.DeckControlMode
 import com.example.model.DeckUiState
 import com.example.model.HybridMixerMode
@@ -179,7 +181,11 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     private var copilotInitJob: Job? = null
     private var aiDjLoopJob: Job? = null
     private var cloudAiChatJob: Job? = null
+    private var cloudAiDjJob: Job? = null
+    private var cloudAiQuickActionJob: Job? = null
     private var cloudModelProbeJob: Job? = null
+    @Volatile private var lastCloudAiDjSteerMs: Long = 0L
+    @Volatile private var cloudAiDjLastPhase: AiDjPhase? = null
     @Volatile private var cachedCloudModelsCacheKey: String = ""
     @Volatile private var cachedCloudModels: List<String> = emptyList()
     @Volatile private var cachedCloudModelsAtMs: Long = 0L
@@ -658,20 +664,24 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                                 startedModelDownloadHere = true
                                 isDownloadingNeuralModel = true
                                 neuralModelDownloadProgress = 0f
-                                activeSep.ensureModelDownloaded { frac ->
-                                    val pct = (frac * 100f).toInt().coerceIn(0, 100)
-                                    if (pct != lastDlPct && (pct == 100 || pct - lastDlPct >= 2)) {
-                                        lastDlPct = pct
-                                        neuralModelDownloadProgress = frac
-                                        updateDeckSepState(
-                                            deck,
-                                            DeckSeparationProgress(
-                                                isSeparating = true,
-                                                progress = frac,
-                                                label = "Downloading Neural AI Model... $pct%"
+                                try {
+                                    activeSep.ensureModelDownloaded { frac ->
+                                        val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                        if (pct != lastDlPct && (pct == 100 || pct - lastDlPct >= 2)) {
+                                            lastDlPct = pct
+                                            neuralModelDownloadProgress = frac
+                                            updateDeckSepState(
+                                                deck,
+                                                DeckSeparationProgress(
+                                                    isSeparating = true,
+                                                    progress = frac,
+                                                    label = "Downloading Neural AI Model... $pct%"
+                                                )
                                             )
-                                        )
+                                        }
                                     }
+                                } finally {
+                                    isDownloadingNeuralModel = false
                                 }
                             }
                         }
@@ -924,6 +934,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         loadingPlaylistIds = loadingPlaylistIds + track.id
         syncSnapshot()
 
+        playlistExpandJob?.cancel()
         playlistExpandJob = viewModelScope.launch {
             try {
                 val children = YouTubeAudioSearchClient.fetchPlaylistTracks(track)
@@ -1630,9 +1641,19 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
 
     // --- 100T AI Remix Copilot: Master Access Toggle, Live EQ+LPF/HPF Sync, Quick Apply & Chat ---
 
+    private fun isCloudAiReadyOnline(): Boolean =
+        byokCloudAiConfig.hasApiKey &&
+            (testCloudAiClientOverride != null ||
+                testCloudAiBypassNetworkCheck ||
+                YouTubeAudioSearchClient.isNetworkAvailable(getApplication()))
+
     fun setAiFullAccessEnabled(enabled: Boolean) {
         if (isExitingAndWiping) return
-        aiCopilotState = aiCopilotState.copy(aiFullAccessEnabled = enabled)
+        val cloudControlling = enabled && byokCloudAiConfig.hasApiKey
+        aiCopilotState = aiCopilotState.copy(
+            aiFullAccessEnabled = enabled,
+            isCloudAiControlling = cloudControlling
+        )
         val activeEngine = engine
         val manifold = remixCopilotManifold
         if (activeEngine != null && manifold != null) {
@@ -1653,7 +1674,13 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     eqHighGain = plan.deckBTarget.eqHighGain,
                     filterPosition = plan.deckBTarget.filterPosition
                 )
-                activeEngine.setStatusMessage("AI Access ON — Live 100T EQ & Filter Sync active")
+                activeEngine.setStatusMessage(
+                    if (cloudControlling) {
+                        "Cloud AI Full Access ON — ${byokCloudAiConfig.effectiveModelName} controls stems, EQ, Beat FX, loops & master"
+                    } else {
+                        "AI Access ON — Live 100T EQ & Filter Sync active"
+                    }
+                )
                 aiCopilotState = aiCopilotState.copy(
                     activeSuggestion = plan,
                     lastAppliedSummary = "Live Sync: ${plan.summary}"
@@ -1662,6 +1689,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                 activeEngine.setStatusMessage("AI Access OFF — suggestions only (manual control)")
                 aiCopilotState = aiCopilotState.copy(
                     aiDjAutonomousEnabled = false,
+                    isCloudAiControlling = false,
                     aiThinkingLine = "",
                     activeSuggestion = plan
                 )
@@ -1672,6 +1700,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             aiCopilotState = aiCopilotState.copy(
                 aiFullAccessEnabled = false,
                 aiDjAutonomousEnabled = false,
+                isCloudAiControlling = false,
                 aiThinkingLine = ""
             )
         }
@@ -1722,12 +1751,18 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             }
             activeEngine.setStatusMessage("100T AI DJ Autonomous ON — Lead Groove on D${aiDjLeadDeck.shortLabel}")
         }
+        val cloudActive = byokCloudAiConfig.hasApiKey
         aiCopilotState = aiCopilotState.copy(
             aiFullAccessEnabled = true,
             aiDjAutonomousEnabled = true,
+            isCloudAiControlling = cloudActive,
             aiDjPhase = aiDjPhase,
             aiDjStyle = aiDjStyle,
-            aiThinkingLine = "GROOVE • D${aiDjLeadDeck.shortLabel} Lead playing clean (0 loops) • Next: Creative Mashup"
+            aiThinkingLine = if (cloudActive) {
+                "CLOUD AI DJ (${byokCloudAiConfig.effectiveModelName}) • Lead Groove D${aiDjLeadDeck.shortLabel} • Full Mixer Control"
+            } else {
+                "GROOVE • D${aiDjLeadDeck.shortLabel} Lead playing clean (0 loops) • Next: Creative Mashup"
+            }
         )
         syncSnapshot()
 
@@ -1752,6 +1787,10 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     private fun stopAutonomousAiDjLoopInternal() {
         aiDjLoopJob?.cancel()
         aiDjLoopJob = null
+        cloudAiDjJob?.cancel()
+        cloudAiDjJob = null
+        lastCloudAiDjSteerMs = 0L
+        cloudAiDjLastPhase = null
         pendingCriticBeforeEars = null
         pendingCriticDueAtMs = 0L
     }
@@ -2308,9 +2347,36 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             pendingCriticDueAtMs = nowMs + 1_500L
         }
 
+        // When Cloud AI is active & online, give Cloud AI autonomous steering control on phase transitions
+        // and periodically during active mashups/grooves so Cloud AI drives Beat FX, stems, EQ, loops & master.
+        val cloudReady = isCloudAiReadyOnline()
+        if (cloudReady) {
+            val phaseChanged = cloudAiDjLastPhase != aiDjPhase
+            val steerIntervalDue = (lastCloudAiDjSteerMs == 0L) || (nowMs - lastCloudAiDjSteerMs >= CLOUD_AI_DJ_STEER_INTERVAL_MS)
+            val shouldTriggerCloudSteer = (phaseChanged && (aiDjPhase == AiDjPhase.CREATIVE_MASHUP || aiDjPhase == AiDjPhase.HANDOFF_TRANSITION)) ||
+                (bothLoaded && steerIntervalDue)
+            if (shouldTriggerCloudSteer && cloudAiDjJob?.isActive != true) {
+                cloudAiDjLastPhase = aiDjPhase
+                lastCloudAiDjSteerMs = nowMs
+                launchCloudAiDjSteerAsync(
+                    activeEngine = activeEngine,
+                    manifold = manifold,
+                    snap = activeEngine.snapshotState(),
+                    ears = ears,
+                    phase = aiDjPhase,
+                    style = aiDjStyle,
+                    leadDeck = aiDjLeadDeck
+                )
+            }
+            if (!thinkingLine.startsWith("CLOUD AI")) {
+                thinkingLine = "CLOUD AI (${byokCloudAiConfig.effectiveModelName}) • $thinkingLine"
+            }
+        }
+
         aiCopilotState = aiCopilotState.copy(
             aiDjPhase = aiDjPhase,
             aiDjStyle = aiDjStyle,
+            isCloudAiControlling = cloudReady && aiCopilotState.aiFullAccessEnabled,
             earsTelemetry = ears,
             aiThinkingLine = thinkingLine,
             activeSuggestion = plan,
@@ -2318,6 +2384,71 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             lastMixQualityScore = manifold.critic.lastQualityScore
         )
         syncSnapshot()
+    }
+
+    private fun launchCloudAiDjSteerAsync(
+        activeEngine: SongMixerBetaEngine,
+        manifold: RemixCopilotManifold100T,
+        snap: SongMixerBetaState,
+        ears: MixerAudioEarsTelemetry,
+        phase: AiDjPhase,
+        style: AiDjStyle,
+        leadDeck: MixerDeckId
+    ) {
+        val cfg = byokCloudAiConfig
+        if (!cfg.hasApiKey) return
+        val client = testCloudAiClientOverride ?: cloudAiHttpClient
+        val steerPrompt = "Autonomous Cloud AI DJ live steering during phase ${phase.name} (style: ${style.label}, " +
+            "lead: ${leadDeck.label}, harmonicMatch: ${snap.harmonicKeyMatch}, keys: ${snap.deckA.detectedCamelotKey}/${snap.deckB.detectedCamelotKey}). " +
+            "Use your full mixer access (stems, 3-band EQ, LPF/HPF, BPM-synced Beat FX, Slip Mode, timed loops, hot cues, crossfader curve, master width & club maximizer) " +
+            "to keep the mix dynamic, exciting, and clash-free."
+        cloudAiDjJob?.cancel()
+        cloudAiDjJob = viewModelScope.launch {
+            val cloudResult = withContext(Dispatchers.IO) {
+                requestCloudAiRemixReply(
+                    client = client,
+                    manifold = manifold,
+                    cfg = cfg,
+                    prompt = steerPrompt,
+                    snap = snap,
+                    ears = ears,
+                    leadDeck = leadDeck,
+                    currentStyle = style,
+                    allowRiserHpf = (style == AiDjStyle.TENSION_BUILD_DROP)
+                )
+            }
+            if (isExitingAndWiping || engine !== activeEngine || !aiCopilotState.aiDjAutonomousEnabled || !aiCopilotState.aiFullAccessEnabled) {
+                return@launch
+            }
+            val success = cloudResult.getOrNull() ?: return@launch
+            val currentSnap = activeEngine.snapshotState()
+            applyFullRemixPlanInternal(
+                activeEngine = activeEngine,
+                snap = currentSnap,
+                plan = success.resolution.plan,
+                releaseLoops = success.resolution.releaseLoops,
+                nowMs = System.currentTimeMillis(),
+                applyStems = true,
+                applyEqAndFilter = true
+            )
+            if (success.autoSwitched) {
+                val activeCfg = byokCloudAiConfig
+                if (activeCfg.hasApiKey && activeCfg.provider == cfg.provider && activeCfg.apiKey == cfg.apiKey) {
+                    val persisted = storageRepo.saveByokCloudAiConfig(activeCfg.copy(modelName = success.modelUsed))
+                    byokCloudAiConfig = persisted
+                    StudioEqViewModel.refreshByokFromExternal()
+                }
+            }
+            aiCopilotState = aiCopilotState.copy(
+                isCloudAiControlling = true,
+                byokModelName = success.modelUsed,
+                aiThinkingLine = "CLOUD AI DJ (${success.modelUsed}) • ${success.resolution.plan.archetypeLabel}",
+                activeSuggestion = success.resolution.plan,
+                lastAppliedSummary = "Cloud DJ: ${success.resolution.plan.archetypeLabel}",
+                cloudReplyError = null
+            )
+            syncSnapshot()
+        }
     }
 
     fun setCopilotFloatingBoxExpanded(expanded: Boolean) {
@@ -2369,9 +2500,145 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         syncSnapshot()
     }
 
+    private fun applyFullRemixPlanInternal(
+        activeEngine: SongMixerBetaEngine,
+        snap: SongMixerBetaState,
+        plan: RemixSuggestionPlan,
+        releaseLoops: Boolean,
+        nowMs: Long,
+        applyStems: Boolean = true,
+        applyEqAndFilter: Boolean = true
+    ) {
+        if (releaseLoops) {
+            releaseAiLoopWithCooldown(activeEngine, MixerDeckId.DECK_A, nowMs)
+            releaseAiLoopWithCooldown(activeEngine, MixerDeckId.DECK_B, nowMs)
+        }
+        val loopA = plan.deckATarget.loopBeats
+        val loopB = plan.deckBTarget.loopBeats
+        activeEngine.applyDeckRemixSettings(
+            deck = MixerDeckId.DECK_A,
+            settings = plan.deckATarget.copy(loopBeats = null),
+            applyStems = applyStems,
+            applyEqAndFilter = applyEqAndFilter
+        )
+        activeEngine.applyDeckRemixSettings(
+            deck = MixerDeckId.DECK_B,
+            settings = plan.deckBTarget.copy(loopBeats = null),
+            applyStems = applyStems,
+            applyEqAndFilter = applyEqAndFilter
+        )
+        if (loopA != null) {
+            if (loopA <= 0) releaseAiLoopWithCooldown(activeEngine, MixerDeckId.DECK_A, nowMs)
+            else engageTimedAiLoop(MixerDeckId.DECK_A, loopA, nowMs)
+        }
+        if (loopB != null) {
+            if (loopB <= 0) releaseAiLoopWithCooldown(activeEngine, MixerDeckId.DECK_B, nowMs)
+            else engageTimedAiLoop(MixerDeckId.DECK_B, loopB, nowMs)
+        }
+        plan.crossfaderCurveTarget?.let { activeEngine.setCrossfaderCurve(it) }
+        plan.crossfaderTarget?.let { activeEngine.setCrossfader(it) }
+        plan.syncBpmTargetDeck?.let { syncDeck ->
+            if (snap.deckA.isLoaded && snap.deckB.isLoaded) {
+                activeEngine.syncDeckBpm(syncDeck)
+            }
+        }
+        plan.masterStereoWidthTarget?.let { activeEngine.setMasterStereoWidth(it) }
+        plan.masterClubBoostTarget?.let { activeEngine.setMasterClubBoost(it) }
+    }
+
     fun applyCopilotQuickAction(action: RemixQuickAction) {
         val activeEngine = engine ?: return
         if (isExitingAndWiping) return
+        val manifold = remixCopilotManifold
+
+        // When Cloud AI is active & online with Full Access, let Cloud AI drive the quick action
+        // across ALL studio mixer controls (stems, EQ, Beat FX, Slip Mode, loops, master stage).
+        if (manifold != null && aiCopilotState.aiFullAccessEnabled && isCloudAiReadyOnline()) {
+            val cfg = byokCloudAiConfig
+            val snap = activeEngine.snapshotState()
+            val ears = activeEngine.snapshotAudioEarsTelemetry()
+            val client = testCloudAiClientOverride ?: cloudAiHttpClient
+            val leadSnapshot = aiDjLeadDeck
+            val styleSnapshot = aiDjStyle
+            aiCopilotState = aiCopilotState.copy(
+                isCloudReplyLoading = true,
+                cloudReplyError = null
+            )
+            syncSnapshot()
+            cloudAiQuickActionJob?.cancel()
+            cloudAiQuickActionJob = viewModelScope.launch {
+                val cloudResult = withContext(Dispatchers.IO) {
+                    requestCloudAiRemixReply(
+                        client = client,
+                        manifold = manifold,
+                        cfg = cfg,
+                        prompt = "Execute Pro DJ Quick Action '${action.label}' (${action.shortSummary}) with full studio mixer access (stems, EQ, filter, Beat FX, Slip Mode, loops, crossfader curve, master width & club maximizer).",
+                        snap = snap,
+                        ears = ears,
+                        leadDeck = leadSnapshot,
+                        currentStyle = styleSnapshot,
+                        allowRiserHpf = false
+                    )
+                }
+                if (isExitingAndWiping || engine !== activeEngine) {
+                    if (!isExitingAndWiping && aiCopilotState.isCloudReplyLoading) {
+                        aiCopilotState = aiCopilotState.copy(isCloudReplyLoading = false)
+                        syncSnapshot()
+                    }
+                    return@launch
+                }
+                val cloudSuccess = cloudResult.getOrNull()
+                if (cloudSuccess != null) {
+                    val curSnap = activeEngine.snapshotState()
+                    applyFullRemixPlanInternal(
+                        activeEngine = activeEngine,
+                        snap = curSnap,
+                        plan = cloudSuccess.resolution.plan,
+                        releaseLoops = cloudSuccess.resolution.releaseLoops,
+                        nowMs = System.currentTimeMillis(),
+                        applyStems = action.applyStems,
+                        applyEqAndFilter = action.applyEqAndFilter
+                    )
+                    if (cloudSuccess.autoSwitched) {
+                        val activeCfg = byokCloudAiConfig
+                        if (activeCfg.hasApiKey && activeCfg.provider == cfg.provider && activeCfg.apiKey == cfg.apiKey) {
+                            val persisted = storageRepo.saveByokCloudAiConfig(activeCfg.copy(modelName = cloudSuccess.modelUsed))
+                            byokCloudAiConfig = persisted
+                            StudioEqViewModel.refreshByokFromExternal()
+                        }
+                    }
+                    activeEngine.setStatusMessage("Cloud AI Applied: ${cloudSuccess.resolution.plan.archetypeLabel}")
+                    aiCopilotState = aiCopilotState.copy(
+                        isCloudReplyLoading = false,
+                        isCloudAiControlling = true,
+                        byokModelName = cloudSuccess.modelUsed,
+                        cloudReplyError = null,
+                        lastAppliedSummary = "Cloud AI: ${cloudSuccess.resolution.plan.archetypeLabel}",
+                        activeSuggestion = cloudSuccess.resolution.plan
+                    )
+                    syncSnapshot()
+                } else {
+                    // Fallback to local 100T quick action only if every cloud model fails
+                    applyLocalQuickActionInternal(activeEngine, action)
+                    val brief = cloudResult.exceptionOrNull()?.message?.take(72)
+                    aiCopilotState = aiCopilotState.copy(
+                        isCloudReplyLoading = false,
+                        cloudReplyError = if (brief != null) "Cloud fallback ($brief) → Local 100T" else "Cloud fallback → Local 100T"
+                    )
+                    syncSnapshot()
+                }
+            }
+            return
+        }
+
+        applyLocalQuickActionInternal(activeEngine, action)
+        syncSnapshot()
+    }
+
+    private fun applyLocalQuickActionInternal(
+        activeEngine: SongMixerBetaEngine,
+        action: RemixQuickAction
+    ) {
         activeEngine.applyDeckRemixSettings(
             deck = MixerDeckId.DECK_A,
             settings = action.deckATarget,
@@ -2404,34 +2671,23 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             lastAppliedSummary = "${action.label}: ${action.shortSummary}",
             activeSuggestion = refreshed ?: aiCopilotState.activeSuggestion
         )
-        syncSnapshot()
     }
 
     fun applyCopilotPlan(plan: RemixSuggestionPlan, applyStems: Boolean = true) {
         val activeEngine = engine ?: return
         if (isExitingAndWiping) return
-        activeEngine.applyDeckRemixSettings(
-            deck = MixerDeckId.DECK_A,
-            settings = plan.deckATarget,
+        val snap = activeEngine.snapshotState()
+        applyFullRemixPlanInternal(
+            activeEngine = activeEngine,
+            snap = snap,
+            plan = plan,
+            releaseLoops = false,
+            nowMs = System.currentTimeMillis(),
             applyStems = applyStems,
             applyEqAndFilter = true
         )
-        activeEngine.applyDeckRemixSettings(
-            deck = MixerDeckId.DECK_B,
-            settings = plan.deckBTarget,
-            applyStems = applyStems,
-            applyEqAndFilter = true
-        )
-        plan.crossfaderTarget?.let { xf ->
-            activeEngine.setCrossfader(xf)
-        }
-        plan.syncBpmTargetDeck?.let { syncDeck ->
-            val snap = activeEngine.snapshotState()
-            if (snap.deckA.isLoaded && snap.deckB.isLoaded) {
-                activeEngine.syncDeckBpm(syncDeck)
-            }
-        }
-        activeEngine.setStatusMessage("100T Copilot Applied: ${plan.archetypeLabel}")
+        val labelPrefix = if (aiCopilotState.isCloudAiControlling) "Cloud AI" else "100T Copilot"
+        activeEngine.setStatusMessage("$labelPrefix Applied: ${plan.archetypeLabel}")
         aiCopilotState = aiCopilotState.copy(
             lastAppliedSummary = "Applied ${plan.archetypeLabel}",
             activeSuggestion = plan
@@ -2492,15 +2748,36 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     private fun refreshByokConfigInternal() {
+        val prevCfg = byokCloudAiConfig
         val cfg = storageRepo.loadByokCloudAiConfig()
+        val configChanged = prevCfg.provider != cfg.provider ||
+            prevCfg.apiKey != cfg.apiKey ||
+            prevCfg.customEndpointUrl != cfg.customEndpointUrl ||
+            prevCfg.effectiveModelName != cfg.effectiveModelName
         byokCloudAiConfig = cfg
+        if (configChanged) {
+            cloudModelProbeJob?.cancel()
+            cloudModelProbeJob = null
+            cloudAiChatJob?.cancel()
+            cloudAiChatJob = null
+            cloudAiQuickActionJob?.cancel()
+            cloudAiQuickActionJob = null
+            clearCachedCloudModelsInternal()
+        }
+        val grantFullCloudAccess = cfg.hasApiKey
         aiCopilotState = aiCopilotState.copy(
+            aiFullAccessEnabled = if (grantFullCloudAccess) true else aiCopilotState.aiFullAccessEnabled,
+            isCloudAiControlling = grantFullCloudAccess,
             byokProviderId = cfg.provider.id,
             byokProviderLabel = cfg.provider.label,
             hasByokKey = cfg.hasApiKey,
             byokMaskedKey = cfg.maskedKey,
             byokModelName = cfg.effectiveModelName,
-            byokEndpointUrl = cfg.customEndpointUrl
+            byokEndpointUrl = cfg.customEndpointUrl,
+            isProbingCloudModels = if (configChanged) false else aiCopilotState.isProbingCloudModels,
+            isCloudReplyLoading = if (configChanged) false else aiCopilotState.isCloudReplyLoading,
+            cloudModelStatus = if (configChanged || !cfg.hasApiKey) null else aiCopilotState.cloudModelStatus,
+            cloudReplyError = if (configChanged || !cfg.hasApiKey) null else aiCopilotState.cloudReplyError
         )
     }
 
@@ -2540,7 +2817,10 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             (testCloudAiClientOverride != null ||
                 testCloudAiBypassNetworkCheck ||
                 YouTubeAudioSearchClient.isNetworkAvailable(getApplication()))
+        // Hand over full mixer control automatically whenever Cloud AI becomes active!
         aiCopilotState = aiCopilotState.copy(
+            aiFullAccessEnabled = if (saved.hasApiKey) true else aiCopilotState.aiFullAccessEnabled,
+            isCloudAiControlling = saved.hasApiKey,
             byokProviderId = saved.provider.id,
             byokProviderLabel = saved.provider.label,
             hasByokKey = saved.hasApiKey,
@@ -2554,9 +2834,9 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         StudioEqViewModel.refreshByokFromExternal()
         engine?.setStatusMessage(
             if (saved.hasApiKey && canProbeNow) {
-                "Testing ${saved.provider.label} models to pick the best one..."
+                "Cloud AI Full Control ON — testing ${saved.provider.label} models..."
             } else if (saved.hasApiKey) {
-                "Cloud AI Brain ready (${saved.provider.label} • ${saved.maskedKey})"
+                "Cloud AI Full Control ready (${saved.provider.label} • ${saved.maskedKey})"
             } else {
                 "Saved AI Brain settings (using Local 100T engine)"
             }
@@ -2597,15 +2877,17 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     currentCfg
                 }
                 byokCloudAiConfig = updated
-                val statusText = "Verified best model: ${updated.effectiveModelName} (${probeResult.testedCount}/${probeResult.availableCount} tested)"
+                val statusText = "Full Access Active • ${updated.effectiveModelName} (${probeResult.testedCount}/${probeResult.availableCount} tested)"
                 aiCopilotState = aiCopilotState.copy(
+                    aiFullAccessEnabled = true,
+                    isCloudAiControlling = true,
                     byokModelName = updated.effectiveModelName,
                     isProbingCloudModels = false,
                     cloudModelStatus = statusText,
                     cloudReplyError = null
                 )
                 StudioEqViewModel.refreshByokFromExternal()
-                engine?.setStatusMessage("Cloud AI locked on best model: ${updated.effectiveModelName}")
+                engine?.setStatusMessage("Cloud AI Full Control active on ${updated.effectiveModelName}")
             } else {
                 val reason = probeResult.failureReason ?: "no working model responded"
                 aiCopilotState = aiCopilotState.copy(
@@ -2622,6 +2904,10 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
     fun clearByokCloudAiConfig() {
         cloudAiChatJob?.cancel()
         cloudAiChatJob = null
+        cloudAiDjJob?.cancel()
+        cloudAiDjJob = null
+        cloudAiQuickActionJob?.cancel()
+        cloudAiQuickActionJob = null
         cloudModelProbeJob?.cancel()
         cloudModelProbeJob = null
         clearCachedCloudModelsInternal()
@@ -2629,6 +2915,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         val emptyCfg = StudioStorageRepository.ByokCloudAiConfig()
         byokCloudAiConfig = emptyCfg
         aiCopilotState = aiCopilotState.copy(
+            isCloudAiControlling = false,
             byokProviderId = emptyCfg.provider.id,
             byokProviderLabel = emptyCfg.provider.label,
             hasByokKey = false,
@@ -2659,29 +2946,17 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         }
         val autoApply = aiCopilotState.aiFullAccessEnabled || aiCopilotState.aiDjAutonomousEnabled
         if (autoApply) {
-            if (resolution.releaseLoops) {
-                releaseAiLoopWithCooldown(activeEngine, MixerDeckId.DECK_A, nowMs)
-                releaseAiLoopWithCooldown(activeEngine, MixerDeckId.DECK_B, nowMs)
-            }
-            activeEngine.applyDeckRemixSettings(
-                deck = MixerDeckId.DECK_A,
-                settings = resolution.plan.deckATarget,
+            applyFullRemixPlanInternal(
+                activeEngine = activeEngine,
+                snap = snap,
+                plan = resolution.plan,
+                releaseLoops = resolution.releaseLoops,
+                nowMs = nowMs,
                 applyStems = true,
                 applyEqAndFilter = true
             )
-            activeEngine.applyDeckRemixSettings(
-                deck = MixerDeckId.DECK_B,
-                settings = resolution.plan.deckBTarget,
-                applyStems = true,
-                applyEqAndFilter = true
-            )
-            resolution.plan.crossfaderTarget?.let { activeEngine.setCrossfader(it) }
-            resolution.plan.syncBpmTargetDeck?.let { syncDeck ->
-                if (snap.deckA.isLoaded && snap.deckB.isLoaded) {
-                    activeEngine.syncDeckBpm(syncDeck)
-                }
-            }
-            activeEngine.setStatusMessage("AI Copilot Auto-Applied: ${resolution.plan.archetypeLabel}")
+            val prefix = if (aiCopilotState.isCloudAiControlling) "Cloud AI" else "AI Copilot"
+            activeEngine.setStatusMessage("$prefix Auto-Applied: ${resolution.plan.archetypeLabel}")
         }
         return autoApply
     }
@@ -2778,7 +3053,13 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
                     allowRiserHpf = allowRiser
                 )
             }
-            if (isExitingAndWiping || engine !== activeEngine) return@launch
+            if (isExitingAndWiping || engine !== activeEngine) {
+                if (!isExitingAndWiping && aiCopilotState.isCloudReplyLoading) {
+                    aiCopilotState = aiCopilotState.copy(isCloudReplyLoading = false)
+                    syncSnapshot()
+                }
+                return@launch
+            }
             val cloudSuccess = cloudResult.getOrNull()
             val chosen = cloudSuccess?.resolution ?: localResolution
             val currentSnap = activeEngine.snapshotState()
@@ -3322,43 +3603,66 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         currentStyle: AiDjStyle,
         allowRiserHpf: Boolean
     ): Result<CloudRemixSuccess> = runCatching {
-        val systemPrompt = "You are a pro Studio AI DJ assistant. Respond ONLY with a compact JSON object " +
-            "matching {\"replyText\":string,\"archetypeLabel\":string,\"crossfader\":float(-1..1)|null," +
-            "\"releaseLoops\":bool,\"deckA\":{\"vocalsGain\":float(0..1.5),\"drumsGain\":float(0..1.5),\"harmonicsGain\":float(0..1.5)," +
-            "\"vocalsMuted\":bool,\"drumsMuted\":bool,\"harmonicsMuted\":bool,\"eqLowGain\":float(0.7..1.5),\"eqMidGain\":float(0.45..1.5)," +
-            "\"eqHighGain\":float(0.55..1.5),\"filterPosition\":float(-0.14..0.14)},\"deckB\":{...}}. " +
-            "Never create walkie-talkie sound: keep eqLowGain>=0.70 and filterPosition in [-0.14, 0.14], " +
+        val systemPrompt = "You are a pro Studio AI DJ with FULL real-time mixer access across all stems, EQ, filters, " +
+            "BPM-synced Beat FX, CDJ Slip Mode, beat loops, hot cues, vinyl brake, tempo, crossfader curve, and master stage. " +
+            "Respond ONLY with a compact JSON object matching {\"replyText\":string,\"archetypeLabel\":string," +
+            "\"crossfader\":float(-1..1)|null,\"crossfaderCurve\":\"CONSTANT_POWER\"|\"FAST_CUT\"|\"BASS_SWAP\"|null," +
+            "\"syncBpmTargetDeck\":\"DECK_A\"|\"DECK_B\"|\"NONE\"|null," +
+            "\"masterStereoWidth\":float(0.7..1.5)|null,\"masterClubBoost\":float(0..1)|null," +
+            "\"requestedStyle\":string|null,\"releaseLoops\":bool," +
+            "\"deckA\":{\"vocalsGain\":float(0..1.5),\"drumsGain\":float(0..1.5),\"harmonicsGain\":float(0..1.5)," +
+            "\"vocalsMuted\":bool,\"drumsMuted\":bool,\"harmonicsMuted\":bool,\"eqLowGain\":float(0.7..1.5)," +
+            "\"eqMidGain\":float(0.45..1.5),\"eqHighGain\":float(0.55..1.5),\"filterPosition\":float(-0.14..0.14)," +
+            "\"beatFxType\":\"OFF\"|\"DUB_ECHO\"|\"BEAT_REPEAT\"|\"HALL_REVERB\"|\"JET_FLANGER\"," +
+            "\"beatFxWet\":float(0..1),\"beatFxDivision\":\"1/4\"|\"1/2\"|\"3/4\"|\"1B\",\"slipMode\":bool," +
+            "\"loopBeats\":0|1|2|4|8|null,\"hotCueSlot\":0..3|null,\"vinylBrake\":bool|null,\"tempoPercent\":float(-16..16)|null,\"play\":bool|null}," +
+            "\"deckB\":{...}}. Never create walkie-talkie sound: keep eqLowGain>=0.70 and filterPosition in [-0.14, 0.14], " +
             "and enforce the 1-Vocal Rule (never play vocals on both decks simultaneously)."
+
+        fun safeJsonDouble(value: Float, fallback: Double = 0.0): Double =
+            if (value.isFinite()) value.toDouble() else fallback
 
         fun deckStateToJson(d: DeckUiState): JSONObject = JSONObject().apply {
             put("title", d.trackTitle.take(60))
-            put("bpm", d.effectiveBpm.toDouble())
-            put("vocalsGain", d.vocalsGain.toDouble())
-            put("drumsGain", d.drumsGain.toDouble())
-            put("harmonicsGain", d.harmonicsGain.toDouble())
+            put("bpm", safeJsonDouble(d.effectiveBpm, 120.0))
+            put("camelotKey", d.detectedCamelotKey)
+            put("isPlaying", d.isPlaying)
+            put("vocalsGain", safeJsonDouble(d.vocalsGain, 1.0))
+            put("drumsGain", safeJsonDouble(d.drumsGain, 1.0))
+            put("harmonicsGain", safeJsonDouble(d.harmonicsGain, 1.0))
             put("vocalsMuted", d.vocalsMuted)
             put("drumsMuted", d.drumsMuted)
             put("harmonicsMuted", d.harmonicsMuted)
-            put("eqLowGain", d.eqLowGain.toDouble())
-            put("eqMidGain", d.eqMidGain.toDouble())
-            put("eqHighGain", d.eqHighGain.toDouble())
-            put("filterPosition", d.filterPosition.toDouble())
+            put("eqLowGain", safeJsonDouble(d.eqLowGain, 1.0))
+            put("eqMidGain", safeJsonDouble(d.eqMidGain, 1.0))
+            put("eqHighGain", safeJsonDouble(d.eqHighGain, 1.0))
+            put("filterPosition", safeJsonDouble(d.filterPosition, 0.0))
+            put("beatFxType", d.beatFxType.name)
+            put("beatFxWet", safeJsonDouble(d.beatFxWet, 0.0))
+            put("beatFxDivision", d.beatFxDivision.label)
+            put("slipMode", d.slipModeEnabled)
+            put("activeLoopBeats", d.activeLoopBeats ?: 0)
         }
 
         val userStateContext = "Mix state: " + JSONObject().apply {
-            put("prompt", prompt.take(360))
+            put("prompt", prompt.take(400))
             put("leadDeck", leadDeck.name)
             put("style", currentStyle.label)
-            put("crossfader", snap.crossfader.toDouble())
+            put("aiDjPhase", aiDjPhase.name)
+            put("crossfader", safeJsonDouble(snap.crossfader, 0.5))
+            put("crossfaderCurve", snap.crossfaderCurve.name)
+            put("harmonicKeyMatch", snap.harmonicKeyMatch)
+            put("masterStereoWidth", safeJsonDouble(snap.masterStereoWidth, 1.0))
+            put("masterClubBoost", safeJsonDouble(snap.masterClubBoost, 0.0))
             put("deckATitle", snap.deckA.trackTitle.take(60))
             put("deckBTitle", snap.deckB.trackTitle.take(60))
-            put("deckABpm", snap.deckA.effectiveBpm.toDouble())
-            put("deckBBpm", snap.deckB.effectiveBpm.toDouble())
+            put("deckABpm", safeJsonDouble(snap.deckA.effectiveBpm, 120.0))
+            put("deckBBpm", safeJsonDouble(snap.deckB.effectiveBpm, 120.0))
             put("deckA", deckStateToJson(snap.deckA))
             put("deckB", deckStateToJson(snap.deckB))
-            put("bassClash", ears.bassClashScore.toDouble())
-            put("vocalClash", ears.vocalClashScore.toDouble())
-            put("mudScore", ears.mudScore.toDouble())
+            put("bassClash", safeJsonDouble(ears.bassClashScore, 0.0))
+            put("vocalClash", safeJsonDouble(ears.vocalClashScore, 0.0))
+            put("mudScore", safeJsonDouble(ears.mudScore, 0.0))
         }.toString()
 
         val safeApiKey = StudioStorageRepository.sanitizeHttpHeaderApiKey(cfg.apiKey)
@@ -3553,6 +3857,36 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         syncSnapshot()
     }
 
+    fun setDeckBeatFxType(deck: MixerDeckId, type: DeckBeatFxType) {
+        engine?.setDeckBeatFxType(deck, type)
+        syncSnapshot()
+    }
+
+    fun setDeckBeatFxWet(deck: MixerDeckId, wet: Float) {
+        engine?.setDeckBeatFxWet(deck, wet)
+        syncSnapshot()
+    }
+
+    fun setDeckBeatFxDivision(deck: MixerDeckId, division: BeatFxDivision) {
+        engine?.setDeckBeatFxDivision(deck, division)
+        syncSnapshot()
+    }
+
+    fun setDeckSlipMode(deck: MixerDeckId, enabled: Boolean) {
+        engine?.setDeckSlipMode(deck, enabled)
+        syncSnapshot()
+    }
+
+    fun setMasterStereoWidth(width: Float) {
+        engine?.setMasterStereoWidth(width)
+        syncSnapshot()
+    }
+
+    fun setMasterClubBoost(boost: Float) {
+        engine?.setMasterClubBoost(boost)
+        syncSnapshot()
+    }
+
     fun setCrossfader(value: Float) {
         engine?.setCrossfader(value)
         syncSnapshot()
@@ -3632,8 +3966,14 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             copilotInitJob = null
             cloudAiChatJob?.cancel()
             cloudAiChatJob = null
+            cloudAiDjJob?.cancel()
+            cloudAiDjJob = null
+            cloudAiQuickActionJob?.cancel()
+            cloudAiQuickActionJob = null
             cloudModelProbeJob?.cancel()
             cloudModelProbeJob = null
+            lastCloudAiDjSteerMs = 0L
+            cloudAiDjLastPhase = null
             clearCachedCloudModelsInternal()
             stopAutonomousAiDjLoopInternal()
             cancelAllSeparationJobs()
@@ -4015,14 +4355,21 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
             file.parentFile?.mkdirs()
             val bytes = arr.toString().toByteArray(Charsets.UTF_8)
             val tmpFile = File(file.parentFile, "${file.name}.tmp")
-            FileOutputStream(tmpFile).use { fos ->
-                fos.write(bytes)
-                fos.flush()
-                runCatching { fos.fd.sync() }
-            }
-            if (!tmpFile.renameTo(file)) {
-                tmpFile.copyTo(file, overwrite = true)
-                tmpFile.delete()
+            try {
+                FileOutputStream(tmpFile).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+                if (!tmpFile.renameTo(file)) {
+                    if (file.exists()) file.delete()
+                    if (!tmpFile.renameTo(file)) {
+                        tmpFile.copyTo(file, overwrite = true)
+                        tmpFile.delete()
+                    }
+                }
+            } finally {
+                if (tmpFile.exists()) runCatching { tmpFile.delete() }
             }
         }
     }
@@ -4093,6 +4440,7 @@ class SongMixerBetaViewModel(application: Application) : AndroidViewModel(applic
         private const val MAX_CLOUD_RESPONSE_BYTES = 256 * 1024
         private const val MAX_CLOUD_MODELS_TO_PROBE = 12
         private const val CLOUD_MODELS_CACHE_TTL_MS = 10 * 60 * 1000L
+        private const val CLOUD_AI_DJ_STEER_INTERVAL_MS = 12_000L
         private val BYOK_JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         @Volatile

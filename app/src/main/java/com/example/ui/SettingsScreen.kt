@@ -521,7 +521,8 @@ fun SettingsScreen(
 
                     // L/R Channel Balance
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        val balPct = (profile.lrBalance * 100f).roundToInt()
+                        val safeLrBal = if (profile.lrBalance.isFinite()) profile.lrBalance.coerceIn(-1f, 1f) else 0f
+                        val balPct = (safeLrBal * 100f).roundToInt()
                         val balText = when {
                             balPct < 0 -> "L ${-balPct}%"
                             balPct > 0 -> "R $balPct%"

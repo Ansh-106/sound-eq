@@ -10,7 +10,9 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.os.Process
 import com.example.data.YouTubeAudioSearchClient
+import com.example.model.BeatFxDivision
 import com.example.model.CrossfaderCurve
+import com.example.model.DeckBeatFxType
 import com.example.model.DeckControlMode
 import com.example.model.DeckUiState
 import com.example.model.MixerAudioEarsTelemetry
@@ -299,10 +301,16 @@ class SongMixerBetaEngine(
         private var magHistRow: Int = 0
         private var broadbandBurstAge: Int = 0
 
-        // Per-bin Wiener mask buffers
+        // Per-bin Wiener mask buffers + zero-alloc temporal & 3-bin frequency smoothers
         private val maskDrmArr = FloatArray(STFT_HALF_BINS)
         private val maskHrmArr = FloatArray(STFT_HALF_BINS)
         private val maskVocArr = FloatArray(STFT_HALF_BINS)
+        private val smoothMaskD = FloatArray(STFT_HALF_BINS)
+        private val smoothMaskH = FloatArray(STFT_HALF_BINS)
+        private val smoothMaskV = FloatArray(STFT_HALF_BINS)
+        private val freqSmoothV = FloatArray(STFT_HALF_BINS)
+        private val freqSmoothH = FloatArray(STFT_HALF_BINS)
+        private var maskSmoothPrimed: Boolean = false
 
         // Overlap-add output buffers (256-sample hop + 256-sample tail)
         private val olaTailL = FloatArray(STFT_HOP)
@@ -367,24 +375,26 @@ class SongMixerBetaEngine(
             for (k in 0 until STFT_HALF_BINS) {
                 val binHz = k.toFloat() * df
                 binHzArr[k] = binHz
-                // Sub-bass drums weight (< 160 Hz full, zero by 180 Hz)
+                // Sub-bass drums weight (< 125 Hz full, smooth taper to 175 Hz so HRM keeps musical warmth)
                 binSubWeight[k] = when {
-                    binHz <= 160f -> 1.0f
-                    binHz < 180f -> (180f - binHz) / 20f
+                    binHz <= 125f -> 1.0f
+                    binHz < 175f -> (175f - binHz) / 50f
                     else -> 0.0f
                 }
-                // High-end hi-hats / cymbals weight (> 6.5 kHz)
+                // High-end hi-hats / cymbals weight (> 6.8 kHz)
                 binHighDrumWeight[k] = when {
-                    binHz >= 6800f -> 1.0f
-                    binHz > 6300f -> (binHz - 6300f) / 500f
+                    binHz >= 7200f -> 1.0f
+                    binHz > 6400f -> (binHz - 6400f) / 800f
                     else -> 0.0f
                 }
-                // Vocal formant & consonant band (180 Hz - 6.5 kHz)
+                // Full-bandwidth studio vocal band: warm chest (115-175 Hz), full presence (175-6200 Hz),
+                // and silky studio vocal air (6.2-15.5 kHz) — eliminates cheap-speaker/telephone cutoff!
                 binVocalBandWeight[k] = when {
-                    binHz < 165f -> 0.0f
-                    binHz < 185f -> (binHz - 165f) / 20f
-                    binHz <= 5500f -> 1.0f
-                    binHz <= 6500f -> 1.0f - 0.65f * ((binHz - 5500f) / 1000f)
+                    binHz < 115f -> 0.0f
+                    binHz < 175f -> (binHz - 115f) / 60f
+                    binHz <= 6200f -> 1.0f
+                    binHz <= 11000f -> 1.0f - 0.55f * ((binHz - 6200f) / 4800f)
+                    binHz <= 15500f -> 0.45f * (1.0f - ((binHz - 11000f) / 4500f))
                     else -> 0.0f
                 }
             }
@@ -394,6 +404,7 @@ class SongMixerBetaEngine(
             hopIdx = 0
             magHistRow = 0
             broadbandBurstAge = 0
+            maskSmoothPrimed = false
             outSampleL = 0f
             outSampleR = 0f
             outEchoSampleL = 0f
@@ -426,6 +437,11 @@ class SongMixerBetaEngine(
                 maskDrmArr[k] = 0f
                 maskHrmArr[k] = 0f
                 maskVocArr[k] = 0f
+                smoothMaskD[k] = 0f
+                smoothMaskH[k] = 0f
+                smoothMaskV[k] = 0f
+                freqSmoothV[k] = 0f
+                freqSmoothH[k] = 0f
             }
         }
 
@@ -567,7 +583,7 @@ class SongMixerBetaEngine(
             val sH = if (needEchoSend && dropHarmonics > 0.02f) dropHarmonics.coerceAtMost(0.6f) else 0f
             val sV = if (needEchoSend && dropVocals > 0.02f) dropVocals.coerceAtMost(0.6f) else 0f
 
-            // 5. Compute mutually exclusive p=4 Wiener masks, hard vocal gate & Mid/Side stem mixing
+            // 5A. Compute smooth musical p=2.0 Wiener masks + temporal EMA smoothing (eliminates lo-fi warble)
             for (k in 0 until STFT_HALF_BINS) {
                 val reL = fftReL[k]
                 val imL = fftImL[k]
@@ -596,53 +612,120 @@ class SongMixerBetaEngine(
                 val highDrmW = binHighDrumWeight[k]
                 val vocBandW = binVocalBandWeight[k]
 
-                // Sharp center-coherence + HPSS harmonic gate for vocals (180 Hz - 6.5 kHz)
-                val midGate = smoothstep((midFrac - 0.54f) / 0.22f)
-                val rawVoc = vocBandW * midGate * (0.20f + 0.80f * hpssHarmRatio)
+                // Smooth center-coherence + HPSS harmonic gate for full-bandwidth vocals (115 Hz - 15.5 kHz)
+                val midGate = smoothstep((midFrac - 0.52f) / 0.24f)
+                val rawVoc = vocBandW * midGate * (0.24f + 0.76f * hpssHarmRatio)
 
-                // Formant-protected drum score: full <160 Hz and >6.5 kHz; mid 200-5.5 kHz ONLY <25 ms broadband spikes
-                val midBandPerc = if (binHz in 185f..6500f) midDrumGate * hpssPercRatio else 0.0f
-                val highBandPerc = highDrmW * (0.45f + 0.55f * hpssPercRatio)
-                val rawDrm = max(subW, max(midBandPerc, highBandPerc)).coerceIn(0f, 1.5f)
+                // Formant-protected drum score: punchy low kicks, mid percussion spikes & crisp hi-hats
+                val midBandPerc = if (binHz in 175f..6800f) midDrumGate * hpssPercRatio else 0.0f
+                val highBandPerc = highDrmW * (0.42f + 0.58f * hpssPercRatio)
+                val subPercWeight = subW * (0.68f + 0.32f * hpssPercRatio)
+                val rawDrm = max(subPercWeight, max(midBandPerc, highBandPerc)).coerceIn(0f, 1.5f)
 
-                // Harmonic instrument score: stereo side (> 16% sideFrac) + non-vocal steady content
-                val sideGate = smoothstep((sideFrac - 0.16f) / 0.22f)
-                val nonVocalSteady = (1.0f - vocBandW) * (1.0f - subW) * (1.0f - highDrmW * 0.65f) * hpssHarmRatio
-                val rawHrm = (sideGate * (1.0f - subW) * (1.0f - midDrumGate * 0.65f) + nonVocalSteady).coerceIn(0f, 1.5f)
+                // Warm full-range harmonic instrument score: stereo side + non-vocal steady + warm harmonic bass (>= 65 Hz)
+                val sideGate = smoothstep((sideFrac - 0.14f) / 0.22f)
+                val warmBassBody = if (binHz in 65f..175f) subW * 0.42f * hpssHarmRatio else 0.0f
+                val nonVocalSteady = (1.0f - vocBandW) * (1.0f - subW) * (1.0f - highDrmW * 0.60f) * hpssHarmRatio
+                val rawHrm = (sideGate * (1.0f - subW * 0.60f) * (1.0f - midDrumGate * 0.55f) + nonVocalSteady + warmBassBody)
+                    .coerceIn(0f, 1.5f)
 
-                // High-exponent Wiener normalization (p = 4.0)
-                val wD = rawDrm * rawDrm * rawDrm * rawDrm
-                val wH = rawHrm * rawHrm * rawHrm * rawHrm
-                val wV = rawVoc * rawVoc * rawVoc * rawVoc
+                // Musical p = 2.0 Wiener normalization (smooth transitions, zero harsh bin-chattering)
+                val wD = rawDrm * rawDrm
+                val wH = rawHrm * rawHrm
+                val wV = rawVoc * rawVoc
                 val wSum = wD + wH + wV
 
-                var maskD: Float
-                var maskH: Float
-                var maskV: Float
+                var targetD: Float
+                var targetH: Float
+                var targetV: Float
                 if (wSum > 1e-18f && wSum.isFinite()) {
                     val invSum = 1.0f / wSum
-                    maskD = wD * invSum
-                    maskH = wH * invSum
-                    maskV = wV * invSum
+                    targetD = wD * invSum
+                    targetH = wH * invSum
+                    targetV = wV * invSum
                 } else {
-                    maskD = if (subW >= 0.5f || highDrmW >= 0.5f) 1.0f else 0.0f
-                    maskH = 1.0f - maskD
-                    maskV = 0.0f
+                    targetD = if (subW >= 0.5f || highDrmW >= 0.5f) 1.0f else 0.0f
+                    targetH = 1.0f - targetD
+                    targetV = 0.0f
                 }
 
                 // Hard-gated vocal subtraction when VOC is muted and bin is vocal-dominated
-                if (vocHardMuted && rawVoc > 0.72f && midDrumGate < 0.5f && maskV < 0.96f) {
-                    val rem = maskD + maskH
+                if (vocHardMuted && rawVoc > 0.68f && midDrumGate < 0.5f && targetV < 0.96f) {
+                    val rem = targetD + targetH
                     val targetRem = 0.04f
                     if (rem > 1e-6f) {
                         val scale = targetRem / rem
-                        maskD *= scale
-                        maskH *= scale
+                        targetD *= scale
+                        targetH *= scale
                     } else {
-                        maskD = 0f
-                        maskH = targetRem
+                        targetD = 0f
+                        targetH = targetRem
                     }
-                    maskV = 0.96f
+                    targetV = 0.96f
+                }
+
+                // Temporal EMA smoothing across hops (fast drum attack, silky vocal/harmonic continuity)
+                if (!maskSmoothPrimed) {
+                    smoothMaskD[k] = targetD
+                    smoothMaskH[k] = targetH
+                    smoothMaskV[k] = targetV
+                } else {
+                    val dAlpha = if (targetD > smoothMaskD[k]) 0.72f else 0.48f
+                    val sDVal = smoothMaskD[k] + (targetD - smoothMaskD[k]) * dAlpha
+                    val sHVal = smoothMaskH[k] + (targetH - smoothMaskH[k]) * 0.56f
+                    val sVVal = smoothMaskV[k] + (targetV - smoothMaskV[k]) * 0.56f
+                    val sSum = sDVal + sHVal + sVVal
+                    if (sSum > 1e-6f) {
+                        val invS = 1.0f / sSum
+                        smoothMaskD[k] = sDVal * invS
+                        smoothMaskH[k] = sHVal * invS
+                        smoothMaskV[k] = sVVal * invS
+                    } else {
+                        smoothMaskD[k] = targetD
+                        smoothMaskH[k] = targetH
+                        smoothMaskV[k] = targetV
+                    }
+                }
+            }
+            maskSmoothPrimed = true
+
+            // 5B. Zero-alloc 3-bin frequency smoothing on VOC & HRM masks to kill metallic STFT ringing
+            for (k in 0 until STFT_HALF_BINS) {
+                val km = if (k > 0) k - 1 else 0
+                val kp = if (k < STFT_HALF_BINS - 1) k + 1 else STFT_HALF_BINS - 1
+                freqSmoothV[k] = 0.16f * smoothMaskV[km] + 0.68f * smoothMaskV[k] + 0.16f * smoothMaskV[kp]
+                freqSmoothH[k] = 0.16f * smoothMaskH[km] + 0.68f * smoothMaskH[k] + 0.16f * smoothMaskH[kp]
+            }
+
+            // 5C. Apply smoothed masks & Mid/Side stem reconstruction
+            for (k in 0 until STFT_HALF_BINS) {
+                val reL = fftReL[k]
+                val imL = fftImL[k]
+                val reR = fftReR[k]
+                val imR = fftImR[k]
+
+                val mRe = reL + reR
+                val mIm = imL + imR
+                val sRe = reL - reR
+                val sIm = imL - imR
+
+                val binHz = binHzArr[k]
+                val rawMD = smoothMaskD[k]
+                val rawMH = freqSmoothH[k]
+                val rawMV = freqSmoothV[k]
+                val mNormSum = rawMD + rawMH + rawMV
+                val maskD: Float
+                val maskH: Float
+                val maskV: Float
+                if (mNormSum > 1e-6f) {
+                    val invM = 1.0f / mNormSum
+                    maskD = rawMD * invM
+                    maskH = rawMH * invM
+                    maskV = rawMV * invM
+                } else {
+                    maskD = smoothMaskD[k]
+                    maskH = smoothMaskH[k]
+                    maskV = smoothMaskV[k]
                 }
 
                 maskDrmArr[k] = maskD
@@ -822,6 +905,294 @@ class SongMixerBetaEngine(
     }
 
     /**
+     * Strictly zero-allocation per-deck BPM-synced Pro DJ Beat FX processor.
+     * Supports Dub Echo, Beat Repeat (Roll), Hall Reverb, and Jet Flanger with
+     * smooth click-free wet crossfading and zero heap allocations per audio frame.
+     */
+    internal class DeckBeatFxProcessor(private val sampleRate: Int = OUTPUT_SAMPLE_RATE) {
+        private val delayL = FloatArray(BEAT_FX_BUF_FRAMES)
+        private val delayR = FloatArray(BEAT_FX_BUF_FRAMES)
+        private var writeIdx: Int = 0
+        private var repeatCapturedFrames: Int = 0
+        private var repeatReadPos: Int = 0
+        private var repeatActive: Boolean = false
+        private var dubLpL: Float = 0f
+        private var dubLpR: Float = 0f
+        private var dubHpL: Float = 0f
+        private var dubHpR: Float = 0f
+        private var flangerPhase: Double = 0.0
+
+        // Compact 4-comb + 2-allpass stereo Schroeder Hall Reverb (~96 KB per deck)
+        private val combLenL = intArrayOf(1557, 1617, 1491, 1422)
+        private val combLenR = intArrayOf(1580, 1640, 1514, 1445)
+        private val combBufL = Array(4) { i -> FloatArray(combLenL[i]) }
+        private val combBufR = Array(4) { i -> FloatArray(combLenR[i]) }
+        private val combIdxL = IntArray(4)
+        private val combIdxR = IntArray(4)
+        private val combDampL = FloatArray(4)
+        private val combDampR = FloatArray(4)
+        private val apLen = intArrayOf(225, 556)
+        private val apBufL = Array(2) { i -> FloatArray(apLen[i]) }
+        private val apBufR = Array(2) { i -> FloatArray(apLen[i]) }
+        private val apIdxL = IntArray(2)
+        private val apIdxR = IntArray(2)
+
+        var smoothWet: Float = 0f
+        var outL: Float = 0f
+        var outR: Float = 0f
+
+        fun reset() {
+            for (i in 0 until BEAT_FX_BUF_FRAMES) {
+                delayL[i] = 0f
+                delayR[i] = 0f
+            }
+            writeIdx = 0
+            repeatCapturedFrames = 0
+            repeatReadPos = 0
+            repeatActive = false
+            dubLpL = 0f
+            dubLpR = 0f
+            dubHpL = 0f
+            dubHpR = 0f
+            flangerPhase = 0.0
+            for (c in 0 until 4) {
+                val bL = combBufL[c]
+                for (i in bL.indices) bL[i] = 0f
+                val bR = combBufR[c]
+                for (i in bR.indices) bR[i] = 0f
+                combIdxL[c] = 0
+                combIdxR[c] = 0
+                combDampL[c] = 0f
+                combDampR[c] = 0f
+            }
+            for (a in 0 until 2) {
+                val bL = apBufL[a]
+                for (i in bL.indices) bL[i] = 0f
+                val bR = apBufR[a]
+                for (i in bR.indices) bR[i] = 0f
+                apIdxL[a] = 0
+                apIdxR[a] = 0
+            }
+            smoothWet = 0f
+            outL = 0f
+            outR = 0f
+        }
+
+        fun feedDryRingZeroAlloc(inL: Float, inR: Float) {
+            val safeInL = if (inL.isFinite()) inL else 0f
+            val safeInR = if (inR.isFinite()) inR else 0f
+            delayL[writeIdx] = safeInL
+            delayR[writeIdx] = safeInR
+            writeIdx++
+            if (writeIdx >= BEAT_FX_BUF_FRAMES) writeIdx = 0
+            repeatActive = false
+        }
+
+        fun processSampleZeroAlloc(
+            inL: Float,
+            inR: Float,
+            type: DeckBeatFxType,
+            targetWet: Float,
+            syncDelayFrames: Int,
+            bpm: Float
+        ) {
+            val safeInL = if (inL.isFinite()) inL else 0f
+            val safeInR = if (inR.isFinite()) inR else 0f
+            val effectiveTargetWet = if (type == DeckBeatFxType.OFF) {
+                0f
+            } else {
+                sanitizeFinite(targetWet, 0f).coerceIn(0f, 1f)
+            }
+            smoothWet += (effectiveTargetWet - smoothWet) * GAIN_SMOOTH_COEFF
+            if (type != DeckBeatFxType.BEAT_REPEAT) {
+                repeatActive = false
+            }
+
+            if (type == DeckBeatFxType.OFF && smoothWet < 1e-4f) {
+                smoothWet = 0f
+                delayL[writeIdx] = safeInL
+                delayR[writeIdx] = safeInR
+                writeIdx++
+                if (writeIdx >= BEAT_FX_BUF_FRAMES) writeIdx = 0
+                outL = safeInL
+                outR = safeInR
+                return
+            }
+
+            val delayFrames = syncDelayFrames.coerceIn(256, BEAT_FX_BUF_FRAMES - 64)
+            var wetL = safeInL
+            var wetR = safeInR
+
+            when (type) {
+                DeckBeatFxType.OFF -> {
+                    // Decay cleanly to dry
+                    wetL = safeInL
+                    wetR = safeInR
+                }
+                DeckBeatFxType.DUB_ECHO -> {
+                    var readIdx = writeIdx - delayFrames
+                    if (readIdx < 0) readIdx += BEAT_FX_BUF_FRAMES
+                    val tapL = delayL[readIdx]
+                    val tapR = delayR[readIdx]
+                    // Tape-warm band-limited ping-pong feedback (HP ~180 Hz, LP ~4.2 kHz)
+                    dubLpL += (tapL - dubLpL) * 0.42f
+                    dubLpR += (tapR - dubLpR) * 0.42f
+                    dubHpL += (dubLpL - dubHpL) * 0.025f
+                    dubHpR += (dubLpR - dubHpR) * 0.025f
+                    val fbL = (dubLpL - dubHpL) * 0.56f
+                    val fbR = (dubLpR - dubHpR) * 0.56f
+                    // Cross-channel ping-pong echo for wide club space
+                    val nextL = safeInL + fbR
+                    val nextR = safeInR + fbL
+                    delayL[writeIdx] = if (abs(nextL) < 1e-6f) 0f else nextL.coerceIn(-1.5f, 1.5f)
+                    delayR[writeIdx] = if (abs(nextR) < 1e-6f) 0f else nextR.coerceIn(-1.5f, 1.5f)
+                    writeIdx++
+                    if (writeIdx >= BEAT_FX_BUF_FRAMES) writeIdx = 0
+                    wetL = safeInL + tapL * 0.85f
+                    wetR = safeInR + tapR * 0.85f
+                }
+                DeckBeatFxType.BEAT_REPEAT -> {
+                    if (!repeatActive) {
+                        repeatActive = true
+                        repeatCapturedFrames = delayFrames
+                        repeatReadPos = 0
+                    } else if (repeatCapturedFrames != delayFrames) {
+                        repeatCapturedFrames = delayFrames
+                        if (repeatReadPos >= repeatCapturedFrames) {
+                            repeatReadPos %= repeatCapturedFrames
+                        }
+                    }
+                    val capLen = repeatCapturedFrames.coerceIn(256, BEAT_FX_BUF_FRAMES - 64)
+                    var readIdx = writeIdx - capLen + repeatReadPos
+                    while (readIdx < 0) readIdx += BEAT_FX_BUF_FRAMES
+                    while (readIdx >= BEAT_FX_BUF_FRAMES) readIdx -= BEAT_FX_BUF_FRAMES
+                    val repL = delayL[readIdx]
+                    val repR = delayR[readIdx]
+                    // Keep feeding live ring buffer when wet < 0.15 so next roll trigger has fresh audio
+                    if (smoothWet < 0.15f) {
+                        delayL[writeIdx] = safeInL
+                        delayR[writeIdx] = safeInR
+                        writeIdx++
+                        if (writeIdx >= BEAT_FX_BUF_FRAMES) writeIdx = 0
+                    }
+                    repeatReadPos++
+                    if (repeatReadPos >= capLen) repeatReadPos = 0
+                    // 2 ms edge crossfade at roll wrap to eliminate loop clicks
+                    val edgeEnv = when {
+                        repeatReadPos < 96 -> repeatReadPos / 96.0f
+                        repeatReadPos > capLen - 96 -> (capLen - repeatReadPos) / 96.0f
+                        else -> 1.0f
+                    }
+                    wetL = repL * edgeEnv + safeInL * (1.0f - edgeEnv) * 0.25f
+                    wetR = repR * edgeEnv + safeInR * (1.0f - edgeEnv) * 0.25f
+                }
+                DeckBeatFxType.HALL_REVERB -> {
+                    val monoSend = (safeInL + safeInR) * 0.22f
+                    var sumL = 0f
+                    var sumR = 0f
+                    for (c in 0 until 4) {
+                        val bL = combBufL[c]
+                        val iL = combIdxL[c]
+                        val yL = bL[iL]
+                        val dL = combDampL[c] + (yL - combDampL[c]) * 0.35f
+                        combDampL[c] = dL
+                        val nL = monoSend + dL * 0.80f
+                        bL[iL] = if (abs(nL) < 1e-6f) 0f else nL.coerceIn(-1.5f, 1.5f)
+                        val nextIL = iL + 1
+                        combIdxL[c] = if (nextIL >= bL.size) 0 else nextIL
+                        sumL += yL
+
+                        val bR = combBufR[c]
+                        val iR = combIdxR[c]
+                        val yR = bR[iR]
+                        val dR = combDampR[c] + (yR - combDampR[c]) * 0.35f
+                        combDampR[c] = dR
+                        val nR = monoSend + dR * 0.80f
+                        bR[iR] = if (abs(nR) < 1e-6f) 0f else nR.coerceIn(-1.5f, 1.5f)
+                        val nextIR = iR + 1
+                        combIdxR[c] = if (nextIR >= bR.size) 0 else nextIR
+                        sumR += yR
+                    }
+                    var apOutL = sumL
+                    var apOutR = sumR
+                    for (a in 0 until 2) {
+                        val bL = apBufL[a]
+                        val iL = apIdxL[a]
+                        val bufL = bL[iL]
+                        val yL = -apOutL + bufL
+                        bL[iL] = (apOutL + bufL * 0.5f).coerceIn(-1.5f, 1.5f)
+                        val nextIL = iL + 1
+                        apIdxL[a] = if (nextIL >= bL.size) 0 else nextIL
+                        apOutL = yL
+
+                        val bR = apBufR[a]
+                        val iR = apIdxR[a]
+                        val bufR = bR[iR]
+                        val yR = -apOutR + bufR
+                        bR[iR] = (apOutR + bufR * 0.5f).coerceIn(-1.5f, 1.5f)
+                        val nextIR = iR + 1
+                        apIdxR[a] = if (nextIR >= bR.size) 0 else nextIR
+                        apOutR = yR
+                    }
+                    wetL = safeInL * 0.72f + apOutL * 0.55f
+                    wetR = safeInR * 0.72f + apOutR * 0.55f
+                }
+                DeckBeatFxType.JET_FLANGER -> {
+                    val safeBpm = sanitizeFinite(bpm, 120f).coerceIn(60f, 200f)
+                    // 1 full jet sweep per 4 beats
+                    val lfoHz = (safeBpm / 60.0) * 0.25
+                    flangerPhase += (2.0 * PI * lfoHz) / sampleRate.toDouble()
+                    if (flangerPhase >= 2.0 * PI) flangerPhase -= 2.0 * PI
+                    val lfoL = 0.5 + 0.5 * sin(flangerPhase)
+                    val lfoR = 0.5 + 0.5 * sin(flangerPhase + 1.15) // stereo phase offset
+                    val minD = 0.0008 * sampleRate
+                    val spanD = 0.0058 * sampleRate
+                    val dL = minD + spanD * lfoL
+                    val dR = minD + spanD * lfoR
+                    val tapL = readDelayLinear(delayL, dL)
+                    val tapR = readDelayLinear(delayR, dR)
+                    val nextL = safeInL + tapL * 0.52f
+                    val nextR = safeInR + tapR * 0.52f
+                    delayL[writeIdx] = if (abs(nextL) < 1e-6f) 0f else nextL.coerceIn(-1.5f, 1.5f)
+                    delayR[writeIdx] = if (abs(nextR) < 1e-6f) 0f else nextR.coerceIn(-1.5f, 1.5f)
+                    writeIdx++
+                    if (writeIdx >= BEAT_FX_BUF_FRAMES) writeIdx = 0
+                    wetL = safeInL * 0.65f + tapL * 0.65f
+                    wetR = safeInR * 0.65f + tapR * 0.65f
+                }
+            }
+
+            // Keep fresh ring buffer history when in non-delay modes so BEAT_REPEAT always captures live audio
+            if (type == DeckBeatFxType.HALL_REVERB || type == DeckBeatFxType.OFF) {
+                delayL[writeIdx] = safeInL
+                delayR[writeIdx] = safeInR
+                writeIdx++
+                if (writeIdx >= BEAT_FX_BUF_FRAMES) writeIdx = 0
+            }
+
+            val dry = 1.0f - smoothWet
+            outL = safeInL * dry + wetL * smoothWet
+            outR = safeInR * dry + wetR * smoothWet
+        }
+
+        private fun readDelayLinear(buf: FloatArray, delaySamples: Double): Float {
+            val safeDelay = if (delaySamples.isFinite()) {
+                delaySamples.coerceIn(1.0, (BEAT_FX_BUF_FRAMES - 2).toDouble())
+            } else {
+                1.0
+            }
+            val dInt = safeDelay.toInt()
+            val frac = (safeDelay - dInt).toFloat()
+            var idx0 = writeIdx - dInt
+            if (idx0 < 0) idx0 += BEAT_FX_BUF_FRAMES
+            if (idx0 >= BEAT_FX_BUF_FRAMES) idx0 -= BEAT_FX_BUF_FRAMES
+            var idx1 = idx0 - 1
+            if (idx1 < 0) idx1 += BEAT_FX_BUF_FRAMES
+            return buf[idx0] + (buf[idx1] - buf[idx0]) * frac
+        }
+    }
+
+    /**
      * Mutable zero-allocation per-deck playback + DSP state.
      */
     internal class DeckChannel(val deckId: MixerDeckId) {
@@ -836,12 +1207,21 @@ class SongMixerBetaEngine(
         @Volatile var firstAudibleFrame: Int = 0
         @Volatile var playheadFrame: Double = 0.0
         @Volatile var detectedBpm: Float = 120.0f
+        @Volatile var detectedCamelotKey: String = ""
         @Volatile var tempoPercent: Float = 0.0f
         @Volatile var pitchBendPercent: Float = 0.0f
         @Volatile var vinylBrakeActive: Boolean = false
         @Volatile var isSynced: Boolean = false
         @Volatile var controlMode: DeckControlMode = DeckControlMode.STEMS
         var brakeSpeedFactor: Float = 1.0f
+
+        // Industry Pro DJ: CDJ Slip Mode + Per-Deck Beat-Synced FX
+        @Volatile var slipModeEnabled: Boolean = false
+        var slipGhostFrame: Double = 0.0
+        @Volatile var beatFxType: DeckBeatFxType = DeckBeatFxType.OFF
+        @Volatile var beatFxWet: Float = 0.0f
+        @Volatile var beatFxDivision: BeatFxDivision = BeatFxDivision.HALF
+        val beatFxProcessor = DeckBeatFxProcessor(OUTPUT_SAMPLE_RATE)
 
         // 3-Stem gains (0.0..1.5) & mute/solo
         @Volatile var drumsGain: Float = 1.0f
@@ -1034,6 +1414,7 @@ class SongMixerBetaEngine(
             highSplitFilter.resetState()
             sweepFilter.resetState()
             stftSeparator.reset()
+            beatFxProcessor.reset()
             lastComputedFilterPos = Float.NaN
             lastSweepModeSign = 0
             lastSampleUsedNeural = false
@@ -1068,32 +1449,38 @@ class SongMixerBetaEngine(
             bpm: Float,
             onlineSource: Boolean = false,
             waveformBars: FloatArray = DeckUiState.EMPTY_WAVEFORM,
-            firstAudibleFrame: Int = 0
+            firstAudibleFrame: Int = 0,
+            camelotKey: String = ""
         ) {
-            val raf = RandomAccessFile(file, "r")
             val cappedWaveform = if (waveformBars.size <= DeckUiState.MAX_WAVEFORM_BARS) {
                 waveformBars
             } else {
                 waveformBars.copyOf(DeckUiState.MAX_WAVEFORM_BARS)
             }
             val safeFirstAudible = firstAudibleFrame.coerceIn(0, (frames - 1).coerceAtLeast(0))
+            val raf = RandomAccessFile(file, "r")
+            var rafAttached = false
 
             var oldFilesToDelete: List<File?> = emptyList()
             var oldChannelsToClose: List<java.io.Closeable?> = emptyList()
-            synchronized(ioLock) {
-                val (files, closeables) = detachBackingLocked()
-                oldFilesToDelete = files
-                oldChannelsToClose = closeables
-                pcmStream.attach(raf, frames)
-                testPcmArray = null
-                cacheFile = file
-                waveformPreview = cappedWaveform
-                totalFrames = frames
-                this.firstAudibleFrame = safeFirstAudible
-                playheadFrame = safeFirstAudible.toDouble()
+            try {
+                synchronized(ioLock) {
+                    val (files, closeables) = detachBackingLocked()
+                    oldFilesToDelete = files
+                    oldChannelsToClose = closeables
+                    pcmStream.attach(raf, frames)
+                    rafAttached = true
+                    testPcmArray = null
+                    cacheFile = file
+                    waveformPreview = cappedWaveform
+                    totalFrames = frames
+                    this.firstAudibleFrame = safeFirstAudible
+                    playheadFrame = safeFirstAudible.toDouble()
+                    slipGhostFrame = safeFirstAudible.toDouble()
                 trackTitle = title
                 isOnlineSource = onlineSource
                 detectedBpm = sanitizeFinite(bpm, 120f).coerceIn(65f, 185f)
+                detectedCamelotKey = camelotKey
                 tempoPercent = 0f
                 pitchBendPercent = 0f
                 vinylBrakeActive = false
@@ -1102,13 +1489,19 @@ class SongMixerBetaEngine(
                 activeLoopBeats = 0
                 loopStartFrame = 0.0
                 loopEndFrame = 0.0
+                beatFxType = DeckBeatFxType.OFF
+                beatFxWet = 0f
                 for (i in 0 until 4) hotCuesMs[i] = -1L
                 isPlaying = false
                 isLoading = false
                 isLoaded = frames > 0
-                neuralSwapFadeRemaining = 0
-                trackGeneration++
-                resetDspState()
+                    neuralSwapFadeRemaining = 0
+                    trackGeneration++
+                    resetDspState()
+                }
+            } catch (t: Throwable) {
+                if (!rafAttached) runCatching { raf.close() }
+                throw t
             }
             closeQuietlyAndDelete(oldChannelsToClose, oldFilesToDelete)
         }
@@ -1243,6 +1636,7 @@ class SongMixerBetaEngine(
             bpm: Float
         ) {
             val detectedFirstAudible = findFirstAudibleFrame(interleavedStereo)
+            val detectedKey = detectCamelotKeyFromStereoPcm(interleavedStereo, OUTPUT_SAMPLE_RATE)
             var oldFilesToDelete: List<File?> = emptyList()
             var oldChannelsToClose: List<java.io.Closeable?> = emptyList()
             synchronized(ioLock) {
@@ -1254,13 +1648,17 @@ class SongMixerBetaEngine(
                 totalFrames = interleavedStereo.size / 2
                 firstAudibleFrame = detectedFirstAudible.coerceIn(0, (totalFrames - 1).coerceAtLeast(0))
                 playheadFrame = 0.0
+                slipGhostFrame = 0.0
                 trackTitle = title
                 detectedBpm = sanitizeFinite(bpm, 120f).coerceIn(65f, 185f)
+                detectedCamelotKey = detectedKey
                 tempoPercent = 0f
                 isSynced = false
                 activeLoopBeats = 0
                 loopStartFrame = 0.0
                 loopEndFrame = 0.0
+                beatFxType = DeckBeatFxType.OFF
+                beatFxWet = 0f
                 for (i in 0 until 4) hotCuesMs[i] = -1L
                 isPlaying = false
                 isLoading = false
@@ -1284,6 +1682,7 @@ class SongMixerBetaEngine(
                 sum.coerceIn(-32768, 32767).toShort()
             }
             val detectedFirstAudible = findFirstAudibleFrame(mixInterleaved)
+            val detectedKey = detectCamelotKeyFromStereoPcm(mixInterleaved, OUTPUT_SAMPLE_RATE)
             var oldFilesToDelete: List<File?> = emptyList()
             var oldChannelsToClose: List<java.io.Closeable?> = emptyList()
             synchronized(ioLock) {
@@ -1302,13 +1701,17 @@ class SongMixerBetaEngine(
                 hasNeuralThreeStems = frames > 1
                 lastSampleUsedNeural = hasNeuralThreeStems
                 playheadFrame = 0.0
+                slipGhostFrame = 0.0
                 trackTitle = title
                 detectedBpm = sanitizeFinite(bpm, 120f).coerceIn(65f, 185f)
+                detectedCamelotKey = detectedKey
                 tempoPercent = 0f
                 isSynced = false
                 activeLoopBeats = 0
                 loopStartFrame = 0.0
                 loopEndFrame = 0.0
+                beatFxType = DeckBeatFxType.OFF
+                beatFxWet = 0f
                 for (i in 0 until 4) hotCuesMs[i] = -1L
                 isPlaying = false
                 isLoading = false
@@ -1334,9 +1737,15 @@ class SongMixerBetaEngine(
                 totalFrames = 0
                 firstAudibleFrame = 0
                 playheadFrame = 0.0
+                slipGhostFrame = 0.0
+                slipModeEnabled = false
+                beatFxType = DeckBeatFxType.OFF
+                beatFxWet = 0.0f
+                beatFxDivision = BeatFxDivision.HALF
                 peakLevel = 0f
                 trackTitle = ""
                 detectedBpm = 120.0f
+                detectedCamelotKey = ""
                 tempoPercent = 0.0f
                 pitchBendPercent = 0.0f
                 vinylBrakeActive = false
@@ -1516,8 +1925,13 @@ class SongMixerBetaEngine(
             durationMs = durationMs(),
             positionMs = positionMs(),
             detectedBpm = detectedBpm,
+            detectedCamelotKey = detectedCamelotKey,
             tempoPercent = tempoPercent,
             isSynced = isSynced,
+            slipModeEnabled = slipModeEnabled,
+            beatFxType = beatFxType,
+            beatFxWet = beatFxWet,
+            beatFxDivision = beatFxDivision,
             controlMode = controlMode,
             drumsGain = drumsGain,
             harmonicsGain = harmonicsGain,
@@ -1574,6 +1988,10 @@ class SongMixerBetaEngine(
         private set
     @Volatile var duckGain: Float = 1.0f
         private set
+    @Volatile var masterStereoWidth: Float = 1.0f
+        private set
+    @Volatile var masterClubBoost: Float = 0.0f
+        private set
 
     init {
         pruneStaleCacheFiles()
@@ -1598,13 +2016,15 @@ class SongMixerBetaEngine(
     // Pre-allocated crossfader gain pair scratch array [gainA, gainB, lowGainA, lowGainB]
     private val cfGainsScratch = FloatArray(4)
 
-    // Per-sample smoothed crossfader & master duck gains (0-alloc, ~13.9 ms one-pole)
+    // Per-sample smoothed crossfader & master duck/width/maximizer gains (0-alloc, ~13.9 ms one-pole)
     private var crossfaderSmoothInitialized: Boolean = false
     private var smoothCfGainA: Float = 0.7071f
     private var smoothCfGainB: Float = 0.7071f
     private var smoothCfLowGainA: Float = 0.7071f
     private var smoothCfLowGainB: Float = 0.7071f
     private var smoothMasterDuck: Float = 1.0f
+    private var smoothMasterWidth: Float = 1.0f
+    private var smoothMasterClubBoost: Float = 0.0f
 
     /**
      * Zero-allocation real-time acoustic listener ("AI Ears") running directly inside
@@ -1861,6 +2281,10 @@ class SongMixerBetaEngine(
         automixTargetDeck = automixTargetDeck,
         automixProgress = automixProgress,
         masterPeakLevel = masterPeakLevel,
+        masterStereoWidth = masterStereoWidth,
+        masterClubBoost = masterClubBoost,
+        harmonicKeyMatch = deckA.isLoaded && deckB.isLoaded &&
+            areCamelotKeysCompatible(deckA.detectedCamelotKey, deckB.detectedCamelotKey),
         audioSessionId = activeAudioSessionId,
         statusMessage = statusMessage
     )
@@ -2042,7 +2466,12 @@ class SongMixerBetaEngine(
                 return false
             }
             extractor.selectTrack(audioTrackIdx)
-            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: return false
+            val mime = inputFormat.getString(MediaFormat.KEY_MIME)
+            if (mime == null) {
+                ch.isLoading = false
+                statusMessage = "Unsupported audio track format."
+                return false
+            }
             val srcRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8000, 192000)
             } else {
@@ -2082,6 +2511,11 @@ class SongMixerBetaEngine(
             var secPeakAccum = 0f
             var secSampleCounter = 0
 
+            // Compact 4096-sample mono capture window (16 KB) for Auto Camelot Key detection
+            val keyWindow = FloatArray(CAMELOT_WINDOW_SAMPLES)
+            var keyWindowCount = 0
+            var keyWindowCapturedBody = false
+
             // Resampler state & small reusable byte write buffer (16 KB)
             var resamplePhase = 0.0
             var prevL = 0f
@@ -2090,10 +2524,13 @@ class SongMixerBetaEngine(
             var writePos = 0
 
             BufferedOutputStream(FileOutputStream(tempFile), 32768).use { fos ->
+                var consecutiveIdlePolls = 0
                 while (!outputEos && outFramesWritten < maxFrames && !isReleased) {
+                    var madeProgress = false
                     if (!inputEos) {
                         val inIdx = codec.dequeueInputBuffer(10_000L)
                         if (inIdx >= 0) {
+                            madeProgress = true
                             val inBuf = codec.getInputBuffer(inIdx)
                             if (inBuf != null) {
                                 val sampleSize = extractor.readSampleData(inBuf, 0)
@@ -2112,6 +2549,7 @@ class SongMixerBetaEngine(
                     val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
                     when {
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            madeProgress = true
                             val outFmt = codec.outputFormat
                             if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                                 actualRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8000, 192000)
@@ -2121,6 +2559,7 @@ class SongMixerBetaEngine(
                             }
                         }
                         outIdx >= 0 -> {
+                            madeProgress = true
                             val outBuf = codec.getOutputBuffer(outIdx)
                             if (outBuf != null && bufferInfo.size > 0) {
                                 outBuf.position(bufferInfo.offset)
@@ -2179,6 +2618,15 @@ class SongMixerBetaEngine(
                                                 onsetSampleCounter = 0
                                             }
                                         }
+                                        if (firstAudibleFrame >= 0) {
+                                            if (!keyWindowCapturedBody && outFramesWritten >= firstAudibleFrame + OUTPUT_SAMPLE_RATE * 15) {
+                                                keyWindowCapturedBody = true
+                                                keyWindowCount = 0
+                                            }
+                                            if (keyWindowCount < CAMELOT_WINDOW_SAMPLES) {
+                                                keyWindow[keyWindowCount++] = mono
+                                            }
+                                        }
                                         resamplePhase += rateStep
                                     }
                                     resamplePhase -= 1.0
@@ -2192,6 +2640,11 @@ class SongMixerBetaEngine(
                                 outputEos = true
                             }
                         }
+                    }
+                    if (madeProgress) {
+                        consecutiveIdlePolls = 0
+                    } else if (++consecutiveIdlePolls >= 500) {
+                        break
                     }
                 }
                 if (writePos > 0) {
@@ -2216,6 +2669,7 @@ class SongMixerBetaEngine(
 
             val bpm = knownBpm?.takeIf { it.isFinite() && it in 60f..195f }
                 ?: estimateBpmFromOnsetEnvelope(onsetEnergy, onsetCount)
+            val detectedKey = detectCamelotKeyFromMonoWindow(keyWindow, keyWindowCount, OUTPUT_SAMPLE_RATE)
             val cleanTitle = displayTitle.substringBeforeLast('.').trim().take(48)
                 .ifBlank { if (onlineSource) "YouTube Audio" else "Local Track" }
             ch.attachMappedFile(
@@ -2225,9 +2679,11 @@ class SongMixerBetaEngine(
                 bpm = bpm,
                 onlineSource = onlineSource,
                 waveformBars = waveformBars,
-                firstAudibleFrame = if (firstAudibleFrame >= 0) firstAudibleFrame else 0
+                firstAudibleFrame = if (firstAudibleFrame >= 0) firstAudibleFrame else 0,
+                camelotKey = detectedKey
             )
-            statusMessage = "Loaded \"$cleanTitle\" (${String.format(java.util.Locale.US, "%.1f", bpm)} BPM)"
+            val keyTag = if (detectedKey.isNotEmpty()) " • $detectedKey" else ""
+            statusMessage = "Loaded \"$cleanTitle\" (${String.format(java.util.Locale.US, "%.1f", bpm)} BPM$keyTag)"
             return true
         } catch (t: Throwable) {
             runCatching { tempFile.delete() }
@@ -2547,8 +3003,9 @@ class SongMixerBetaEngine(
     }
 
     /**
-     * Applies a full [RemixDeckSettings] target (`VOC`/`DRM`/`HRM`, mutes, 3-band EQ, `LPF/HPF`)
-     * cleanly using the engine's existing per-sample smoothers.
+     * Applies a full [RemixDeckSettings] target (`VOC`/`DRM`/`HRM`, mutes, 3-band EQ, `LPF/HPF`,
+     * Beat FX, Slip Mode, tempo, vinyl brake, hot cue, loop, play state) cleanly using the engine's
+     * per-sample smoothers.
      */
     fun applyDeckRemixSettings(
         deck: MixerDeckId,
@@ -2573,6 +3030,105 @@ class SongMixerBetaEngine(
             ch.eqMidGain = sanitizeFinite(settings.eqMidGain, 1.0f).coerceIn(0f, MAX_STEM_GAIN)
             ch.eqHighGain = sanitizeFinite(settings.eqHighGain, 1.0f).coerceIn(0f, MAX_STEM_GAIN)
             ch.filterPosition = sanitizeFinite(settings.filterPosition, 0f).coerceIn(-1f, 1f)
+        }
+        settings.beatFxType?.let { fxType ->
+            val targetWet = settings.beatFxWet ?: if (fxType == DeckBeatFxType.OFF) 0f else ch.beatFxWet.coerceAtLeast(0.45f)
+            setDeckBeatFx(
+                deck = deck,
+                type = fxType,
+                wet = targetWet,
+                division = settings.beatFxDivision ?: ch.beatFxDivision
+            )
+        } ?: run {
+            settings.beatFxWet?.let { setDeckBeatFxWet(deck, it) }
+            settings.beatFxDivision?.let { setDeckBeatFxDivision(deck, it) }
+        }
+        settings.slipModeEnabled?.let { setDeckSlipMode(deck, it) }
+        settings.tempoPercent?.let { setTempoPercent(deck, it) }
+        settings.vinylBrakeActive?.let { setVinylBrake(deck, it) }
+        settings.triggerHotCueSlot?.let { slot ->
+            if (slot in 0..3) {
+                populateSmartHotCuesIfEmpty(deck)
+                jumpToHotCueIfSet(deck, slot)
+            }
+        }
+        settings.loopBeats?.let { beats -> setAutoLoopBeats(deck, beats) }
+        settings.playState?.let { shouldPlay ->
+            if (shouldPlay && ch.isLoaded && !ch.isPlaying) {
+                togglePlayPause(deck)
+            } else if (!shouldPlay && ch.isPlaying) {
+                pauseDeck(deck)
+            }
+        }
+    }
+
+    fun setDeckBeatFx(
+        deck: MixerDeckId,
+        type: DeckBeatFxType,
+        wet: Float? = null,
+        division: BeatFxDivision? = null
+    ) {
+        val ch = channelFor(deck)
+        val wasBeatRepeat = ch.beatFxType == DeckBeatFxType.BEAT_REPEAT
+        ch.beatFxType = type
+        if (division != null) {
+            ch.beatFxDivision = division
+        }
+        if (type == DeckBeatFxType.OFF) {
+            ch.beatFxWet = 0f
+            if (wasBeatRepeat) snapSlipPlayheadIfArmed(ch)
+        } else {
+            val resolvedWet = wet ?: if (ch.beatFxWet < 0.05f) 0.48f else ch.beatFxWet
+            ch.beatFxWet = sanitizeFinite(resolvedWet, 0.48f).coerceIn(0f, 1f)
+            if (wasBeatRepeat && type != DeckBeatFxType.BEAT_REPEAT) {
+                snapSlipPlayheadIfArmed(ch)
+            }
+        }
+    }
+
+    fun setDeckBeatFxType(deck: MixerDeckId, type: DeckBeatFxType) {
+        setDeckBeatFx(deck = deck, type = type)
+    }
+
+    fun setDeckBeatFxWet(deck: MixerDeckId, wet: Float) {
+        val ch = channelFor(deck)
+        val clamped = sanitizeFinite(wet, 0f).coerceIn(0f, 1f)
+        ch.beatFxWet = clamped
+        if (clamped <= 0.005f && ch.beatFxType == DeckBeatFxType.BEAT_REPEAT) {
+            snapSlipPlayheadIfArmed(ch)
+        }
+    }
+
+    fun setDeckBeatFxDivision(deck: MixerDeckId, division: BeatFxDivision) {
+        channelFor(deck).beatFxDivision = division
+    }
+
+    fun setDeckSlipMode(deck: MixerDeckId, enabled: Boolean) {
+        val ch = channelFor(deck)
+        ch.slipModeEnabled = enabled
+        if (enabled) {
+            ch.slipGhostFrame = ch.playheadFrame
+        }
+    }
+
+    fun setMasterStereoWidth(width: Float) {
+        masterStereoWidth = sanitizeFinite(width, 1.0f).coerceIn(MIN_MASTER_STEREO_WIDTH, MAX_MASTER_STEREO_WIDTH)
+    }
+
+    fun setMasterClubBoost(boost: Float) {
+        masterClubBoost = sanitizeFinite(boost, 0.0f).coerceIn(0.0f, 1.0f)
+    }
+
+    private fun snapSlipPlayheadIfArmed(ch: DeckChannel) {
+        synchronized(ch.ioLock) {
+            if (!ch.slipModeEnabled || !ch.isLoaded || ch.totalFrames <= 1) return
+            val maxFrame = (ch.totalFrames - 1).toDouble()
+            val ghost = ch.slipGhostFrame.coerceIn(0.0, maxFrame)
+            if (ghost > ch.playheadFrame + 256.0) {
+                ch.armMicroFadeJump()
+                ch.playheadFrame = ghost
+                ch.stftSeparator.reset()
+            }
         }
     }
 
@@ -2687,6 +3243,7 @@ class SongMixerBetaEngine(
             ch.activeLoopBeats = 0
             ch.loopStartFrame = 0.0
             ch.loopEndFrame = 0.0
+            snapSlipPlayheadIfArmed(ch)
             return
         }
         setAutoLoopBeats(deck, beats)
@@ -2699,9 +3256,11 @@ class SongMixerBetaEngine(
         val ch = channelFor(deck)
         if (!ch.isLoaded) return
         if (beats <= 0) {
+            val wasActive = ch.activeLoopBeats > 0
             ch.activeLoopBeats = 0
             ch.loopStartFrame = 0.0
             ch.loopEndFrame = 0.0
+            if (wasActive) snapSlipPlayheadIfArmed(ch)
             return
         }
         if (beats !in intArrayOf(1, 2, 4, 8)) return
@@ -2710,6 +3269,9 @@ class SongMixerBetaEngine(
         val start = ch.playheadFrame.coerceIn(0.0, (ch.totalFrames - 1).coerceAtLeast(0).toDouble())
         val end = (start + loopLenFrames).coerceAtMost(ch.totalFrames.toDouble())
         if (end - start >= 512.0) {
+            if (ch.activeLoopBeats <= 0) {
+                ch.slipGhostFrame = start
+            }
             ch.loopStartFrame = start
             ch.loopEndFrame = end
             ch.activeLoopBeats = beats
@@ -2721,9 +3283,11 @@ class SongMixerBetaEngine(
      */
     fun forceDisableAutoLoop(deck: MixerDeckId) {
         val ch = channelFor(deck)
+        val wasActive = ch.activeLoopBeats > 0
         ch.activeLoopBeats = 0
         ch.loopStartFrame = 0.0
         ch.loopEndFrame = 0.0
+        if (wasActive) snapSlipPlayheadIfArmed(ch)
     }
 
     fun setCrossfader(value: Float) {
@@ -2876,6 +3440,9 @@ class SongMixerBetaEngine(
         val targetLowGainA = cfGainsScratch[2]
         val targetLowGainB = cfGainsScratch[3]
         val targetMasterDuck = sanitizeFinite(duckGain, 1.0f).coerceIn(0.15f, 1.0f)
+        val targetMasterWidth = sanitizeFinite(masterStereoWidth, 1.0f)
+            .coerceIn(MIN_MASTER_STEREO_WIDTH, MAX_MASTER_STEREO_WIDTH)
+        val targetClubBoost = sanitizeFinite(masterClubBoost, 0.0f).coerceIn(0.0f, 1.0f)
 
         if (!crossfaderSmoothInitialized) {
             smoothCfGainA = targetGainA
@@ -2883,6 +3450,8 @@ class SongMixerBetaEngine(
             smoothCfLowGainA = targetLowGainA
             smoothCfLowGainB = targetLowGainB
             smoothMasterDuck = targetMasterDuck
+            smoothMasterWidth = targetMasterWidth
+            smoothMasterClubBoost = targetClubBoost
             crossfaderSmoothInitialized = true
         }
 
@@ -2891,6 +3460,8 @@ class SongMixerBetaEngine(
         var smLowGainA = smoothCfLowGainA
         var smLowGainB = smoothCfLowGainB
         var smDuck = smoothMasterDuck
+        var smWidth = smoothMasterWidth
+        var smClubBoost = smoothMasterClubBoost
 
         val aLowL = deckA.blockLowL
         val aLowR = deckA.blockLowR
@@ -2910,14 +3481,31 @@ class SongMixerBetaEngine(
             smLowGainA += (targetLowGainA - smLowGainA) * GAIN_SMOOTH_COEFF
             smLowGainB += (targetLowGainB - smLowGainB) * GAIN_SMOOTH_COEFF
             smDuck += (targetMasterDuck - smDuck) * GAIN_SMOOTH_COEFF
+            smWidth += (targetMasterWidth - smWidth) * GAIN_SMOOTH_COEFF
+            smClubBoost += (targetClubBoost - smClubBoost) * GAIN_SMOOTH_COEFF
 
             val deckAL = aLowL[i] * smLowGainA + aRestL[i] * smGainA
             val deckAR = aLowR[i] * smLowGainA + aRestR[i] * smGainA
             val deckBL = bLowL[i] * smLowGainB + bRestL[i] * smGainB
             val deckBR = bLowR[i] * smLowGainB + bRestR[i] * smGainB
 
-            val rawL = (deckAL + deckBL) * smDuck
-            val rawR = (deckAR + deckBR) * smDuck
+            var rawL = (deckAL + deckBL) * smDuck
+            var rawR = (deckAR + deckBR) * smDuck
+
+            // Mid/Side Master Stereo Width enhancer (bit-identical bypass at 1.0)
+            if (abs(smWidth - 1.0f) > 1e-4f) {
+                val mid = 0.5f * (rawL + rawR)
+                val side = 0.5f * (rawL - rawR) * smWidth
+                rawL = mid + side
+                rawR = mid - side
+            }
+
+            // Master Club Maximizer (warm studio drive into transparent soft-clip ceiling)
+            if (smClubBoost > 1e-4f) {
+                val drive = 1.0f + smClubBoost * 0.65f
+                rawL *= drive
+                rawR *= drive
+            }
 
             val limL = softClipSample(rawL)
             val limR = softClipSample(rawR)
@@ -2941,6 +3529,8 @@ class SongMixerBetaEngine(
         smoothCfLowGainA = smLowGainA
         smoothCfLowGainB = smLowGainB
         smoothMasterDuck = smDuck
+        smoothMasterWidth = smWidth
+        smoothMasterClubBoost = smClubBoost
         masterPeakLevel = peak
     }
 
@@ -3057,10 +3647,20 @@ class SongMixerBetaEngine(
             val highSplit = ch.highSplitFilter
             val sweep = ch.sweepFilter
             val stft = ch.stftSeparator
+            val beatFx = ch.beatFxProcessor
+            val activeBeatFxType = ch.beatFxType
+            val activeBeatFxWet = sanitizeFinite(ch.beatFxWet, 0f).coerceIn(0f, 1f)
+            val activeDeckBpm = ch.effectiveBpm()
+            val activeBeatFxDelayFrames = ((60.0 / activeDeckBpm.toDouble()) *
+                ch.beatFxDivision.beats.toDouble() * OUTPUT_SAMPLE_RATE.toDouble())
+                .roundToInt().coerceIn(256, BEAT_FX_BUF_FRAMES - 64)
+            val slipEnabled = ch.slipModeEnabled
+            val slipTracking = slipEnabled && (loopActive || activeBeatFxType == DeckBeatFxType.BEAT_REPEAT)
             val echoL = ch.echoBufferL
             val echoR = ch.echoBufferR
 
             var pos = ch.playheadFrame
+            var slipGhost = if (slipTracking) ch.slipGhostFrame.coerceAtLeast(pos) else pos
             val fEnv = ch.fastEnv
             val sEnv = ch.slowEnv
             var smD = ch.smoothDrumsGain
@@ -3113,6 +3713,12 @@ class SongMixerBetaEngine(
                 val i0 = pos.toInt()
                 val frac = (pos - i0).toFloat()
                 pos += rate
+                if (slipTracking) {
+                    val nextGhost = slipGhost + rate
+                    slipGhost = if (nextGhost < (total - 1).toDouble()) nextGhost else (total - 1).toDouble()
+                } else {
+                    slipGhost = pos
+                }
 
                 var sampleNeuralLimit = 0
                 if (useLockstepThreeStems) {
@@ -3342,6 +3948,35 @@ class SongMixerBetaEngine(
                     outRestR = outRestR * dry + wetRestR * smFilterWet
                 }
 
+                // Per-deck BPM-synced Pro DJ Beat FX (Dub Echo, Beat Repeat, Hall Reverb, Jet Flanger)
+                if (activeBeatFxType != DeckBeatFxType.OFF || beatFx.smoothWet > 1e-4f) {
+                    val fxInL = outLowL + outRestL
+                    val fxInR = outLowR + outRestR
+                    beatFx.processSampleZeroAlloc(
+                        inL = fxInL,
+                        inR = fxInR,
+                        type = activeBeatFxType,
+                        targetWet = activeBeatFxWet,
+                        syncDelayFrames = activeBeatFxDelayFrames,
+                        bpm = activeDeckBpm
+                    )
+                    // Preserve low/rest bass-swap balance by applying FX delta cleanly into rest band
+                    // (except BEAT_REPEAT which gates the full spectrum into the stutter roll)
+                    if (activeBeatFxType == DeckBeatFxType.BEAT_REPEAT) {
+                        val wetAmt = beatFx.smoothWet
+                        val dryAmt = 1.0f - wetAmt
+                        outLowL = outLowL * dryAmt + beatFx.outL * 0.35f * wetAmt
+                        outLowR = outLowR * dryAmt + beatFx.outR * 0.35f * wetAmt
+                        outRestL = outRestL * dryAmt + beatFx.outL * 0.65f * wetAmt
+                        outRestR = outRestR * dryAmt + beatFx.outR * 0.65f * wetAmt
+                    } else {
+                        outRestL += (beatFx.outL - fxInL)
+                        outRestR += (beatFx.outR - fxInR)
+                    }
+                } else {
+                    beatFx.feedDryRingZeroAlloc(outLowL + outRestL, outLowR + outRestR)
+                }
+
                 // 5 ms click-free crossfade on seek / scrub / hot-cue / loop wrap
                 if (jumpFadeRem > 0) {
                     val fadeIn = 1.0f - (jumpFadeRem.toFloat() * invMicroFade)
@@ -3377,6 +4012,7 @@ class SongMixerBetaEngine(
             }
 
             ch.playheadFrame = pos
+            ch.slipGhostFrame = slipGhost
             ch.fastEnv = fEnv
             ch.slowEnv = sEnv
             ch.smoothDrumsGain = smD
@@ -3629,6 +4265,10 @@ class SongMixerBetaEngine(
         crossfaderSmoothInitialized = false
         masterPeakLevel = 0.0f
         duckGain = 1.0f
+        masterStereoWidth = 1.0f
+        masterClubBoost = 0.0f
+        smoothMasterWidth = 1.0f
+        smoothMasterClubBoost = 0.0f
         statusMessage = null
         audioEars.reset()
         stopAudioPlaybackLoop()
@@ -3652,6 +4292,10 @@ class SongMixerBetaEngine(
         const val MAX_STEM_GAIN = 1.5f
         const val MAX_TEMPO_PERCENT = 16.0f
         const val MAX_PITCH_BEND_PERCENT = 8.0f
+        const val MIN_MASTER_STEREO_WIDTH = 0.70f
+        const val MAX_MASTER_STEREO_WIDTH = 1.50f
+        const val BEAT_FX_BUF_FRAMES = 48_000 // 1.0 s stereo BPM-synced FX ring buffer (384 KB/deck)
+        const val CAMELOT_WINDOW_SAMPLES = 4_096
         const val DISC_BASE_DEG_PER_SEC = 200.0f // 33.333 RPM = 200 deg/sec
         const val VINYL_BRAKE_RAMP_SEC = 0.22f
         const val FILTER_DEADZONE = 0.02f
@@ -3669,6 +4313,144 @@ class SongMixerBetaEngine(
         const val AUTOMIX_CUT_DURATION_MS = 100.0f
         const val SILENCE_THRESHOLD = 0.015f
         private const val INV_SHORT_MAX = 1.0f / 32768.0f
+
+        // Krumhansl-Schmuckler tonal pitch-class profiles (C..B)
+        private val KS_MAJOR_PROFILE = floatArrayOf(
+            6.35f, 2.23f, 3.48f, 2.33f, 4.38f, 4.09f, 2.52f, 5.19f, 2.39f, 3.66f, 2.29f, 2.88f
+        )
+        private val KS_MINOR_PROFILE = floatArrayOf(
+            6.33f, 2.68f, 3.52f, 5.38f, 2.60f, 3.53f, 2.54f, 4.75f, 3.98f, 2.69f, 3.34f, 3.17f
+        )
+        // Standard Camelot Wheel notation indexed by pitch class (0=C, 1=C#, ..., 11=B)
+        private val CAMELOT_MAJOR = arrayOf(
+            "8B", "3B", "10B", "5B", "12B", "7B", "2B", "9B", "4B", "11B", "6B", "1B"
+        )
+        private val CAMELOT_MINOR = arrayOf(
+            "5A", "12A", "7A", "2A", "9A", "4A", "11A", "6A", "1A", "8A", "3A", "10A"
+        )
+
+        /**
+         * Detects the musical key in Camelot Wheel notation (`1A..12B`) from a mono PCM window
+         * using 36 Goertzel pitch probes (`C2..B4`) folded into 12 chroma classes and matched
+         * against Krumhansl-Schmuckler major/minor tonal profiles.
+         */
+        fun detectCamelotKeyFromMonoWindow(
+            monoSamples: FloatArray,
+            count: Int = monoSamples.size,
+            sampleRate: Int = OUTPUT_SAMPLE_RATE
+        ): String {
+            val n = count.coerceAtMost(monoSamples.size)
+            if (n < 512) return ""
+            var energy = 0.0
+            for (i in 0 until n) {
+                val s = monoSamples[i]
+                if (s.isFinite()) energy += (s * s).toDouble()
+            }
+            if (energy / n.toDouble() < 1e-6) return ""
+
+            val chroma = FloatArray(12)
+            // Probe MIDI notes 36 (C2 = 65.41 Hz) through 71 (B4 = 493.88 Hz)
+            for (midi in 36..71) {
+                val freq = 440.0 * 2.0.pow((midi - 69) / 12.0)
+                val omega = (2.0 * PI * freq) / sampleRate.toDouble()
+                val coeff = 2.0 * cos(omega)
+                var s0 = 0.0
+                var s1 = 0.0
+                var s2 = 0.0
+                for (i in 0 until n) {
+                    val sample = monoSamples[i]
+                    val x = if (sample.isFinite()) sample.toDouble() else 0.0
+                    s0 = x + coeff * s1 - s2
+                    s2 = s1
+                    s1 = s0
+                }
+                val magSq = (s1 * s1 + s2 * s2 - coeff * s1 * s2).coerceAtLeast(0.0)
+                val pc = midi % 12
+                chroma[pc] += sqrt(magSq).toFloat()
+            }
+
+            var chromaMean = 0f
+            for (i in 0 until 12) chromaMean += chroma[i]
+            chromaMean /= 12.0f
+            var chromaNorm = 0f
+            for (i in 0 until 12) {
+                val d = chroma[i] - chromaMean
+                chromaNorm += d * d
+            }
+            if (chromaNorm < 1e-8f) return ""
+
+            var bestScore = Float.NEGATIVE_INFINITY
+            var bestKey = "8A"
+            for (tonic in 0 until 12) {
+                var majCorr = 0f
+                var minCorr = 0f
+                for (k in 0 until 12) {
+                    val cVal = chroma[(tonic + k) % 12] - chromaMean
+                    majCorr += cVal * KS_MAJOR_PROFILE[k]
+                    minCorr += cVal * KS_MINOR_PROFILE[k]
+                }
+                if (majCorr > bestScore) {
+                    bestScore = majCorr
+                    bestKey = CAMELOT_MAJOR[tonic]
+                }
+                if (minCorr > bestScore) {
+                    bestScore = minCorr
+                    bestKey = CAMELOT_MINOR[tonic]
+                }
+            }
+            return bestKey
+        }
+
+        /**
+         * Detects Camelot key (`1A..12B`) from an interleaved 16-bit stereo PCM buffer.
+         */
+        fun detectCamelotKeyFromStereoPcm(
+            interleavedStereo: ShortArray,
+            sampleRate: Int = OUTPUT_SAMPLE_RATE
+        ): String {
+            val totalFrames = interleavedStereo.size / 2
+            if (totalFrames < 512) return ""
+            val winLen = min(CAMELOT_WINDOW_SAMPLES, totalFrames)
+            val startFrame = if (totalFrames > winLen * 3) totalFrames / 3 else 0
+            val mono = FloatArray(winLen)
+            for (i in 0 until winLen) {
+                val base = (startFrame + i) shl 1
+                mono[i] = 0.5f * (interleavedStereo[base] + interleavedStereo[base + 1]) * INV_SHORT_MAX
+            }
+            return detectCamelotKeyFromMonoWindow(mono, winLen, sampleRate)
+        }
+
+        /**
+         * Returns `true` if two Camelot keys (`1A..12B`) are harmonically compatible for seamless
+         * DJ mixing: same key (`8A == 8A`), relative major/minor (`8A <-> 8B`), or adjacent ±1
+         * on the Camelot Wheel (`12A <-> 1A`, `7B <-> 8B`).
+         */
+        fun areCamelotKeysCompatible(keyA: String, keyB: String): Boolean {
+            val a = parseCamelotKey(keyA) ?: return false
+            val b = parseCamelotKey(keyB) ?: return false
+            val numA = a shr 1
+            val letterA = a and 1
+            val numB = b shr 1
+            val letterB = b and 1
+            if (numA == numB) return true
+            if (letterA != letterB) return false
+            val diff = abs(numA - numB)
+            return diff == 1 || diff == 11
+        }
+
+        private fun parseCamelotKey(raw: String): Int? {
+            val trimmed = raw.trim().uppercase(java.util.Locale.US)
+            if (trimmed.length !in 2..3) return null
+            val letterChar = trimmed.last()
+            val letterBit = when (letterChar) {
+                'A' -> 0
+                'B' -> 1
+                else -> return null
+            }
+            val num = trimmed.dropLast(1).toIntOrNull() ?: return null
+            if (num !in 1..12) return null
+            return (num shl 1) or letterBit
+        }
 
         /**
          * Scans interleaved 16-bit stereo PCM for the first frame whose amplitude exceeds [SILENCE_THRESHOLD].

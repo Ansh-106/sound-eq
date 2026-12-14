@@ -108,7 +108,7 @@ object EqBandHelper {
         }
 
     fun evaluatePeqGainAtHz(peqBands: List<PeqBand>, freqHz: Float): Float {
-        val safeF = freqHz.coerceIn(20f, 20000f)
+        val safeF = (if (freqHz.isFinite()) freqHz else 1000f).coerceIn(20f, 20000f)
         val fLog2 = kotlin.math.ln(safeF.toDouble()) / kotlin.math.ln(2.0)
         var sum = 0.0
         for (band in peqBands) {
@@ -116,9 +116,9 @@ object EqBandHelper {
             val fc = band.centerHz.coerceIn(20, 20000).toDouble()
             val fcLog2 = kotlin.math.ln(fc) / kotlin.math.ln(2.0)
             val octDist = fLog2 - fcLog2
-            val q = band.q.coerceIn(0.30f, 8.0f).toDouble()
+            val q = (if (band.q.isFinite()) band.q else 1.41f).coerceIn(0.30f, 8.0f).toDouble()
             val g = band.gainDb.coerceIn(-12f, 12f).toDouble()
-            sum += when (band.filterType) {
+            val contrib = when (band.filterType) {
                 PeqFilterType.PEAK -> {
                     val sigma = (0.72 / q).coerceAtLeast(0.09)
                     g * kotlin.math.exp(-0.5 * (octDist / sigma) * (octDist / sigma))
@@ -132,8 +132,10 @@ object EqBandHelper {
                     g / (1.0 + kotlin.math.exp(-octDist / slope))
                 }
             }
+            if (contrib.isFinite()) sum += contrib
         }
-        return (kotlin.math.round(sum.toFloat().coerceIn(-12f, 12f) * 10f) / 10f)
+        val finiteSum = if (sum.isFinite()) sum.toFloat().coerceIn(-12f, 12f) else 0f
+        return (kotlin.math.round(finiteSum * 10f) / 10f)
     }
 
     /**

@@ -419,8 +419,8 @@ object Master360MotionEngine {
         radius: Float,
         teleportStep: Int
     ): Pair<SpeakerCoordinate, String> {
-        val r = radius.coerceIn(0.16f, 0.32f)
-        val step = abs(teleportStep) % 4
+        val r = (if (radius.isFinite()) radius else 0.24f).coerceIn(0.16f, 0.32f)
+        val step = (teleportStep and 0x7FFFFFFF) % 4
         val (angleDeg, label) = when {
             strongVocalHook -> 0f to "VOCAL -> FRONT-C"
             strongBassDrop -> when (step) {
@@ -630,7 +630,8 @@ object Master360MotionEngine {
      */
     fun formatDirectionLabel(azimuthDeg: Float, isMoving: Boolean): String {
         if (!isMoving) return "CENTER FIXED"
-        val deg = ((azimuthDeg.roundToInt() + 540) % 360) - 180
+        if (!azimuthDeg.isFinite()) return "0° FRONT"
+        val deg = Math.floorMod(azimuthDeg.roundToInt() + 180, 360) - 180
         val sector = when {
             deg in -22..22 -> "FRONT"
             deg in 23..67 -> "FRONT-R"

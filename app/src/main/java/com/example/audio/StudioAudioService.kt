@@ -39,6 +39,7 @@ import com.example.model.SpeakerCoordinate
 import com.example.model.SpeakerNode
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Universal Multi-Brand Core Audio Foreground Service (API 23 -> 37+).
@@ -82,6 +83,7 @@ class StudioAudioService : Service() {
     private var spatializerStateListener: Any? = null
     private var audioPlaybackCallback: Any? = null
 
+    private val isTornDown = AtomicBoolean(false)
     private val dolbyExecutorLock = Any()
     private var dolbyRefreshExecutor: ExecutorService? = null
 
@@ -334,6 +336,7 @@ class StudioAudioService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isTornDown.set(false)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         telemetryMonitor = AudioTelemetryMonitor(applicationContext)
@@ -415,6 +418,7 @@ class StudioAudioService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun performCleanTeardown() {
+        if (!isTornDown.compareAndSet(false, true)) return
         mainHandler.removeCallbacks(activityPollRunnable)
         mainHandler.removeCallbacks(masterOrbitRunnable)
         isOrbitLoopRunning = false
@@ -675,7 +679,7 @@ class StudioAudioService : Service() {
 
     private fun updateNotification(isSleeping: Boolean) {
         val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        mgr.notify(NOTIFICATION_ID, buildNotification(isSleeping))
+        runCatching { mgr.notify(NOTIFICATION_ID, buildNotification(isSleeping)) }
     }
 
     private fun buildNotification(isSleeping: Boolean): Notification {

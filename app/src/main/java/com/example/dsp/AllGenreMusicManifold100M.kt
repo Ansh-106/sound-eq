@@ -294,7 +294,8 @@ class AllGenreMusicManifold100M(
         val flowBase = Array(GENRE_COUNT) { genreIdx -> baseFlowWeightsForGenre(families[genreIdx]) }
         val rowBuf = ByteArray(ROW_STRIDE_BYTES)
 
-        FileOutputStream(tmpFile).use { fos ->
+        try {
+            FileOutputStream(tmpFile).use { fos ->
             BufferedOutputStream(fos, 8192).use { out ->
                 out.write(headerBuf.array())
 
@@ -376,9 +377,15 @@ class AllGenreMusicManifold100M(
             }
         }
 
-        if (!tmpFile.renameTo(file)) {
-            tmpFile.copyTo(file, overwrite = true)
-            tmpFile.delete()
+            if (!tmpFile.renameTo(file)) {
+                if (file.exists()) file.delete()
+                if (!tmpFile.renameTo(file)) {
+                    tmpFile.copyTo(file, overwrite = true)
+                    tmpFile.delete()
+                }
+            }
+        } finally {
+            if (tmpFile.exists()) runCatching { tmpFile.delete() }
         }
     }
 

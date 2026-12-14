@@ -255,61 +255,70 @@ class PhoneSpeakerManifold5M(private val bankDir: File) : Closeable {
             }
         }
 
-        FileOutputStream(tmp).use { fos ->
-            val header = ByteArray(HEADER_BYTES)
-            for (i in 0 until 4) header[i] = MAGIC[i].code.toByte()
-            header[4] = 1
-            fos.write(header)
-            fos.write(centroidsBuf)
+        try {
+            FileOutputStream(tmp).use { fos ->
+                val header = ByteArray(HEADER_BYTES)
+                for (i in 0 until 4) header[i] = MAGIC[i].code.toByte()
+                header[4] = 1
+                fos.write(header)
+                fos.write(centroidsBuf)
 
-            for (c in 0 until NUM_CLUSTERS) {
-                val archIdx = c % numArch
-                val a1 = ARCHETYPES[archIdx]
-                val a2 = ARCHETYPES[(c * 5 + 3) % numArch]
-                val alpha = (c % 23) / 22.0f
+                for (c in 0 until NUM_CLUSTERS) {
+                    val archIdx = c % numArch
+                    val a1 = ARCHETYPES[archIdx]
+                    val a2 = ARCHETYPES[(c * 5 + 3) % numArch]
+                    val alpha = (c % 23) / 22.0f
 
-                for (r in 0 until ROWS_PER_CLUSTER) {
-                    val k = -1.0f + (2.0f * r / (ROWS_PER_CLUSTER - 1).toFloat())
-                    val rOff = r * RECORD_BYTES
-                    val hash = ((c * 297121507) xor (r * 480752697))
-                    for (b in 0 until 7) {
-                        val baseFp = a1.fp[b] * (1f - alpha) + a2.fp[b] * alpha
-                        val jitter = (((hash shr (b * 3)) and 0x7) - 3) * 0.012f
-                        val fp = (baseFp + k * 0.05f + jitter).coerceIn(0.05f, 2.5f)
-                        clusterBuf[rOff + b] = (fp * 50f).roundToInt().coerceIn(-127, 127).toByte()
+                    for (r in 0 until ROWS_PER_CLUSTER) {
+                        val k = -1.0f + (2.0f * r / (ROWS_PER_CLUSTER - 1).toFloat())
+                        val rOff = r * RECORD_BYTES
+                        val hash = ((c * 297121507) xor (r * 480752697))
+                        for (b in 0 until 7) {
+                            val baseFp = a1.fp[b] * (1f - alpha) + a2.fp[b] * alpha
+                            val jitter = (((hash shr (b * 3)) and 0x7) - 3) * 0.012f
+                            val fp = (baseFp + k * 0.05f + jitter).coerceIn(0.05f, 2.5f)
+                            clusterBuf[rOff + b] = (fp * 50f).roundToInt().coerceIn(-127, 127).toByte()
+                        }
+
+                        val resCutEnc = ((a1.resonanceCutMag + k * 0.35f) * 50f).roundToInt().coerceIn(45, 160)
+                        val deHarshDbEnc = ((a1.upperMidCutMag + k * 0.30f) * 50f).roundToInt().coerceIn(35, 130)
+                        val deHarshAmtEnc = ((a1.deHarshAmt + k * 0.06f) * 100f).roundToInt().coerceIn(64, 92)
+                        val subOffEnc = (a1.subCutoffHz - 120 + (k * 4f).roundToInt()).coerceIn(8, 20)
+                        val haasEnc = ((a1.microHaasMs + k * 0.16f) * 100f).roundToInt().coerceIn(38, 112)
+                        val widthEnc = ((a1.width + k * 0.05f) * 100f).roundToInt().coerceIn(104, 124)
+                        val depthEnc = ((a1.depth + k * 0.05f) * 100f).roundToInt().coerceIn(24, 44)
+                        val roomEnc = ((a1.room + k * 0.03f) * 100f).roundToInt().coerceIn(12, 24)
+                        val msEnc = ((a1.msWidth + k * 0.05f) * 100f).roundToInt().coerceIn(96, 118)
+                        val vocalEnc = ((a1.vocalFocus - k * 0.04f) * 100f).roundToInt().coerceIn(66, 90)
+                        val modeFlag = if (a1.preferHybrid || r % 3 == 0) 2 else 1
+
+                        clusterBuf[rOff + 7] = archIdx.toByte()
+                        clusterBuf[rOff + 8] = resCutEnc.toByte()
+                        clusterBuf[rOff + 9] = deHarshDbEnc.toByte()
+                        clusterBuf[rOff + 10] = deHarshAmtEnc.toByte()
+                        clusterBuf[rOff + 11] = subOffEnc.toByte()
+                        clusterBuf[rOff + 12] = haasEnc.toByte()
+                        clusterBuf[rOff + 13] = widthEnc.toByte()
+                        clusterBuf[rOff + 14] = depthEnc.toByte()
+                        clusterBuf[rOff + 15] = roomEnc.toByte()
+                        clusterBuf[rOff + 16] = msEnc.toByte()
+                        clusterBuf[rOff + 17] = vocalEnc.toByte()
+                        clusterBuf[rOff + 18] = modeFlag.toByte()
+                        // Bytes 19..23 reserved zero-padded for 24-byte alignment
                     }
-
-                    val resCutEnc = ((a1.resonanceCutMag + k * 0.35f) * 50f).roundToInt().coerceIn(45, 160)
-                    val deHarshDbEnc = ((a1.upperMidCutMag + k * 0.30f) * 50f).roundToInt().coerceIn(35, 130)
-                    val deHarshAmtEnc = ((a1.deHarshAmt + k * 0.06f) * 100f).roundToInt().coerceIn(64, 92)
-                    val subOffEnc = (a1.subCutoffHz - 120 + (k * 4f).roundToInt()).coerceIn(8, 20)
-                    val haasEnc = ((a1.microHaasMs + k * 0.16f) * 100f).roundToInt().coerceIn(38, 112)
-                    val widthEnc = ((a1.width + k * 0.05f) * 100f).roundToInt().coerceIn(104, 124)
-                    val depthEnc = ((a1.depth + k * 0.05f) * 100f).roundToInt().coerceIn(24, 44)
-                    val roomEnc = ((a1.room + k * 0.03f) * 100f).roundToInt().coerceIn(12, 24)
-                    val msEnc = ((a1.msWidth + k * 0.05f) * 100f).roundToInt().coerceIn(96, 118)
-                    val vocalEnc = ((a1.vocalFocus - k * 0.04f) * 100f).roundToInt().coerceIn(66, 90)
-                    val modeFlag = if (a1.preferHybrid || r % 3 == 0) 2 else 1
-
-                    clusterBuf[rOff + 7] = archIdx.toByte()
-                    clusterBuf[rOff + 8] = resCutEnc.toByte()
-                    clusterBuf[rOff + 9] = deHarshDbEnc.toByte()
-                    clusterBuf[rOff + 10] = deHarshAmtEnc.toByte()
-                    clusterBuf[rOff + 11] = subOffEnc.toByte()
-                    clusterBuf[rOff + 12] = haasEnc.toByte()
-                    clusterBuf[rOff + 13] = widthEnc.toByte()
-                    clusterBuf[rOff + 14] = depthEnc.toByte()
-                    clusterBuf[rOff + 15] = roomEnc.toByte()
-                    clusterBuf[rOff + 16] = msEnc.toByte()
-                    clusterBuf[rOff + 17] = vocalEnc.toByte()
-                    clusterBuf[rOff + 18] = modeFlag.toByte()
-                    // Bytes 19..23 reserved zero-padded for 24-byte alignment
+                    fos.write(clusterBuf)
                 }
-                fos.write(clusterBuf)
+                fos.flush()
             }
+            if (!tmp.renameTo(targetFile)) {
+                if (targetFile.exists()) targetFile.delete()
+                if (!tmp.renameTo(targetFile)) {
+                    tmp.copyTo(targetFile, overwrite = true)
+                }
+            }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
         }
-        if (targetFile.exists()) targetFile.delete()
-        tmp.renameTo(targetFile)
     }
 
     @Synchronized

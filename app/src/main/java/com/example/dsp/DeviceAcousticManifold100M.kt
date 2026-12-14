@@ -781,7 +781,8 @@ class DeviceAcousticManifold100M(private val bankDir: File) : Closeable {
     private fun buildManifoldBankStreaming(targetFile: File) {
         val tmpFile = File(bankDir, "$BANK_FILENAME.tmp")
         val rowBuf = ByteArray(RECORD_BYTES)
-        FileOutputStream(tmpFile).use { fos ->
+        try {
+            FileOutputStream(tmpFile).use { fos ->
             val hdr = ByteArray(HEADER_BYTES)
             hdr[0] = MAGIC[0].code.toByte()
             hdr[1] = MAGIC[1].code.toByte()
@@ -842,8 +843,16 @@ class DeviceAcousticManifold100M(private val bankDir: File) : Closeable {
             }
             fos.flush()
         }
-        if (targetFile.exists()) targetFile.delete()
-        tmpFile.renameTo(targetFile)
+            if (!tmpFile.renameTo(targetFile)) {
+                if (targetFile.exists()) targetFile.delete()
+                if (!tmpFile.renameTo(targetFile)) {
+                    tmpFile.copyTo(targetFile, overwrite = true)
+                    tmpFile.delete()
+                }
+            }
+        } finally {
+            if (tmpFile.exists()) runCatching { tmpFile.delete() }
+        }
     }
 
     private fun writeIntLe(dst: ByteArray, offset: Int, value: Int) {

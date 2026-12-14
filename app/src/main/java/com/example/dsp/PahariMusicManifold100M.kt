@@ -501,7 +501,8 @@ class PahariMusicManifold100M(private val bankDir: File) : Closeable {
 
     private fun buildPahariBankStreaming(targetFile: File) {
         val tmpFile = File(bankDir, "$BANK_FILENAME.tmp")
-        BufferedOutputStream(FileOutputStream(tmpFile), 32 * 1024).use { out ->
+        try {
+            BufferedOutputStream(FileOutputStream(tmpFile), 32 * 1024).use { out ->
             out.write('P'.code)
             out.write('A'.code)
             out.write('H'.code)
@@ -569,10 +570,15 @@ class PahariMusicManifold100M(private val bankDir: File) : Closeable {
             }
             out.flush()
         }
-        if (targetFile.exists()) targetFile.delete()
-        if (!tmpFile.renameTo(targetFile)) {
-            tmpFile.copyTo(targetFile, overwrite = true)
-            tmpFile.delete()
+            if (!tmpFile.renameTo(targetFile)) {
+                if (targetFile.exists()) targetFile.delete()
+                if (!tmpFile.renameTo(targetFile)) {
+                    tmpFile.copyTo(targetFile, overwrite = true)
+                    tmpFile.delete()
+                }
+            }
+        } finally {
+            if (tmpFile.exists()) runCatching { tmpFile.delete() }
         }
     }
 
